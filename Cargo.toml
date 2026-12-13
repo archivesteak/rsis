@@ -5,6 +5,7 @@ members = [".", "stub"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [workspace.dependencies]
 thiserror = "2"
@@ -59,6 +60,7 @@ windows-sys = { version = "0.59", features = [
 name = "rsis"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "rsis"
