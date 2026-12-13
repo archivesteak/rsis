@@ -1,6 +1,6 @@
-# RSIS — Rustsoft Scriptable Install System
+# RSIS: Rustsoft Scriptable Install System
 
-> **The modern Windows installer choice conforming to the classic installer aesthetic — while improving everything underneath and making it faster, safer, and easier to build.**
+> **The modern Windows installer choice conforming to the classic installer aesthetic, while improving everything underneath and making it faster, safer, and easier to build.**
 
 **RSIS** (*Rustsoft Scriptable Install System*) is a clean-room Rust reimplementation of [NSIS](https://nsis.sourceforge.io/) (Nullsoft Scriptable Install System), covering both the installer compiler/toolchain (`rsis`) and the native Windows installer/uninstaller runtime (`stub`).
 
@@ -120,6 +120,6 @@ cargo test -p stub --target x86_64-pc-windows-msvc
 
 ## License
 
-- **RSIS & Stub Rust Codebase**: Licensed under the **MIT License** — see [LICENSE](LICENSE).
-- **Vendored NSIS Resources (`stub/resources/`)**: Retain their upstream **zlib/libpng (`Zlib`) License** — see [stub/resources/LICENSE](stub/resources/LICENSE).
+- **RSIS & Stub Rust Codebase**: Licensed under the **MIT License** (see [LICENSE](LICENSE)).
+- **Vendored NSIS Resources (`stub/resources/`)**: Retain their upstream **zlib/libpng (`Zlib`) License** (see [stub/resources/LICENSE](stub/resources/LICENSE)).
 - **Third-Party Components & Dependencies**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (including NSIS BZip2 port attribution and Cargo dependency licenses).
