@@ -1,0 +1,180 @@
+//! Full-screen background gradient window (`BGGradient`).
+//!
+//! Exact port of `ref/nsis/Source/exehead/bgbg.c`.
+
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+
+use rsis::format::BgFont;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateBrushIndirect, CreateFontIndirectW, DeleteObject, DrawTextW, EndPaint,
+    FillRect, SelectObject, SetBkMode, SetTextColor, BS_SOLID, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_TOP, LOGBRUSH, LOGFONTW, PAINTSTRUCT, TRANSPARENT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetClientRect, RegisterClassW, SystemParametersInfoW,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, WINDOWPOS, WM_PAINT, WM_WINDOWPOSCHANGING, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
+};
+
+use crate::state::{with_active_state, StubState};
+use crate::tchar::to_wide;
+
+#[inline]
+fn rgb_parts(color: i32) -> (i32, i32, i32) {
+    let c = color as u32;
+    ((c & 0xFF) as i32, ((c >> 8) & 0xFF) as i32, ((c >> 16) & 0xFF) as i32)
+}
+
+#[inline]
+fn make_rgb(r: i32, g: i32, b: i32) -> u32 {
+    ((r & 0xFF) as u32) | (((g & 0xFF) as u32) << 8) | (((b & 0xFF) as u32) << 16)
+}
+
+fn bg_font_to_logfontw(font: &BgFont) -> LOGFONTW {
+    let mut lf: LOGFONTW = unsafe { zeroed() };
+    lf.lfHeight = font.height;
+    lf.lfWidth = font.width;
+    lf.lfEscapement = font.escapement;
+    lf.lfOrientation = font.orientation;
+    lf.lfWeight = font.weight;
+    lf.lfItalic = font.italic;
+    lf.lfUnderline = font.underline;
+    lf.lfStrikeOut = font.strike_out;
+    lf.lfCharSet = font.char_set;
+    lf.lfOutPrecision = font.out_precision;
+    lf.lfClipPrecision = font.clip_precision;
+    lf.lfQuality = font.quality;
+    lf.lfPitchAndFamily = font.pitch_and_family;
+    for (i, cu) in font.face_name.encode_utf16().take(31).enumerate() {
+        lf.lfFaceName[i] = cu;
+    }
+    lf
+}
+
+/// Window procedure for the background gradient window (`BG_WndProc`).
+pub unsafe extern "system" fn bg_wnd_proc(
+    hwnd: HWND,
+    u_msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    match u_msg {
+        WM_WINDOWPOSCHANGING => {
+            if l_param != 0 {
+                let wp = &mut *(l_param as *mut WINDOWPOS);
+                wp.flags |= SWP_NOACTIVATE;
+                if let Some(parent) = with_active_state(|s| s.hwnd_parent) {
+                    wp.hwndInsertAfter = parent;
+                }
+            }
+        }
+        WM_PAINT => {
+            let _ = with_active_state(|state| {
+                let mut ps: PAINTSTRUCT = zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+
+                let ry = r.bottom;
+                if ry > 0 {
+                    let (r1, g1, b1) = rgb_parts(state.header.bg_color1);
+                    let (r2, g2, b2) = rgb_parts(state.header.bg_color2);
+                    let mut strip = RECT {
+                        left: r.left,
+                        top: 0,
+                        right: r.right,
+                        bottom: 0,
+                    };
+                    while strip.top < ry {
+                        let rv = (r2 * strip.top + r1 * (ry - strip.top)) / ry;
+                        let gv = (g2 * strip.top + g1 * (ry - strip.top)) / ry;
+                        let bv = (b2 * strip.top + b1 * (ry - strip.top)) / ry;
+                        let lb = LOGBRUSH {
+                            lbStyle: BS_SOLID,
+                            lbColor: make_rgb(rv, gv, bv),
+                            lbHatch: 0,
+                        };
+                        let brush = CreateBrushIndirect(&lb);
+                        strip.bottom += 4;
+                        FillRect(hdc, &strip, brush);
+                        DeleteObject(brush as _);
+                        strip.top += 4;
+                    }
+                }
+
+                if state.header.bg_textcolor != -1 {
+                    let bg_font = state.bg_font.clone().unwrap_or_default();
+                    let lf = bg_font_to_logfontw(&bg_font);
+                    let new_font = CreateFontIndirectW(&lf);
+                    if !new_font.is_null() {
+                        let mut text_rect = RECT {
+                            left: 16,
+                            top: 8,
+                            right: r.right,
+                            bottom: r.bottom,
+                        };
+                        SetBkMode(hdc, TRANSPARENT as i32);
+                        SetTextColor(hdc, state.header.bg_textcolor as u32);
+                        let old_font = SelectObject(hdc, new_font as _);
+                        let cap_w = to_wide(&state.caption);
+                        DrawTextW(
+                            hdc,
+                            cap_w.as_ptr(),
+                            -1,
+                            &mut text_rect,
+                            DT_TOP | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        SelectObject(hdc, old_font);
+                        DeleteObject(new_font as _);
+                    }
+                }
+
+                EndPaint(hwnd, &ps);
+            });
+            return 0;
+        }
+        _ => {}
+    }
+
+    DefWindowProcW(hwnd, u_msg, w_param, l_param)
+}
+
+/// Registers the `"_Nb"` window class and creates the hidden background gradient window
+/// if `header.bg_color1 != -1`. Returns `false` if class registration failed.
+pub fn create_bg_window(state: &mut StubState) -> bool {
+    if !state.header.has_bg_gradient() {
+        return true;
+    }
+    let class_name = to_wide("_Nb");
+    unsafe {
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(bg_wnd_proc);
+        wc.hInstance = state.hinstance;
+        wc.hIcon = state.hicon;
+        wc.lpszClassName = class_name.as_ptr();
+        if RegisterClassW(&wc) == 0 {
+            return false;
+        }
+
+        let mut vp: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut vp as *mut RECT as *mut _, 0);
+
+        state.hwnd_bg = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            null(),
+            WS_POPUP,
+            vp.left,
+            vp.top,
+            vp.right - vp.left,
+            vp.bottom - vp.top,
+            null_mut(),
+            null_mut(),
+            state.hinstance,
+            null(),
+        );
+    }
+    true
+}
