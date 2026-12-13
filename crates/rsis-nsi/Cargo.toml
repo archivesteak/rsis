@@ -1,0 +1,22 @@
+[package]
+name = "rsis-nsi"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+encoding_rs.workspace = true
+walkdir.workspace = true
+glob.workspace = true
+chrono.workspace = true
+rsis-format.workspace = true
+rsis-compress.workspace = true
+rsis-pe.workspace = true
+rsis-lang.workspace = true
+rsis-ir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

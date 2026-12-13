@@ -1,0 +1,20 @@
+[package]
+name = "rsis-tests"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+windows-sys.workspace = true
+rsis-format.workspace = true
+rsis-compress.workspace = true
+rsis-pe.workspace = true
+rsis-lang.workspace = true
+rsis-ir.workspace = true
+rsis-nsi.workspace = true
+rsis-compiler.workspace = true
