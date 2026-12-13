@@ -366,7 +366,7 @@ impl StringPool {
                 let mut processed = false;
 
                 if start < len {
-                    // Find maximal ASCII simple identifier run `[A-Za-z0-9_]`
+                    // Find maximal ASCII simple identifier run `[A-Za-z0-9_.]` (`build.cpp:67-70`)
                     let mut ident_end = start;
                     while ident_end < len && is_simple_char(bytes[ident_end]) {
                         ident_end += 1;
@@ -458,7 +458,7 @@ impl StringPool {
 
 #[inline]
 fn is_simple_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
 #[inline]
@@ -590,4 +590,54 @@ fn build_base_shell_constants() -> IndexMap<String, (u8, u8)> {
         m.insert(name.to_string(), (cu, au));
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BuiltinVar, VarScope};
+
+    #[test]
+    fn tokenize_dotted_user_vars_and_dot_suffixes() {
+        let pool = StringPool::new(true, false, 1200).expect("init string pool");
+        let mut vars = VariableTable::new();
+        let title_idx = vars
+            .declare("mui.WelcomePage.Title", VarScope::Global)
+            .expect("declare mui.WelcomePage.Title");
+        let font_idx = vars
+            .declare("mui.WelcomePage.Title.Font", VarScope::Global)
+            .expect("declare mui.WelcomePage.Title.Font");
+        assert_ne!(title_idx, font_idx);
+
+        let mut no_lang = |_name: &str| -> Result<Option<i32>, CompileError> { Ok(None) };
+
+        let t1 = pool
+            .tokenize("$mui.WelcomePage.Title", &vars, &mut no_lang)
+            .expect("tokenize title var");
+        assert_eq!(t1, vec![NsisToken::Var(title_idx)]);
+
+        let t2 = pool
+            .tokenize("$mui.WelcomePage.Title.Font", &vars, &mut no_lang)
+            .expect("tokenize title font var");
+        assert_eq!(t2, vec![NsisToken::Var(font_idx)]);
+
+        let inst_dot = pool
+            .tokenize("$INSTDIR.bak", &vars, &mut no_lang)
+            .expect("tokenize $INSTDIR.bak");
+        assert_eq!(
+            inst_dot,
+            vec![
+                NsisToken::Var(BuiltinVar::InstDir.index()),
+                NsisToken::Literal(".bak".to_string()),
+            ]
+        );
+
+        let shell_dot = pool
+            .tokenize("$PROGRAMFILES.txt", &vars, &mut no_lang)
+            .expect("tokenize $PROGRAMFILES.txt");
+        assert!(matches!(
+            shell_dot.as_slice(),
+            [NsisToken::Shell { .. }, NsisToken::Literal(s)] if s == ".txt"
+        ));
+    }
 }

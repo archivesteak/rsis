@@ -147,6 +147,15 @@ fn main() {
         "cargo:rustc-link-arg-bin=stub={}",
         link_artifact.display()
     );
+    if target_env == "msvc" {
+        // Match NSIS SCons/Config/ms:44 so Windows 10/11 uses SM_CXPADDEDBORDER == 0
+        // and classic/MUI2 dialog non-client frame heights match official stubs.
+        if target_arch == "x86" {
+            println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.01");
+        } else if target_arch == "x86_64" {
+            println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.02");
+        }
+    }
 }
 
 fn convert_res_to_coff(res_path: &Path, obj_path: &Path, target_arch: &str) {
