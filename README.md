@@ -1,8 +1,13 @@
 # RSIS — Rustsoft Scriptable Install System
 
-A safe-Rust (`#![forbid(unsafe_code)]`) NSIS v3.12-compatible installer compiler, IR toolchain, binary inspector/differ, and hardened Win32 stub runtime.
+**RSIS** (*Rustsoft Scriptable Install System*) is a clean-room Rust reimplementation of [NSIS](https://nsis.sourceforge.io/) (Nullsoft Scriptable Install System), covering both the installer compiler/toolchain (`rsis`) and the native Windows installer/uninstaller runtime (`stub`).
 
-`rsis` compiles standard `.nsi` scripts (as well as frontend-agnostic JSON IR and JSON language catalogs) into Windows installer and uninstaller executables while remaining wire-compatible with NSIS v3.12 stubs, Win32 Classic/Modern UI 2 dialogs, and existing NSIS plug-in DLLs.
+### What It Aims to Do
+
+- **Drop-in NSIS v3.12 compatibility**: Compile existing `.nsi` scripts using a `makensis`-compatible CLI, keeping Classic UI and Modern UI 2 dialogs, `.nlf` language files, compression formats (`zlib`, `bzip2`, `lzma`, solid/non-solid), and existing NSIS plug-in DLLs working without rewriting your installer scripts.
+- **Safer, stronger Windows installers by default**: Keep the entire compiler/CLI free of `unsafe` Rust (`#![forbid(unsafe_code)]`) while hardening the compiled Windows stubs against classic installer pitfalls (DLL search-order hijacking, temp-dir race/planting, NTFS junction traversal, unguarded format strings, plus Control Flow Guard, ASLR, and DEP).
+- **Faster, reproducible builds**: Speed up compilation and packing with modern Rust encoders, streaming assembly, and parallel non-solid compression, and produce deterministic outputs via `--reproducible` and `SOURCE_DATE_EPOCH`.
+- **Clean automation beyond legacy `.nsi` syntax**: Build installers directly from structured JSON IR (`InstallerIr`) and JSON language catalogs, or disassemble, inspect, and diff any NSIS/RSIS executable from the command line.
 
 ---
 
