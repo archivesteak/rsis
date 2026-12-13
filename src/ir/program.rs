@@ -17,7 +17,7 @@ use crate::pe::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ir::config::{InstallerConfig, TargetArch};
+use crate::ir::config::{CompressMode, InstallerConfig, TargetArch};
 use crate::ir::instruction::{DatablockRef, FileTimestamp, FunctionRef, IrStmt};
 use crate::ir::resource::{LicenseData, ResourceConfig};
 use crate::ir::variable::{VarRef, VariableTable};
@@ -587,6 +587,18 @@ pub struct DatablockAsset {
     /// Store uncompressed (`SetCompress off` for this asset).
     #[serde(default)]
     pub no_compress: bool,
+    /// Optional per-asset compression mode override (`SetCompress auto|force|off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_mode: Option<CompressMode>,
+    /// Optional per-asset deduplication override (`SetDatablockOptimize on|off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datablock_optimize: Option<bool>,
+    /// Optional per-asset compression level override `0..=9` (`SetCompressionLevel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_level: Option<u32>,
+    /// Whether this asset belongs to the uninstaller datablock (`true`) rather than the installer (`false`).
+    #[serde(default)]
+    pub for_uninstaller: bool,
     /// Optional preserved Windows `FILETIME` metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<FileTimestamp>,
@@ -604,6 +616,10 @@ impl DatablockAsset {
             source: DatablockSource::Bytes(bytes),
             reserve: false,
             no_compress: false,
+            compress_mode: None,
+            datablock_optimize: None,
+            compress_level: None,
+            for_uninstaller: false,
             timestamp: None,
             file_size,
         }
@@ -615,8 +631,83 @@ impl DatablockAsset {
             source: DatablockSource::FilePath(path.into()),
             reserve: false,
             no_compress: false,
+            compress_mode: None,
+            datablock_optimize: None,
+            compress_level: None,
+            for_uninstaller: false,
             timestamp: None,
             file_size: None,
+        }
+    }
+
+    /// Set the `ReserveFile` priority flag on this asset.
+    #[inline]
+    pub const fn with_reserve(mut self, reserve: bool) -> Self {
+        self.reserve = reserve;
+        self
+    }
+
+    /// Set a per-asset compression mode override (`SetCompress auto|force|off`).
+    ///
+    /// Also synchronizes legacy [`Self::no_compress`] (`true` when `mode == CompressMode::Off`).
+    #[inline]
+    pub const fn with_compress_mode(mut self, mode: CompressMode) -> Self {
+        self.compress_mode = Some(mode);
+        self.no_compress = matches!(mode, CompressMode::Off);
+        self
+    }
+
+    /// Set a per-asset deduplication override (`SetDatablockOptimize on|off`).
+    #[inline]
+    pub const fn with_datablock_optimize(mut self, optimize: bool) -> Self {
+        self.datablock_optimize = Some(optimize);
+        self
+    }
+
+    /// Set a per-asset compression level override (`0..=9`, `SetCompressionLevel`).
+    #[inline]
+    pub const fn with_compress_level(mut self, level: u32) -> Self {
+        self.compress_level = Some(level);
+        self
+    }
+
+    /// Mark whether this asset belongs to the uninstaller datablock.
+    #[inline]
+    pub const fn with_for_uninstaller(mut self, for_uninstaller: bool) -> Self {
+        self.for_uninstaller = for_uninstaller;
+        self
+    }
+
+    /// Resolve the effective [`CompressMode`] given the global default.
+    ///
+    /// Explicit [`Self::compress_mode`] takes precedence; otherwise legacy [`Self::no_compress`]
+    /// maps to [`CompressMode::Off`], falling back to `default_mode`.
+    #[inline]
+    pub const fn effective_compress_mode(&self, default_mode: CompressMode) -> CompressMode {
+        if let Some(mode) = self.compress_mode {
+            mode
+        } else if self.no_compress {
+            CompressMode::Off
+        } else {
+            default_mode
+        }
+    }
+
+    /// Resolve the effective `SetDatablockOptimize` flag given the global default.
+    #[inline]
+    pub const fn effective_datablock_optimize(&self, default_optimize: bool) -> bool {
+        match self.datablock_optimize {
+            Some(opt) => opt,
+            None => default_optimize,
+        }
+    }
+
+    /// Resolve the effective compression level (`0..=9`) given the global default.
+    #[inline]
+    pub const fn effective_compress_level(&self, default_level: u32) -> u32 {
+        match self.compress_level {
+            Some(level) => level,
+            None => default_level,
         }
     }
 }
@@ -629,7 +720,7 @@ pub struct PluginSpec {
     /// Local host path to the plugin DLL, if resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dll_path: Option<PathBuf>,
-    /// Expected plugin CPU architecture (`X86` or `X64`).
+    /// Expected plugin CPU architecture (`X86`, `X64`, or `Arm64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_arch: Option<TargetArch>,
     /// Whether the plugin expects Unicode (`UTF-16LE`) strings.

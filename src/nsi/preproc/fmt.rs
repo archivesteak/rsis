@@ -1,6 +1,10 @@
 //! Date/time (`!define /date`, `/utcdate`) and C-`printf` integer (`!define /intfmt`) formatters.
 
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
+
+pub(super) fn utc_datetime_from_epoch(epoch: i64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(epoch, 0).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+}
 
 /// Translate Windows MSVC `%#` strftime modifiers into chrono-compatible specifiers.
 fn normalize_windows_strftime(fmt: &str) -> String {
@@ -41,7 +45,10 @@ fn normalize_windows_strftime(fmt: &str) -> String {
     out
 }
 
-pub(super) fn format_strftime_local(fmt: &str) -> String {
+pub(super) fn format_strftime_local(fmt: &str, source_date_epoch: Option<i64>) -> String {
+    if let Some(epoch) = source_date_epoch {
+        return format_strftime_utc(fmt, Some(epoch));
+    }
     let norm = normalize_windows_strftime(fmt);
     let now = Local::now();
     let mut out = String::new();
@@ -52,9 +59,12 @@ pub(super) fn format_strftime_local(fmt: &str) -> String {
     }
 }
 
-pub(super) fn format_strftime_utc(fmt: &str) -> String {
+pub(super) fn format_strftime_utc(fmt: &str, source_date_epoch: Option<i64>) -> String {
     let norm = normalize_windows_strftime(fmt);
-    let now = Utc::now();
+    let now = match source_date_epoch {
+        Some(epoch) => utc_datetime_from_epoch(epoch),
+        None => Utc::now(),
+    };
     let mut out = String::new();
     if std::fmt::Write::write_fmt(&mut out, format_args!("{}", now.format(&norm))).is_ok() {
         out

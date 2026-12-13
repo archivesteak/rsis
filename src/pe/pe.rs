@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::pe::binary::{align_up_u32, BinaryReader, BinaryWriter};
+use crate::pe::binary::{align_up_u32, read_u32_at, BinaryReader, BinaryWriter};
 use crate::pe::error::{PeError, Result};
 
 /// DOS header magic `"MZ"` (`0x5A4D`).
@@ -47,9 +47,17 @@ pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 /// Optional header DLL characteristic flags.
 pub const IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA: u16 = 0x0020;
 pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
+pub const IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY: u16 = 0x0080;
 pub const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: u16 = 0x0100;
 pub const IMAGE_DLLCHARACTERISTICS_NO_SEH: u16 = 0x0400;
+pub const IMAGE_DLLCHARACTERISTICS_APPCONTAINER: u16 = 0x1000;
+pub const IMAGE_DLLCHARACTERISTICS_GUARD_CF: u16 = 0x4000;
 pub const IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE: u16 = 0x8000;
+
+/// Extended DLL characteristics debug directory type (`IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS`).
+pub const IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS: u32 = 20;
+/// Extended DLL characteristic flag: image is compatible with Control-flow Enforcement Technology (CET) Shadow Stack.
+pub const IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT: u32 = 0x0001;
 
 /// Byte offset of `CheckSum` relative to the start of `IMAGE_OPTIONAL_HEADER{32,64}`.
 pub const OPTIONAL_HEADER_CHECKSUM_OFFSET: usize = 64;
@@ -395,7 +403,8 @@ impl PeHeaders {
 
         reader.set_position(section_table_offset, "section table")?;
         let num_sections = file_header.number_of_sections as usize;
-        let mut sections = Vec::with_capacity(num_sections);
+        let max_sections_in_buf = reader.remaining() / SIZEOF_SECTION_HEADER;
+        let mut sections = Vec::with_capacity(num_sections.min(max_sections_in_buf));
         for _ in 0..num_sections {
             let name_slice = reader.read_bytes(8, "SectionHeader.Name")?;
             let mut name_bytes = [0u8; 8];
@@ -487,6 +496,14 @@ impl PeHeaders {
     #[inline]
     pub fn data_directory(&self, index: usize) -> Option<DataDirectory> {
         self.optional_header.data_directories.get(index).copied()
+    }
+
+    /// Returns `true` if the image declares a non-empty Base Relocation Table
+    /// (`DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC]`).
+    #[inline]
+    pub fn has_base_relocations(&self) -> bool {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            .is_some_and(|dd| dd.virtual_address != 0 && dd.size > 0)
     }
 
     /// Finds a section by its exact ASCII name (e.g. `".rsrc"`, `".ndata"`).
@@ -916,6 +933,95 @@ impl PeFile {
         let start = sec.pointer_to_raw_data as usize;
         let end = start.checked_add(sec.size_of_raw_data as usize)?;
         self.data.get(start..end)
+    }
+
+    /// Returns `true` if this PE32 image contains a valid `IMAGE_LOAD_CONFIG_DIRECTORY32`
+    /// (`DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG]`) with `Size >= 72`,
+    /// `SEHandlerTable != 0`, and `SEHandlerCount > 0`.
+    ///
+    /// Returns `false` for PE32+ images and whenever the load configuration directory is
+    /// missing, unmapped, or truncated.
+    pub fn has_safe_seh_handlers(&self) -> bool {
+        const MIN_SAFE_SEH_LOAD_CONFIG_SIZE: u32 = 72;
+        const SE_HANDLER_TABLE_OFFSET: usize = 0x40;
+        const SE_HANDLER_COUNT_OFFSET: usize = 0x44;
+
+        if self.headers.format() != PeFormat::Pe32 {
+            return false;
+        }
+        let Some(dd) = self
+            .headers
+            .data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+        else {
+            return false;
+        };
+        if dd.virtual_address == 0 || dd.size < 4 {
+            return false;
+        }
+        let Some(offset) = self.headers.rva_to_file_offset(dd.virtual_address) else {
+            return false;
+        };
+        let Some(end_rva) = dd
+            .virtual_address
+            .checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1)
+        else {
+            return false;
+        };
+        let Some(end_offset) = self.headers.rva_to_file_offset(end_rva) else {
+            return false;
+        };
+        if end_offset != offset.saturating_add((MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1) as usize) {
+            return false;
+        }
+        let Some(end) = offset.checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE as usize) else {
+            return false;
+        };
+        if end > self.data.len() {
+            return false;
+        }
+
+        let Ok(size) = read_u32_at(&self.data, offset, "IMAGE_LOAD_CONFIG_DIRECTORY32.Size")
+        else {
+            return false;
+        };
+        if size < MIN_SAFE_SEH_LOAD_CONFIG_SIZE {
+            return false;
+        }
+        let Ok(se_handler_table) = read_u32_at(
+            &self.data,
+            offset + SE_HANDLER_TABLE_OFFSET,
+            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerTable",
+        ) else {
+            return false;
+        };
+        let Ok(se_handler_count) = read_u32_at(
+            &self.data,
+            offset + SE_HANDLER_COUNT_OFFSET,
+            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerCount",
+        ) else {
+            return false;
+        };
+        se_handler_table != 0 && se_handler_count > 0
+    }
+
+    /// Sets `FileHeader.TimeDateStamp` in both parsed headers and raw PE bytes without
+    /// modifying unrelated header or section data.
+    ///
+    /// If `OptionalHeader.CheckSum` is currently non-zero, the PE CheckSum is recomputed
+    /// and updated in both `self.headers` and `self.data`. When `OptionalHeader.CheckSum`
+    /// is `0`, it is left untouched (call [`PeFile::update_checksum`] if desired).
+    pub fn set_time_date_stamp(&mut self, ts: u32) {
+        self.headers.file_header.time_date_stamp = ts;
+        if let Some(ts_off) = self.headers.file_header_offset.checked_add(4) {
+            if let Some(ts_end) = ts_off.checked_add(4) {
+                if let Some(slot) = self.data.get_mut(ts_off..ts_end) {
+                    slot.copy_from_slice(&ts.to_le_bytes());
+                }
+            }
+        }
+        if self.headers.optional_header.checksum != 0 {
+            let _ = self.update_checksum();
+        }
     }
 
     /// Computes the standard Windows PE CheckSum (`MapFileAndCheckSum` / `CheckSumMappedFile`).

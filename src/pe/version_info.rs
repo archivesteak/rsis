@@ -360,25 +360,34 @@ impl VersionInfoBuilder {
                 let entry_start = string_table_buf.len();
                 let value_utf16: Vec<u16> = value.encode_utf16().collect();
                 // For wType == 1 (text), wValueLength is in UTF-16 code units INCLUDING NUL!
-                let value_len_wchars = (value_utf16.len() + 1) as u16;
+                let value_len_wchars = value_utf16
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        PeError::InvalidResourceSection(
+                            "version String UTF-16 length overflow".into(),
+                        )
+                    })
+                    .and_then(|n| checked_u16_len(n, "version String wValueLength"))?;
                 write_version_header(&mut string_table_buf, 0, value_len_wchars, 1, key);
                 for u in value_utf16 {
                     string_table_buf.write_u16(u);
                 }
                 string_table_buf.write_u16(0);
 
-                let entry_len = (string_table_buf.len() - entry_start) as u16;
+                let entry_len =
+                    checked_u16_len(string_table_buf.len() - entry_start, "version String entry")?;
                 string_table_buf.patch_u16(entry_start, entry_len);
             }
 
-            let table_len = string_table_buf.len() as u16;
+            let table_len = checked_u16_len(string_table_buf.len(), "version StringTable")?;
             string_table_buf.patch_u16(0, table_len);
 
             strm.align_to(4);
             let sfi_start = strm.len();
             write_version_header(&mut strm, 0, 0, 0, "StringFileInfo");
             strm.write_bytes(string_table_buf.as_slice());
-            let sfi_len = (strm.len() - sfi_start) as u16;
+            let sfi_len = checked_u16_len(strm.len() - sfi_start, "version StringFileInfo")?;
             strm.patch_u16(sfi_start, sfi_len);
         }
 
@@ -390,7 +399,16 @@ impl VersionInfoBuilder {
             strm.align_to(4);
 
             let trans_start = strm.len();
-            let trans_value_len = (4 * self.tables.len()) as u16;
+            let trans_value_len = self
+                .tables
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| {
+                    PeError::InvalidResourceSection(
+                        "version Translation table length overflow".into(),
+                    )
+                })
+                .and_then(|n| checked_u16_len(n, "version Translation wValueLength"))?;
             write_version_header(&mut strm, 0, trans_value_len, 0, "Translation");
 
             // Selected language translation first (MAKELONG(lang_id, codepage))
@@ -403,14 +421,14 @@ impl VersionInfoBuilder {
                 }
             }
 
-            let trans_len = (strm.len() - trans_start) as u16;
+            let trans_len = checked_u16_len(strm.len() - trans_start, "version Translation")?;
             strm.patch_u16(trans_start, trans_len);
 
-            let vfi_len = (strm.len() - vfi_start) as u16;
+            let vfi_len = checked_u16_len(strm.len() - vfi_start, "version VarFileInfo")?;
             strm.patch_u16(vfi_start, vfi_len);
         }
 
-        let total_len = strm.len() as u16;
+        let total_len = checked_u16_len(strm.len(), "VS_VERSION_INFO")?;
         strm.patch_u16(0, total_len);
         Ok(strm.into_vec())
     }
@@ -420,7 +438,7 @@ impl VersionInfoBuilder {
         let mut strm = BinaryWriter::new();
         write_version_header(&mut strm, 0, SIZEOF_VS_FIXEDFILEINFO as u16, 0, "VS_VERSION_INFO");
         self.fixed_info.write(&mut strm);
-        let total_len = strm.len() as u16;
+        let total_len = u16::try_from(strm.len()).expect("VS_FIXEDFILEINFO fits in u16");
         strm.patch_u16(0, total_len);
         strm.into_vec()
     }
@@ -430,7 +448,9 @@ impl VersionInfoBuilder {
         (0..self.tables.len())
             .map(|i| {
                 let lang = self.tables[i].lang_id;
-                let bytes = self.export_table(i).expect("valid table index");
+                let bytes = self
+                    .export_table(i)
+                    .expect("version info table serialization fits in u16");
                 (lang, bytes)
             })
             .collect()
@@ -446,6 +466,15 @@ impl VersionInfoBuilder {
         }
         count
     }
+}
+
+fn checked_u16_len(len: usize, context: &'static str) -> Result<u16> {
+    u16::try_from(len).map_err(|_| {
+        PeError::InvalidResourceSection(format!(
+            "{context} length ({len}) exceeds maximum 16-bit Win32 version block size ({})",
+            u16::MAX
+        ))
+    })
 }
 
 /// Writes a version node header (`wLength`, `wValueLength`, `wType`, UTF-16LE NUL `szKey`, 4-byte pad).
@@ -585,7 +614,7 @@ impl ParsedVersionInfo {
                     if v_key == "Translation" {
                         let pairs = (v_val_len as usize) / 4;
                         for _ in 0..pairs {
-                            if reader.position() + 4 > v_end {
+                            if v_end.saturating_sub(reader.position()) < 4 {
                                 break;
                             }
                             let lang = reader.read_u16("Translation.lang")?;

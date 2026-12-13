@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rsis::compress::CompressionMethod;
 use rsis::ir::{
@@ -11,14 +12,18 @@ use rsis::ir::{
     SilentInstallMode, SilentUninstallMode, TargetArch, VarRef,
 };
 use rsis::lang::NlfStringId;
+use rsis::nsi::compiler::{system_time_to_filetime, unix_secs_to_filetime};
 use rsis::nsi::error::SourceSpan;
 use rsis::nsi::lexer::{
     decode_bytes, decode_bytes_with_default, parse_float, parse_hex_bytes, parse_int, parse_intx,
     parse_number, CharsetSpec, LineParseError, LineParser,
 };
 use rsis::nsi::preproc::{format_intfmt, PreprocState};
-use rsis::nsi::{NsiError, NsiFrontend};
-use rsis::pe::{DpiAware, ExecutionLevel, LongPathAware};
+use rsis::nsi::{NsiError, NsiFrontend, PluginTarget};
+use rsis::pe::{
+    DpiAware, ExecutionLevel, LongPathAware, ResourceEditor, IDD_INST, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_ARM64, NSIS_DEFAULT_LANG, RT_DIALOG,
+};
 
 fn compile_mem(script: &str) -> rsis::nsi::CompileResult {
     let fe = NsiFrontend::new().no_config(true);
@@ -1652,4 +1657,539 @@ SectionEnd
         .expect("File must record timestamp");
     let ticks = ((file_ts.high as u64) << 32) | (file_ts.low as u64);
     assert_eq!(ticks % 20_000_000, 0, "File timestamp must be rounded to 2s FAT boundary");
+}
+
+/// Build a minimal valid PE32+ (64-bit) DLL with an explicit COFF `Machine` (`AMD64` or `ARM64`)
+/// exporting a single named function (`func_name`).
+fn make_minimal_pe64_dll_with_machine(machine: u16, func_name: &str) -> Vec<u8> {
+    let mut buf = make_minimal_pe64_dll(func_name);
+    let coff = 0x80usize + 4;
+    buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+    buf
+}
+
+#[test]
+fn wave2b_per_file_compression_scoping_uninstaller_flag_warnings_and_filebufsize() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("f1.bin"), b"one").unwrap();
+    fs::write(dir.path().join("f2.bin"), b"two").unwrap();
+    fs::write(dir.path().join("u1.bin"), b"uninstall-data").unwrap();
+
+    let script = r#"
+OutFile "scoped_comp.exe"
+SetCompressor zlib
+SetCompress auto
+SetDatablockOptimize on
+SetCompressionLevel 7
+FileBufSize 64
+
+; Setting dict size on non-LZMA emits warning 8026
+SetCompressorDictSize 16
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+  File "f1.bin"
+  ; Section-local overrides must NOT clobber global ir.config.*
+  SetCompress off
+  SetDatablockOptimize off
+  SetCompressionLevel 3
+  File "f2.bin"
+  WriteUninstaller "$INSTDIR\uninst.exe"
+SectionEnd
+
+Section "Uninstall"
+  SetCompress force
+  SetDatablockOptimize on
+  SetCompressionLevel 9
+  ReserveFile "u1.bin"
+  File "u1.bin"
+SectionEnd
+"#;
+
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+    let res = fe
+        .compile_str_detailed(script, "scoped.nsi", &opts)
+        .expect("script must compile cleanly");
+    let ir = &res.ir;
+
+    // Default XPStyle off must remain unchanged!
+    assert!(!ir.config.xp_style);
+    assert!(!ir.resources.manifest.xp_style);
+
+    // Global config reflects global-scope settings ONLY (NOT section-local SetCompress off / level 3 / opt off)
+    assert_eq!(ir.config.compress_mode, CompressMode::Auto);
+    assert!(ir.config.datablock_optimize);
+    assert_eq!(ir.config.compress_level, 7);
+    assert_eq!(ir.config.file_buf_size_mb, Some(64));
+
+    // Warning 8026 for SetCompressorDictSize on non-LZMA
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.code == Some(8026) && w.message.contains("not set to LZMA")),
+        "expected SetCompressorDictSize warning 8026, got: {:?}",
+        res.warnings
+    );
+
+    // Verify per-asset snapshotted fields and `for_uninstaller`
+    assert_eq!(ir.datablock.len(), 4);
+
+    // Asset 0: install f1.bin (Auto, opt=true, level=7, for_uninstaller=false)
+    assert_eq!(ir.datablock[0].compress_mode, Some(CompressMode::Auto));
+    assert!(!ir.datablock[0].no_compress);
+    assert_eq!(ir.datablock[0].datablock_optimize, Some(true));
+    assert_eq!(ir.datablock[0].compress_level, Some(7));
+    assert!(!ir.datablock[0].for_uninstaller);
+
+    // Asset 1: install f2.bin (Off, opt=false, level=3, for_uninstaller=false)
+    assert_eq!(ir.datablock[1].compress_mode, Some(CompressMode::Off));
+    assert!(ir.datablock[1].no_compress);
+    assert_eq!(ir.datablock[1].datablock_optimize, Some(false));
+    assert_eq!(ir.datablock[1].compress_level, Some(3));
+    assert!(!ir.datablock[1].for_uninstaller);
+
+    // Assets 2 & 3: uninstall ReserveFile + File (Force, opt=true, level=9, for_uninstaller=true)
+    assert!(ir.datablock[2].reserve);
+    assert!(ir.datablock[2].for_uninstaller);
+    assert_eq!(ir.datablock[2].compress_mode, Some(CompressMode::Force));
+    assert_eq!(ir.datablock[2].datablock_optimize, Some(true));
+    assert_eq!(ir.datablock[2].compress_level, Some(9));
+    assert!(!ir.datablock[3].reserve);
+    assert!(ir.datablock[3].for_uninstaller);
+    assert_eq!(ir.datablock[3].compress_mode, Some(CompressMode::Force));
+
+    // Solid + LZMA warnings: SetCompressionLevel with LZMA (8025) & SetCompress off in solid mode (8021)
+    let warn_script = r#"
+OutFile "lzma_solid_warn.exe"
+SetCompressor /SOLID lzma
+SetCompressionLevel 5
+SetCompress off
+Section "S"
+SectionEnd
+"#;
+    let warn_res = fe
+        .compile_str_detailed(warn_script, "lzma_warn.nsi", &opts)
+        .unwrap();
+    assert!(
+        warn_res
+            .warnings
+            .iter()
+            .any(|w| w.code == Some(8025) && w.message.contains("LZMA")),
+        "expected SetCompressionLevel LZMA warning 8025, got: {:?}",
+        warn_res.warnings
+    );
+    assert!(
+        warn_res
+            .warnings
+            .iter()
+            .any(|w| w.code == Some(8021) && w.message.contains("whole compression")),
+        "expected SetCompress off solid warning 8021, got: {:?}",
+        warn_res.warnings
+    );
+}
+
+#[test]
+fn wave2b_source_date_epoch_determinism_and_pre_1970_filetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_file = dir.path().join("payload.bin");
+    fs::write(&data_file, b"reproducible payload").unwrap();
+
+    // Fixed UTC epoch: 2023-11-14 22:13:20 UTC (`1_700_000_000` — even number of seconds)
+    let epoch: i64 = 1_700_000_000;
+    let script_path = dir.path().join("repro.nsi");
+    let script = r#"
+OutFile "repro.exe"
+!assert "${__DATE__}" S== "2023-11-14" "__DATE__ matches SOURCE_DATE_EPOCH"
+!assert "${__TIME__}" S== "22:13:20" "__TIME__ matches SOURCE_DATE_EPOCH"
+!assert "${__TIMESTAMP__}" S== "2023-11-14 22:13:20" "__TIMESTAMP__ matches SOURCE_DATE_EPOCH"
+!define /date D_LOCAL "%Y-%m-%d %H:%M:%S"
+!define /utcdate D_UTC "%Y-%m-%d %H:%M:%S"
+!assert "${D_LOCAL}" S== "2023-11-14 22:13:20" "!define /date uses SOURCE_DATE_EPOCH"
+!assert "${D_UTC}" S== "2023-11-14 22:13:20" "!define /utcdate uses SOURCE_DATE_EPOCH"
+!ifdef __LINE__
+  !define HAS_LINE_DEF 1
+!endif
+!assert ${HAS_LINE_DEF} = 1 "__LINE__ visible in !ifdef"
+
+Section "Main"
+  SetDateSave on
+  SetOutPath "$INSTDIR"
+  File "payload.bin"
+SectionEnd
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    // 1. Via FrontendOptions::defines ("SOURCE_DATE_EPOCH") — parallel-test safe!
+    let mut opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    opts.defines
+        .insert("SOURCE_DATE_EPOCH".into(), epoch.to_string());
+    let fe = NsiFrontend::new().no_config(true);
+    let res1 = fe.compile_file_detailed(&script_path, &opts).unwrap();
+    assert_eq!(res1.ir.config.source_date_epoch, Some(epoch));
+
+    // 2. Via NsiFrontend::source_date_epoch(Some(epoch)) builder override
+    let opts_plain = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe_pinned = NsiFrontend::new()
+        .no_config(true)
+        .source_date_epoch(Some(epoch));
+    let res2 = fe_pinned
+        .compile_file_detailed(&script_path, &opts_plain)
+        .unwrap();
+    assert_eq!(res2.ir.config.source_date_epoch, Some(epoch));
+
+    // Clamped SetDateSave FILETIME must match exact epoch timestamp identically across both runs
+    let expected_ft = unix_secs_to_filetime(epoch, true);
+    assert_eq!(res1.ir.datablock[0].timestamp, Some(expected_ft));
+    assert_eq!(res2.ir.datablock[0].timestamp, Some(expected_ft));
+    assert_eq!(res1.ir, res2.ir);
+
+    // 3. Direct `SOURCE_DATE_EPOCH` environment variable path (with RAII cleanup)
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(prev) => std::env::set_var("SOURCE_DATE_EPOCH", prev),
+                None => std::env::remove_var("SOURCE_DATE_EPOCH"),
+            }
+        }
+    }
+    let _guard = EnvRestore(std::env::var_os("SOURCE_DATE_EPOCH"));
+    std::env::set_var("SOURCE_DATE_EPOCH", epoch.to_string());
+    let res_env = fe.compile_file_detailed(&script_path, &opts_plain).unwrap();
+    drop(_guard);
+    assert_eq!(res_env.ir.config.source_date_epoch, Some(epoch));
+    assert_eq!(res_env.ir.datablock[0].timestamp, Some(expected_ft));
+    assert_eq!(res_env.ir, res1.ir);
+
+    // 4. Direct pre-1970 FILETIME calculation tests (1601..1969):
+    // 1969-12-31 23:59:59 UTC = UNIX_EPOCH - 1s => 116_444_736_000_000_000 - 10_000_000
+    let dec31_1969 = UNIX_EPOCH - Duration::from_secs(1);
+    let ft_unrounded = system_time_to_filetime(dec31_1969, false);
+    let ticks_unrounded = ((ft_unrounded.high as u64) << 32) | (ft_unrounded.low as u64);
+    assert_eq!(ticks_unrounded, 116_444_735_990_000_000);
+
+    // With FAT 2-second rounding, odd second rounds down to 1969-12-31 23:59:58 UTC
+    let ft_rounded = system_time_to_filetime(dec31_1969, true);
+    let ticks_rounded = ((ft_rounded.high as u64) << 32) | (ft_rounded.low as u64);
+    assert_eq!(ticks_rounded, 116_444_735_980_000_000);
+    assert_eq!(ticks_rounded % 20_000_000, 0);
+
+    // 1601-01-01 00:00:00 UTC => FILETIME 0
+    let epoch_1601 = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
+    let ft_1601 = system_time_to_filetime(epoch_1601, false);
+    assert_eq!(ft_1601.high, 0);
+    assert_eq!(ft_1601.low, 0);
+}
+
+#[test]
+fn wave2b_arm64_target_and_plugin_machine_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let plug_arm64 = dir.path().join("Plugins").join("arm64-unicode");
+    let plug_amd64 = dir.path().join("Plugins").join("amd64-unicode");
+    fs::create_dir_all(&plug_arm64).unwrap();
+    fs::create_dir_all(&plug_amd64).unwrap();
+
+    // Place a valid ARM64 DLL and a MISMATCHED AMD64 DLL inside `Plugins/arm64-unicode/`
+    fs::write(
+        plug_arm64.join("GoodArm.dll"),
+        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_ARM64, "HelloArm"),
+    )
+    .unwrap();
+    fs::write(
+        plug_arm64.join("WrongAmd.dll"),
+        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_AMD64, "HelloAmd"),
+    )
+    .unwrap();
+    // Place a MISMATCHED ARM64 DLL inside `Plugins/amd64-unicode/`
+    fs::write(
+        plug_amd64.join("WrongArm.dll"),
+        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_ARM64, "HelloArm"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        PluginTarget::parse_nsis("arm64-unicode"),
+        Some(PluginTarget::Arm64Unicode)
+    );
+    assert_eq!(PluginTarget::Arm64Unicode.dir_name(), "arm64-unicode");
+
+    let fe = NsiFrontend::with_nsis_dir(dir.path()).no_config(true);
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    // 1. `CPU arm64` sets TargetArch::Arm64, Unicode=true, NSIS_CPU="arm64", NSIS_PTR_SIZE=8, NSIS_ARM64=1,
+    //    and loads valid ARM64 plugin DLL.
+    let arm64_ok = r#"
+CPU arm64
+!assert "${NSIS_CPU}" S== "arm64" "NSIS_CPU"
+!assert ${NSIS_PTR_SIZE} = 8 "NSIS_PTR_SIZE"
+!assert ${NSIS_ARM64} = 1 "NSIS_ARM64"
+!ifdef NSIS_UNICODE
+  !define ARM64_UNI 1
+!endif
+!assert ${ARM64_UNI} = 1 "ARM64 implies Unicode"
+!ifdef NSIS_AMD64 | NSIS_IX86
+  !error "NSIS_AMD64 and NSIS_IX86 must NOT be defined on arm64"
+!endif
+
+OutFile "arm64_app.exe"
+Section "Main"
+  GoodArm::HelloArm
+SectionEnd
+"#;
+    let res = fe
+        .compile_str_detailed(arm64_ok, "arm64.nsi", &opts)
+        .expect("ARM64 script with matching ARM64 plugin must compile");
+    assert_eq!(res.ir.config.target_arch, TargetArch::Arm64);
+    assert!(res.ir.config.unicode);
+    assert!(res
+        .ir
+        .plugins
+        .iter()
+        .any(|p| p.name == "GoodArm" && p.target_arch == Some(TargetArch::Arm64)));
+
+    // 2. `Unicode false` on ARM64 must be rejected (`target_arch.is_64bit()`)
+    let arm64_ansi_err = "CPU arm64\nUnicode false\nOutFile x.exe\nSection S\nSectionEnd\n";
+    assert!(fe
+        .compile_str_detailed(arm64_ansi_err, "arm64_ansi.nsi", &opts)
+        .is_err());
+
+    // 3. Mismatched AMD64 DLL in `Plugins/arm64-unicode/` must NOT be accepted on ARM64 target!
+    let arm64_wrong_dll = "Target arm64-unicode\nOutFile x.exe\nSection S\nWrongAmd::HelloAmd\nSectionEnd\n";
+    assert!(
+        fe.compile_str_detailed(arm64_wrong_dll, "wrong_amd.nsi", &opts)
+            .is_err(),
+        "AMD64 DLL must be rejected for ARM64 target"
+    );
+
+    // 4. Mismatched ARM64 DLL in `Plugins/amd64-unicode/` must NOT be accepted on AMD64 target!
+    let amd64_wrong_dll = "Target amd64-unicode\nOutFile x.exe\nSection S\nWrongArm::HelloArm\nSectionEnd\n";
+    assert!(
+        fe.compile_str_detailed(amd64_wrong_dll, "wrong_arm.nsi", &opts)
+            .is_err(),
+        "ARM64 DLL must be rejected for AMD64 target"
+    );
+}
+
+/// Build a minimal valid PE32 executable containing an `.rsrc` section with `RT_DIALOG` `IDD_INST`.
+fn make_minimal_ui_pe() -> Vec<u8> {
+    let mut buf = vec![0u8; 0x400];
+    // DOS header
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    // PE signature + COFF header at 0x80
+    let pe = 0x80usize;
+    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe + 4;
+    buf[coff..coff + 2].copy_from_slice(&0x014Cu16.to_le_bytes()); // IMAGE_FILE_MACHINE_I386
+    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+    buf[coff + 16..coff + 18].copy_from_slice(&0xE0u16.to_le_bytes()); // SizeOfOptionalHeader = 224
+    buf[coff + 18..coff + 20].copy_from_slice(&0x0102u16.to_le_bytes()); // EXECUTABLE_IMAGE | 32BIT_MACHINE
+
+    // PE32 Optional Header at coff + 20 = 0x98
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32 magic
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    buf[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+    buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+    buf[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // Resource DataDirectory (index 2) at opt + 96 + 2*8 = opt + 112
+    buf[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 116..opt + 120].copy_from_slice(&0x10u32.to_le_bytes());
+
+    // Section header `.rsrc` at opt + 0xE0 = 0x178
+    let sec = opt + 0xE0;
+    buf[sec..sec + 5].copy_from_slice(b".rsrc");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x10u32.to_le_bytes()); // VirtualSize (16-byte empty root dir)
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+    buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+    buf[sec + 36..sec + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes()); // INITIALIZED_DATA | MEM_READ
+
+    // Insert a valid minimal 24-byte `DLGTEMPLATE` at `RT_DIALOG` / `IDD_INST`
+    let mut re = ResourceEditor::from_pe_bytes(&buf).unwrap();
+    re.update_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG, vec![0u8; 24]);
+    re.save().unwrap()
+}
+
+#[test]
+fn wave2b_changeui_contrib_uis_and_loadlanguagefile_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let nsis_dir = dir.path().join("nsis_root");
+    let uis_dir = nsis_dir.join("Contrib").join("UIs");
+    let langs_dir = nsis_dir.join("Contrib").join("Language files");
+    fs::create_dir_all(&uis_dir).unwrap();
+    fs::create_dir_all(&langs_dir).unwrap();
+
+    // Synthesize a minimal valid PE executable with an `RT_DIALOG` `IDD_INST` resource
+    let ui_pe = make_minimal_ui_pe();
+    let ui_file = uis_dir.join("custom_test_ui.exe");
+    fs::write(&ui_file, &ui_pe).unwrap();
+
+    // Synthesize a minimal valid `.nlf` v6 file in `Contrib/Language files/`
+    let mut nlf = String::from("NLF v6\n1033\n-\n-\n1252\n-\n");
+    for i in 0..190 {
+        nlf.push_str(&format!("Str{i}\n"));
+    }
+    let nlf_file = langs_dir.join("CustomEnglish.nlf");
+    fs::write(&nlf_file, nlf).unwrap();
+
+    let script = r#"
+OutFile "ui_fallback.exe"
+ChangeUI all "custom_test_ui.exe"
+LoadLanguageFile "CustomEnglish.nlf"
+Section "Main"
+  Nop
+SectionEnd
+"#;
+    let fe = NsiFrontend::with_nsis_dir(&nsis_dir).no_config(true);
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let res = fe
+        .compile_str_detailed(script, "ui_fallback.nsi", &opts)
+        .expect("ChangeUI Contrib/UIs and LoadLanguageFile Contrib/Language files fallbacks must resolve");
+
+    assert_eq!(res.ir.resources.ui_file.as_deref(), Some(ui_file.as_path()));
+    assert_eq!(res.ir.languages.language_count(), 1);
+}
+
+#[test]
+fn wave2b_macro_and_include_error_callstack_diagnostics_and_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let inc_path = dir.path().join("macros.nsh");
+    fs::write(
+        &inc_path,
+        concat!(
+            "!macro INNER_FAIL MSG\n",
+            "  Nop\n",
+            "  BadUnknownCommand \"${MSG}\"\n",
+            "!macroend\n",
+            "!macro OUTER_WRAP MSG\n",
+            "  !insertmacro INNER_FAIL \"${MSG}\"\n",
+            "!macroend\n",
+        ),
+    )
+    .unwrap();
+
+    let script = concat!(
+        "OutFile \"err_stack.exe\"\n",
+        "!include \"macros.nsh\"\n",
+        "Section \"Main\"\n",
+        "  !insertmacro OUTER_WRAP \"oops\"\n",
+        "SectionEnd\n",
+    );
+
+    let fe = NsiFrontend::new().no_config(true);
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let err = fe
+        .compile_str_detailed(script, "entry.nsi", &opts)
+        .expect_err("unknown command inside nested macro must fail");
+
+    let rendered = err.to_string();
+    match &err {
+        NsiError::InvalidCommand { span, command } => {
+            assert_eq!(command, "BadUnknownCommand");
+            assert_eq!(span.file, "macro:INNER_FAIL");
+            assert_eq!(span.line, 2);
+            assert!(
+                span.snippet()
+                    .is_some_and(|s| s.contains("BadUnknownCommand")),
+                "expected source snippet, got {:?}",
+                span.snippet()
+            );
+            assert_eq!(span.callstack().len(), 2, "expected 2 macro caller frames");
+            assert_eq!(span.callstack()[0].file, "macro:OUTER_WRAP");
+            assert_eq!(span.callstack()[0].line, 1);
+            assert_eq!(span.callstack()[1].file, "entry.nsi");
+            assert_eq!(span.callstack()[1].line, 4);
+        }
+        other => panic!("expected InvalidCommand, got {other:?}"),
+    }
+
+    assert!(
+        rendered.contains("macro:INNER_FAIL:2")
+            && rendered.contains("BadUnknownCommand")
+            && rendered.contains("macro:OUTER_WRAP:1")
+            && rendered.contains("entry.nsi:4"),
+        "formatted error must show macro line, snippet, and caller file:line; got:\n{rendered}"
+    );
+
+    // Also test `!include` callstack frame propagation & host predefines
+    let bad_inc = dir.path().join("bad_inc.nsh");
+    fs::write(&bad_inc, "; ok\n!error \"boom inside include\"\n").unwrap();
+    let inc_script = "OutFile x.exe\n!include \"bad_inc.nsh\"\nSection S\nSectionEnd\n";
+    let inc_err = fe
+        .compile_str_detailed(inc_script, "root.nsi", &opts)
+        .expect_err("error inside !include must fail");
+    let inc_span = inc_err.span().expect("error must carry span");
+    assert_eq!(inc_span.line, 2);
+    assert_eq!(inc_span.callstack().len(), 1);
+    assert_eq!(inc_span.callstack()[0].file, "root.nsi");
+    assert_eq!(inc_span.callstack()[0].line, 2);
+    assert!(inc_err.to_string().contains("root.nsi:2"));
+
+    // Verify host platform predefines (`NSIS_WIN32_MAKENSIS` on Windows, `NSIS_MAKENSIS64` on 64-bit)
+    let pp = PreprocState::new(dir.path().to_path_buf(), None, TargetArch::X86, true);
+    assert_eq!(pp.defines.contains("NSIS_WIN32_MAKENSIS"), cfg!(windows));
+    assert_eq!(
+        pp.defines.contains("NSIS_MAKENSIS64"),
+        cfg!(target_pointer_width = "64")
+    );
+
+    // Also verify CompileResult post-build hooks helper & serialization compatibility
+    let hook_script = r#"
+OutFile "hooks.exe"
+!packhdr "hdr.tmp" "upx.exe hdr.tmp"
+!finalize 'sign.exe "%1"' = 0
+!uninstfinalize 'sign.exe "%1"' <> 1
+Section "S"
+SectionEnd
+"#;
+    let hook_res = fe
+        .compile_str_detailed(hook_script, "hooks.nsi", &opts)
+        .unwrap();
+    assert!(hook_res.has_post_build_hooks());
+    assert_eq!(hook_res.pack_hdr.as_ref().unwrap().temp_file, "hdr.tmp");
+    assert_eq!(hook_res.finalize_cmds.len(), 1);
+    assert!(hook_res.finalize_cmds[0].check_exit_code(0));
+    assert!(!hook_res.finalize_cmds[0].check_exit_code(1));
+    assert_eq!(hook_res.uninst_finalize_cmds.len(), 1);
+    assert!(hook_res.uninst_finalize_cmds[0].check_exit_code(0));
+    assert!(!hook_res.uninst_finalize_cmds[0].check_exit_code(1));
+
+    #[cfg(feature = "compiler")]
+    {
+        let mut comp_opts = rsis::compiler::CompileOptions::new();
+        hook_res.apply_hooks_to(&mut comp_opts);
+        assert_eq!(
+            comp_opts.pack_hdr.as_ref().map(|h| h.temp_file.as_str()),
+            Some("hdr.tmp")
+        );
+        assert_eq!(comp_opts.finalize.len(), 1);
+        assert_eq!(comp_opts.finalize[0].cmp_op, rsis::compiler::HookExitCmp::Equal);
+        assert_eq!(comp_opts.uninst_finalize.len(), 1);
+        assert_eq!(
+            comp_opts.uninst_finalize[0].cmp_op,
+            rsis::compiler::HookExitCmp::NotEqual
+        );
+    }
 }

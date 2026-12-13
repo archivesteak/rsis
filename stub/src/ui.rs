@@ -44,16 +44,18 @@ use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows_sys::Win32::System::Registry::HKEY;
 use windows_sys::Win32::System::Threading::CreateThread;
 use windows_sys::Win32::UI::Controls::{
-    CheckDlgButton, ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED,
-    HIMAGELIST, HTREEITEM, ILC_COLOR32, ILC_MASK, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW,
-    LVM_ENSUREVISIBLE, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_LABELTIP, NMHDR, NMTREEVIEWW, NM_CLICK,
-    PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETRANGE, TVE_COLLAPSE, TVE_EXPAND, TVHITTESTINFO,
-    TVHT_ONITEM, TVHT_ONITEMLABEL, TVHT_ONITEMRIGHT, TVHT_ONITEMSTATEICON, TVIF_CHILDREN,
-    TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVIS_EXPANDED, TVIS_STATEIMAGEMASK,
-    TVITEMW, TVI_LAST, TVM_EXPAND, TVM_GETITEMHEIGHT, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST,
-    TVM_INSERTITEMW, TVM_SETIMAGELIST, TVM_SETITEMHEIGHT, TVM_SETITEMW, TVGN_CARET, TVGN_PARENT,
-    TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW, TVSIL_STATE, TVS_LINESATROOT,
+    CheckDlgButton, ImageList_AddMasked, ImageList_Create, ImageList_Destroy, InitCommonControlsEx,
+    BST_CHECKED, HIMAGELIST, HTREEITEM, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS,
+    ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, ILC_COLOR32, ILC_MASK, INITCOMMONCONTROLSEX,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETITEMCOUNT,
+    LVM_GETITEMTEXTW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
+    LVS_EX_LABELTIP, NMHDR, NMTREEVIEWW, NM_CLICK, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBM_SETRANGE,
+    TVE_COLLAPSE, TVE_EXPAND, TVHITTESTINFO, TVHT_ONITEM, TVHT_ONITEMLABEL, TVHT_ONITEMRIGHT,
+    TVHT_ONITEMSTATEICON, TVIF_CHILDREN, TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW,
+    TVIS_EXPANDED, TVIS_STATEIMAGEMASK, TVITEMW, TVI_LAST, TVM_EXPAND, TVM_GETITEMHEIGHT,
+    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SETIMAGELIST,
+    TVM_SETITEMHEIGHT, TVM_SETITEMW, TVGN_CARET, TVGN_PARENT, TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW,
+    TVSIL_STATE, TVS_LINESATROOT,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, IsWindowEnabled, VK_ESCAPE, VK_RETURN, VK_SPACE,
@@ -270,7 +272,7 @@ pub unsafe fn handle_static_bk_color(u_msg: u32, w_param: WPARAM, l_param: LPARA
                     SetBkColor(hdc, lb_color);
                 }
 
-                if (c.flags & CC_BKB) != 0 {
+                if (c.flags & CC_BKB) != 0 && (c.bkb.is_null() || (c.flags & CC_BK_SYS) != 0) {
                     let lb = LOGBRUSH {
                         lbStyle: c.lb_style,
                         lbColor: lb_color,
@@ -582,6 +584,18 @@ pub fn ui_doinstall(state: &StubState) -> i32 {
 
     // 6. GUI vs Silent execution
     if state.exec_flags_snapshot().silent == 0 {
+        // Defer Common Controls initialization until GUI mode is actually entered.
+        unsafe {
+            let icc = INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_TREEVIEW_CLASSES
+                    | ICC_LISTVIEW_CLASSES
+                    | ICC_PROGRESS_CLASS
+                    | ICC_STANDARD_CLASSES,
+            };
+            InitCommonControlsEx(&icc);
+        }
+
         let hwnd_bg = state.hwnd_bg();
         if !hwnd_bg.is_null() {
             unsafe {
@@ -971,6 +985,25 @@ unsafe extern "system" fn stream_license_cb(
     0
 }
 
+/// Validates that a RichEdit `EN_LINK` URL uses an explicitly safe scheme
+/// (`http://`, `https://`, or `mailto:`) and contains no ASCII control characters.
+pub(crate) fn is_allowed_link_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    let bytes = url.as_bytes();
+    if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        return true;
+    }
+    if bytes.len() > 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        return true;
+    }
+    if bytes.len() > 7 && bytes[..7].eq_ignore_ascii_case(b"mailto:") {
+        return true;
+    }
+    false
+}
+
 unsafe extern "system" fn license_proc(
     hwnd_dlg: HWND,
     u_msg: u32,
@@ -1155,17 +1188,19 @@ unsafe extern "system" fn license_proc(
                         acp_bytes_to_str(&buf)
                     };
 
-                    SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
-                    let _ = my_shell_execute_ex(
-                        hwnd_dlg,
-                        SEE_MASK_FLAG_NO_UI | SEE_MASK_FLAG_DDEWAIT,
-                        Some("open"),
-                        &url,
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
-                    SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                    if is_allowed_link_url(&url) {
+                        SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
+                        let _ = my_shell_execute_ex(
+                            hwnd_dlg,
+                            SEE_MASK_FLAG_NO_UI | SEE_MASK_FLAG_DDEWAIT,
+                            Some("open"),
+                            &url,
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                    }
                 }
             }
         } else if nmhdr.code == EN_MSGFILTER {
@@ -2042,6 +2077,7 @@ unsafe extern "system" fn inst_proc(
                     return;
                 };
                 core.progress_bar_pos = 0;
+                core.last_progress_scaled = usize::MAX;
                 (
                     page,
                     core.header.lb_bg as i32,

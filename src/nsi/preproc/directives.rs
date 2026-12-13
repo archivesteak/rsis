@@ -13,7 +13,9 @@ use crate::nsi::lexer::{
     decode_bytes, parse_int, split_physical_lines, CharsetSpec, LineParser,
 };
 use crate::nsi::preproc::fmt::{format_intfmt, format_strftime_local, format_strftime_utc};
-use crate::nsi::preproc::text_ops::{normalize_slashes, wildcard_match_ci};
+use crate::nsi::preproc::text_ops::{
+    normalize_slashes, resolve_path_ci_fallback, wildcard_match_ci,
+};
 use crate::nsi::preproc::{ExitCodeCmp, PackHdrSpec, PostBuildCmd, PreprocState, WarningAction};
 
 static NEXT_TEMPFILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,9 +74,9 @@ impl PreprocState {
             let sym = line.get_str(2).to_string();
             let fmt = line.get_str(3);
             let formatted = if flag_or_name.eq_ignore_ascii_case("/utcdate") {
-                format_strftime_utc(fmt)
+                format_strftime_utc(fmt, self.source_date_epoch)
             } else {
-                format_strftime_local(fmt)
+                format_strftime_local(fmt, self.source_date_epoch)
             };
             (sym, formatted)
         } else if flag_or_name.eq_ignore_ascii_case("/file")
@@ -89,7 +91,7 @@ impl PreprocState {
             }
             let sym = line.get_str(2).to_string();
             let filename = line.get_str(3);
-            let path = self.resolve_path(filename);
+            let path = resolve_path_ci_fallback(&self.resolve_path(filename));
             let allow_missing = no_errors || flag_or_name.eq_ignore_ascii_case("/file_noerr");
             let native_nl = flag_or_name.eq_ignore_ascii_case("/file_native");
 
@@ -346,7 +348,7 @@ impl PreprocState {
 
     /// Handle `!addincludedir dir`.
     pub fn handle_addincludedir(&mut self, dir: &str) {
-        let resolved = self.resolve_path(dir);
+        let resolved = resolve_path_ci_fallback(&self.resolve_path(dir));
         self.include_dirs.push(resolved);
     }
 
@@ -358,7 +360,7 @@ impl PreprocState {
                 "!cd: directory cannot be empty",
             ));
         }
-        let target = self.resolve_path(dir);
+        let target = resolve_path_ci_fallback(&self.resolve_path(dir));
         if !target.is_dir() {
             return Err(NsiError::preproc(
                 span.clone(),
@@ -442,6 +444,7 @@ impl PreprocState {
 
         let mut matched = 0usize;
         if !pattern.contains(['*', '?']) {
+            let resolved = resolve_path_ci_fallback(&resolved);
             if resolved.is_file() {
                 matched = 1;
                 match fs::remove_file(&resolved) {
@@ -459,16 +462,18 @@ impl PreprocState {
                 }
             }
         } else {
-            let dir = resolved
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(self.cwd.as_path());
+            let dir = resolve_path_ci_fallback(
+                resolved
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(self.cwd.as_path()),
+            );
             let spec = resolved
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(pattern);
 
-            if let Ok(entries) = fs::read_dir(dir) {
+            if let Ok(entries) = fs::read_dir(&dir) {
                 let mut paths: Vec<PathBuf> = entries
                     .flatten()
                     .map(|e| e.path())
@@ -775,13 +780,7 @@ impl PreprocState {
         };
 
         let exec_str = if is_makensis {
-            let exe = self
-                .nsis_dir
-                .as_ref()
-                .map(|d| d.join("makensis.exe"))
-                .filter(|p| p.is_file())
-                .map(|p| format!("\"{}\"", p.display()))
-                .unwrap_or_else(|| "makensis".to_string());
+            let exe = resolve_makensis_exe(self.nsis_dir.as_deref());
             if raw_cmd.is_empty() {
                 exe
             } else {
@@ -807,6 +806,35 @@ impl PreprocState {
         }
         Ok(())
     }
+}
+
+fn resolve_makensis_exe(nsis_dir: Option<&Path>) -> String {
+    if let Some(d) = nsis_dir {
+        let candidates = if cfg!(windows) {
+            ["makensis.exe", "makensis"]
+        } else {
+            ["makensis", "makensis.exe"]
+        };
+        for name in candidates {
+            let p = resolve_path_ci_fallback(&d.join(name));
+            if p.is_file() {
+                return format!("\"{}\"", p.display());
+            }
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.is_file()
+            && cur
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|stem| {
+                    stem.eq_ignore_ascii_case("rsis") || stem.eq_ignore_ascii_case("makensis")
+                })
+        {
+            return format!("\"{}\"", cur.display());
+        }
+    }
+    "makensis".to_string()
 }
 
 fn run_shell_command(cmd: &str, cwd: &Path) -> i32 {

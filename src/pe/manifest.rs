@@ -185,6 +185,19 @@ fn is_valid_braced_guid(s: &str) -> bool {
         .all(|range| b[range].iter().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
 /// Safe Rust port of NSIS `manifest.cpp` application manifest generator (`RT_MANIFEST`, ID `1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestBuilder {
@@ -198,6 +211,10 @@ pub struct ManifestBuilder {
     pub max_version_tested: Option<String>,
     pub gdi_scaling: bool,
     pub disable_window_filtering: bool,
+    #[serde(default)]
+    pub segment_heap: bool,
+    #[serde(default)]
+    pub active_code_page: Option<String>,
     pub nsis_version: String,
     custom_appends: [Vec<String>; 6],
 }
@@ -221,6 +238,8 @@ impl Default for ManifestBuilder {
             max_version_tested: None,
             gdi_scaling: false,
             disable_window_filtering: false,
+            segment_heap: false,
+            active_code_page: None,
             nsis_version: DEFAULT_NSIS_VERSION.to_string(),
             custom_appends: Default::default(),
         }
@@ -275,6 +294,17 @@ impl ManifestBuilder {
 
     pub fn disable_window_filtering(&mut self, enabled: bool) -> &mut Self {
         self.disable_window_filtering = enabled;
+        self
+    }
+
+    pub fn segment_heap(&mut self, enabled: bool) -> &mut Self {
+        self.segment_heap = enabled;
+        self
+    }
+
+    pub fn active_code_page(&mut self, cp: impl Into<String>) -> &mut Self {
+        let s = cp.into();
+        self.active_code_page = if s.is_empty() { None } else { Some(s) };
         self
     }
 
@@ -363,12 +393,15 @@ impl ManifestBuilder {
     /// Generates the UTF-8 Win32 application manifest XML string, faithfully matching `manifest.cpp`.
     /// Returns an empty string when no manifest elements are enabled (matching NSIS v2.46 behavior).
     pub fn generate(&self) -> String {
+        let active_code_page = self.active_code_page.as_deref().filter(|s| !s.is_empty());
         let default_or_empty_sosl = self.is_default_supported_os || self.supported_os.is_empty();
         let has_extra_settings = self.dpi_awareness.is_some()
             || self.long_path_aware != LongPathAware::NotSet
             || self.max_version_tested.is_some()
             || self.gdi_scaling
             || self.disable_window_filtering
+            || self.segment_heap
+            || active_code_page.is_some()
             || self.has_custom_appends();
 
         if !self.xp_style
@@ -387,7 +420,7 @@ impl ManifestBuilder {
              <assemblyIdentity version=\"1.0.0.0\" processorArchitecture=\"*\" name=\"Nullsoft.NSIS.exehead\" type=\"win32\"/>\
              <description>Nullsoft Install System ",
         );
-        xml.push_str(&self.nsis_version);
+        push_xml_escaped(&mut xml, &self.nsis_version);
         xml.push_str("</description>");
 
         // <dependency>
@@ -443,12 +476,12 @@ impl ManifestBuilder {
             );
             for os in active_os {
                 xml.push_str("<supportedOS Id=\"");
-                xml.push_str(os.guid());
+                push_xml_escaped(&mut xml, os.guid());
                 xml.push_str("\"/>");
             }
             if let Some(mvt) = &self.max_version_tested {
                 xml.push_str("<maxVersionTested Id=\"");
-                xml.push_str(mvt);
+                push_xml_escaped(&mut xml, mvt);
                 xml.push_str("\"/>");
             }
             for s in &self.custom_appends[4] {
@@ -480,7 +513,7 @@ impl ManifestBuilder {
             xml_aws.push_str(
                 "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">",
             );
-            xml_aws.push_str(dpia2);
+            push_xml_escaped(&mut xml_aws, dpia2);
             xml_aws.push_str("</dpiAwareness>");
         }
         if let Some(lpa_text) = self.long_path_aware.as_xml_text() {
@@ -489,6 +522,18 @@ impl ManifestBuilder {
             );
             xml_aws.push_str(lpa_text);
             xml_aws.push_str("</longPathAware>");
+        }
+        if let Some(cp) = active_code_page {
+            xml_aws.push_str(
+                "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">",
+            );
+            push_xml_escaped(&mut xml_aws, cp);
+            xml_aws.push_str("</activeCodePage>");
+        }
+        if self.segment_heap {
+            xml_aws.push_str(
+                "<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>",
+            );
         }
         for s in &self.custom_appends[5] {
             xml_aws.push_str(s);

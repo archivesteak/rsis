@@ -1,13 +1,15 @@
 //! Unified CLI error types for `rsis::cli`.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 use crate::compiler::CompileError;
 use crate::compress::CompressError;
 use crate::format::FormatError;
 use crate::ir::IrError;
 use crate::lang::LangError;
-use crate::nsi::NsiError;
+use crate::nsi::{NsiError, NsiWarning};
 use crate::pe::PeError;
 use thiserror::Error;
 
@@ -62,9 +64,9 @@ pub enum CliError {
     #[error("input file not found: '{}'", .0.display())]
     InputNotFound(PathBuf),
 
-    /// Warnings were treated as errors (`/WX`).
-    #[error("aborting due to {0} warning(s) treated as errors (/WX)")]
-    WarningsAsErrors(usize),
+    /// Warnings were treated as errors (`/WX` or `--warnings-as-errors`).
+    #[error("aborting due to {count} warning(s) treated as errors ({flag})")]
+    WarningsAsErrors { count: usize, flag: &'static str },
 
     /// Subprocess or stub build failure.
     #[error("{0}")]
@@ -79,6 +81,78 @@ impl CliError {
             source,
         }
     }
+
+    /// Construct a warnings-as-errors abort carrying the triggering flag label.
+    pub const fn warnings_as_errors(count: usize, flag: &'static str) -> Self {
+        Self::WarningsAsErrors { count, flag }
+    }
+}
+
+/// Read a single 1-based line from a UTF-8 source file for rich diagnostic snippets.
+fn read_source_line(file: &str, line: usize) -> Option<String> {
+    if line == 0 || file.is_empty() || file.starts_with('<') {
+        return None;
+    }
+    let path = Path::new(file);
+    if !path.is_file() {
+        return None;
+    }
+    let f = File::open(path).ok()?;
+    let reader = BufReader::new(f);
+    for (idx, line_res) in reader.lines().enumerate() {
+        if idx + 1 == line {
+            let text = line_res.ok()?;
+            let trimmed = text.strip_prefix('\u{FEFF}').unwrap_or(&text).trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Format an [`NsiWarning`] with source span, snippet, and include/macro callstack using
+/// [`crate::nsi::SourceSpan::format_details`].
+pub fn format_nsi_warning(warn: &NsiWarning) -> String {
+    let mut out = match warn.code {
+        Some(code) => format!("warning {code}: {}", warn.message),
+        None => format!("warning: {}", warn.message),
+    };
+    if let Some(ref span) = warn.span {
+        out.push_str(&format!(" ({span})"));
+        let details = if span.snippet().is_some() {
+            span.format_details()
+        } else if let Some(src_line) = read_source_line(&span.file, span.line) {
+            span.clone().with_snippet(&src_line).format_details()
+        } else {
+            span.format_details()
+        };
+        out.push_str(&details);
+    }
+    out
+}
+
+/// Format a [`CliError`] with rich `SourceSpan` snippet/callstack context when available.
+pub fn format_cli_error(err: &CliError) -> String {
+    if let CliError::Nsi(nsi_err) = err {
+        let base = nsi_err.to_string();
+        if let Some(span) = nsi_err.span() {
+            if span.snippet().is_none() {
+                if let Some(src_line) = read_source_line(&span.file, span.line) {
+                    let extra = span.clone().with_snippet(&src_line);
+                    if let Some(snip) = extra.snippet() {
+                        if let Some((head, rest)) = base.split_once("\n  from ") {
+                            return format!("{head}\n  > {snip}\n  from {rest}");
+                        }
+                        return format!("{base}\n  > {snip}");
+                    }
+                }
+            }
+        }
+        return base;
+    }
+    err.to_string()
 }
 
 /// Crate result alias.

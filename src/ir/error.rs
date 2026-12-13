@@ -11,7 +11,7 @@ pub enum IrError {
     #[error("installer output file path (`config.out_file`) must not be empty")]
     EmptyOutFile,
 
-    /// 64-bit targets (`TargetArch::X64`) require Unicode mode (`config.unicode = true`).
+    /// 64-bit targets (`TargetArch::X64`, `TargetArch::Arm64`) require Unicode mode (`config.unicode = true`).
     #[error("ANSI mode (`unicode = false`) is not supported for 64-bit target architecture")]
     AnsiNotSupportedOnArch,
 
@@ -19,9 +19,13 @@ pub enum IrError {
     #[error("invalid compression level {0} (expected 0..=9)")]
     InvalidCompressionLevel(u32),
 
-    /// LZMA dictionary size must be in `1..=128` MiB on x86 or `1..=256` MiB on x64.
-    #[error("invalid compressor dictionary size {0} MiB (expected 1..=128 on x86 or 1..=256 on x64)")]
+    /// LZMA dictionary size must be in `1..=128` MiB on 32-bit targets or `1..=256` MiB on 64-bit targets.
+    #[error("invalid compressor dictionary size {0} MiB (expected 1..=128 on x86 or 1..=256 on 64-bit targets)")]
     InvalidDictSize(u32),
+
+    /// File buffer size (`FileBufSize`) must be at least 1 MiB when specified.
+    #[error("invalid file buffer size {0} MiB (expected >= 1)")]
+    InvalidFileBufSize(u32),
 
     /// Language catalog validation failed (for example, Unicode-only language in ANSI mode).
     #[error("invalid language catalog: {0}")]
@@ -136,7 +140,7 @@ pub enum IrError {
     },
 
     /// 64-bit-only operation (`Int64Cmp` / `Int64Fmt`) used on a 32-bit target.
-    #[error("64-bit instruction in {context} requires a 64-bit target (`TargetArch::X64`)")]
+    #[error("64-bit instruction in {context} requires a 64-bit target (`TargetArch::X64` or `TargetArch::Arm64`)")]
     Require64BitTarget { context: String },
 
     /// `WriteUninstaller` cannot be emitted inside the uninstaller program itself.

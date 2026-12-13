@@ -1,7 +1,7 @@
 //! Installer attribute and global/PageEx configuration handlers.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::compress::CompressionMethod;
 use crate::format::header::{CH_FLAGS_PROGRESS_COLORED, NSIS_MAX_INST_TYPES};
@@ -22,7 +22,7 @@ use crate::lang::{NlfStringId, NSIS_DEFAULT_LANG};
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::{parse_nsis_color, LineParser};
 use crate::nsi::plugins::PluginTarget;
-use crate::nsi::preproc::normalize_slashes;
+use crate::nsi::preproc::{normalize_slashes, resolve_path_ci_fallback};
 use crate::nsi::tokens::TokenId;
 use crate::pe::{
     BrandingPosition, DialogTemplate, DpiAware, ExecutionLevel, LongPathAware, ResourceEditor,
@@ -145,18 +145,20 @@ impl NsiCompiler {
                     (TargetArch::X86, self.previous_x86_unicode)
                 } else if raw.eq_ignore_ascii_case("amd64") || raw.eq_ignore_ascii_case("x64") {
                     (TargetArch::X64, true)
+                } else if raw.eq_ignore_ascii_case("arm64") || raw.eq_ignore_ascii_case("aarch64") {
+                    (TargetArch::Arm64, true)
                 } else {
                     return Err(NsiError::invalid_arg(
                         span.clone(),
                         "CPU",
-                        format!("expected 'x86' or 'amd64', got '{raw}'"),
+                        format!("expected 'x86', 'amd64', or 'arm64', got '{raw}'"),
                     ));
                 };
                 self.change_target(arch, unicode, "CPU", span)
             }
             TokenId::TargetUnicode => {
                 let unicode = parse_bool_token(line, 1, span, "Unicode")?;
-                if !unicode && self.ir.config.target_arch == TargetArch::X64 {
+                if !unicode && self.ir.config.target_arch.is_64bit() {
                     return Err(NsiError::invalid_arg(
                         span.clone(),
                         "Unicode",
@@ -564,7 +566,7 @@ impl NsiCompiler {
                 Ok(())
             }
             TokenId::SetCompress => {
-                self.ir.config.compress_mode = parse_enum(
+                let mode = parse_enum(
                     line,
                     1,
                     &[
@@ -575,6 +577,17 @@ impl NsiCompiler {
                     span,
                     "SetCompress",
                 )?;
+                if mode == CompressMode::Off && self.ir.config.solid {
+                    self.pp.emit_warning(
+                        Some(8021),
+                        "'SetCompress off' encountered, and in whole compression mode. Effectively ignored.",
+                        Some(span.clone()),
+                    )?;
+                }
+                self.cur_compress_mode = mode;
+                if !self.in_section_or_function() {
+                    self.ir.config.compress_mode = mode;
+                }
                 Ok(())
             }
             TokenId::SetCompressor => self.handle_set_compressor(line, span),
@@ -586,6 +599,20 @@ impl NsiCompiler {
                         "SetCompressorDictSize",
                         "dictionary size must be >= 1 MiB",
                     ));
+                }
+                if self.ir.config.compression != CompressionMethod::Lzma {
+                    self.pp.emit_warning(
+                        Some(8026),
+                        "SetCompressorDictSize: compressor is not set to LZMA. Effectively ignored.",
+                        Some(span.clone()),
+                    )?;
+                }
+                if self.compressor_set && self.ir.config.solid {
+                    self.pp.emit_warning(
+                        Some(8026),
+                        "SetCompressorDictSize: data already compressed in compress whole mode. Effectively ignored.",
+                        Some(span.clone()),
+                    )?;
                 }
                 self.ir.config.dict_size_mb = mb as u32;
                 Ok(())
@@ -599,12 +626,32 @@ impl NsiCompiler {
                         format!("level {lvl} out of range 0..=9"),
                     ));
                 }
-                self.ir.config.compress_level = lvl as u32;
+                if self.ir.config.compression == CompressionMethod::Lzma {
+                    self.pp.emit_warning(
+                        Some(8025),
+                        "SetCompressionLevel: compressor is set to LZMA. Effectively ignored.",
+                        Some(span.clone()),
+                    )?;
+                }
+                if self.compressor_set && self.ir.config.solid {
+                    self.pp.emit_warning(
+                        Some(8025),
+                        "SetCompressionLevel: data already compressed in compress whole mode. Effectively ignored.",
+                        Some(span.clone()),
+                    )?;
+                }
+                self.cur_compress_level = lvl as u32;
+                if !self.in_section_or_function() {
+                    self.ir.config.compress_level = lvl as u32;
+                }
                 Ok(())
             }
             TokenId::DbOptimize => {
-                self.ir.config.datablock_optimize =
-                    parse_on_off(line, 1, span, "SetDatablockOptimize")?;
+                let opt = parse_on_off(line, 1, span, "SetDatablockOptimize")?;
+                self.cur_datablock_optimize = opt;
+                if !self.in_section_or_function() {
+                    self.ir.config.datablock_optimize = opt;
+                }
                 Ok(())
             }
             TokenId::FileBufSize => {
@@ -616,6 +663,7 @@ impl NsiCompiler {
                         "buffer size must be > 0 MiB",
                     ));
                 }
+                self.ir.config.file_buf_size_mb = Some(mb as u32);
                 Ok(())
             }
             TokenId::SetPluginUnload => {
@@ -793,7 +841,7 @@ impl NsiCompiler {
     }
 
     fn resolve_required_file(&self, raw: &str, span: &SourceSpan) -> Result<PathBuf> {
-        let path = self.pp.resolve_path(raw);
+        let path = resolve_path_ci_fallback(&self.pp.resolve_path(raw));
         if !path.is_file() {
             return Err(NsiError::FileNotFound {
                 span: span.clone(),
@@ -801,6 +849,29 @@ impl NsiCompiler {
             });
         }
         Ok(path)
+    }
+
+    fn resolve_change_ui_path(&self, raw: &str) -> Option<PathBuf> {
+        let direct = resolve_path_ci_fallback(&self.pp.resolve_path(raw));
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let normalized = normalize_slashes(raw);
+        let rel = Path::new(&normalized);
+        if rel.is_relative() {
+            if let Some(ref nsis_dir) = self.pp.nsis_dir {
+                let under_uis =
+                    resolve_path_ci_fallback(&nsis_dir.join("Contrib").join("UIs").join(rel));
+                if under_uis.is_file() {
+                    return Some(under_uis);
+                }
+                let under_root = resolve_path_ci_fallback(&nsis_dir.join(rel));
+                if under_root.is_file() {
+                    return Some(under_root);
+                }
+            }
+        }
+        None
     }
 
     fn change_target(
@@ -853,10 +924,16 @@ impl NsiCompiler {
             "ChangeUI",
         )?;
 
-        let ui_path = self.pp.resolve_path(line.get_str(2));
+        let raw_ui = line.get_str(2);
+        let ui_path = self
+            .resolve_change_ui_path(raw_ui)
+            .ok_or_else(|| NsiError::FileNotFound {
+                span: span.clone(),
+                path: raw_ui.to_string(),
+            })?;
         let ui_bytes = fs::read(&ui_path).map_err(|_| NsiError::FileNotFound {
             span: span.clone(),
-            path: line.get_str(2).to_string(),
+            path: raw_ui.to_string(),
         })?;
 
         let re = ResourceEditor::from_pe_bytes(&ui_bytes).map_err(|source| NsiError::Pe {

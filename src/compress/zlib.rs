@@ -10,9 +10,10 @@ use std::io::Write;
 use flate2::write::DeflateEncoder;
 #[cfg(feature = "encode")]
 use flate2::Compression;
-use miniz_oxide::inflate::stream::{inflate, InflateState};
+use miniz_oxide::inflate::core::{
+    decompress as tinfl_decompress, inflate_flags, DecompressorOxide, TINFL_LZ_DICT_SIZE,
+};
 use miniz_oxide::inflate::{decompress_to_vec, TINFLStatus};
-use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use super::error::{CompressError, Result};
 
@@ -30,7 +31,16 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
         TINFLStatus::FailedCannotMakeProgress | TINFLStatus::NeedsMoreInput => {
             CompressError::UnexpectedEof
         }
-        _ => CompressError::InvalidData(err.to_string()),
+        _ => {
+            #[cfg(feature = "encode")]
+            {
+                CompressError::InvalidData(err.to_string())
+            }
+            #[cfg(not(feature = "encode"))]
+            {
+                CompressError::InvalidData("invalid raw DEFLATE data")
+            }
+        }
     })
 }
 
@@ -67,15 +77,27 @@ impl<W: Write> Write for ZlibWriter<W> {
     }
 }
 
+/// Heap-allocated raw DEFLATE inflate state, 32 KiB ring dictionary, and input read buffer.
+struct RawInflateState {
+    decomp: DecompressorOxide,
+    dict: [u8; TINFL_LZ_DICT_SIZE],
+    in_buf: [u8; 4096],
+}
+
 /// Streaming raw DEFLATE reader matching NSIS `exehead` inflate (backed by `miniz_oxide`).
+///
+/// Calls `miniz_oxide::inflate::core::decompress` directly with raw-DEFLATE flags (`0` /
+/// `TINFL_FLAG_HAS_MORE_INPUT`) so LLVM dead-strips zlib header and Adler32 code in `stub`.
 pub struct ZlibReader<R: Read> {
     inner: R,
-    state: Box<InflateState>,
-    in_buf: Box<[u8; 4096]>,
+    state: Box<RawInflateState>,
+    dict_ofs: usize,
+    dict_avail: usize,
     in_pos: usize,
     in_len: usize,
     eof: bool,
     done: bool,
+    failed: bool,
 }
 
 impl<R: Read> ZlibReader<R> {
@@ -83,31 +105,73 @@ impl<R: Read> ZlibReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             inner: reader,
-            state: InflateState::new_boxed(DataFormat::Raw),
-            in_buf: Box::new([0u8; 4096]),
+            state: Box::new(RawInflateState {
+                decomp: DecompressorOxide::new(),
+                dict: [0u8; TINFL_LZ_DICT_SIZE],
+                in_buf: [0u8; 4096],
+            }),
+            dict_ofs: 0,
+            dict_avail: 0,
             in_pos: 0,
             in_len: 0,
             eof: false,
             done: false,
+            failed: false,
         }
+    }
+
+    /// Reset this reader for a new raw DEFLATE stream from `inner`, reusing the heap-allocated
+    /// inflate state, 32 KiB sliding-window dictionary, and input buffer across non-solid chunks.
+    pub fn reset(&mut self, inner: R) {
+        self.inner = inner;
+        self.state.decomp.init();
+        self.state.dict.fill(0);
+        self.dict_ofs = 0;
+        self.dict_avail = 0;
+        self.in_pos = 0;
+        self.in_len = 0;
+        self.eof = false;
+        self.done = false;
+        self.failed = false;
     }
 
     /// Unwrap and return the underlying reader.
     pub fn into_inner(self) -> R {
         self.inner
     }
+
+    #[inline]
+    fn drain_dict(&mut self, buf: &mut [u8]) -> usize {
+        let n = self.dict_avail.min(buf.len());
+        buf[..n].copy_from_slice(&self.state.dict[self.dict_ofs..self.dict_ofs + n]);
+        self.dict_avail -= n;
+        self.dict_ofs = (self.dict_ofs + n) & (TINFL_LZ_DICT_SIZE - 1);
+        n
+    }
 }
 
 impl<R: Read> Read for ZlibReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done || buf.is_empty() {
+        if buf.is_empty() {
             return Ok(0);
+        }
+        if self.dict_avail > 0 {
+            return Ok(self.drain_dict(buf));
+        }
+        if self.done {
+            return Ok(0);
+        }
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid raw DEFLATE data",
+            ));
         }
 
         loop {
             if self.in_pos == self.in_len && !self.eof {
                 loop {
-                    match self.inner.read(&mut self.in_buf[..]) {
+                    match self.inner.read(&mut self.state.in_buf[..]) {
                         Ok(0) => {
                             self.eof = true;
                             break;
@@ -123,51 +187,60 @@ impl<R: Read> Read for ZlibReader<R> {
                 }
             }
 
-            let res = inflate(
-                &mut self.state,
-                &self.in_buf[self.in_pos..self.in_len],
-                buf,
-                MZFlush::None,
+            let flags = if self.eof {
+                0
+            } else {
+                inflate_flags::TINFL_FLAG_HAS_MORE_INPUT
+            };
+            let (status, in_consumed, out_written) = tinfl_decompress(
+                &mut self.state.decomp,
+                &self.state.in_buf[self.in_pos..self.in_len],
+                &mut self.state.dict,
+                self.dict_ofs,
+                flags,
             );
-            self.in_pos += res.bytes_consumed;
+            self.in_pos += in_consumed;
 
-            match res.status {
-                Ok(MZStatus::StreamEnd) => {
+            match status {
+                TINFLStatus::Done => {
                     self.done = true;
-                    return Ok(res.bytes_written);
-                }
-                Ok(_) => {
-                    if res.bytes_written > 0 {
-                        return Ok(res.bytes_written);
+                    if out_written > 0 {
+                        self.dict_avail = out_written;
+                        return Ok(self.drain_dict(buf));
                     }
-                    if res.bytes_consumed == 0 && self.eof && self.in_pos == self.in_len {
+                    return Ok(0);
+                }
+                TINFLStatus::HasMoreOutput => {
+                    if out_written > 0 {
+                        self.dict_avail = out_written;
+                        return Ok(self.drain_dict(buf));
+                    }
+                }
+                TINFLStatus::NeedsMoreInput => {
+                    if out_written > 0 {
+                        self.dict_avail = out_written;
+                        return Ok(self.drain_dict(buf));
+                    }
+                    if self.eof || (in_consumed == 0 && self.in_pos < self.in_len) {
+                        self.failed = true;
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "truncated raw DEFLATE stream",
                         ));
                     }
                 }
-                Err(MZError::Buf) => {
-                    if res.bytes_written > 0 {
-                        return Ok(res.bytes_written);
-                    }
-                    if self.eof && self.in_pos == self.in_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated raw DEFLATE stream",
-                        ));
-                    }
+                TINFLStatus::FailedCannotMakeProgress => {
+                    self.failed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated raw DEFLATE stream",
+                    ));
                 }
-                Err(MZError::Data) => {
+                _ => {
+                    self.failed = true;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid raw DEFLATE data",
-                    ));
-                }
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "DEFLATE stream error",
                     ));
                 }
             }

@@ -326,7 +326,10 @@ impl BinaryWriter {
 /// Reads a `u16` at `offset` in `buf`.
 #[inline]
 pub fn read_u16_at(buf: &[u8], offset: usize, context: &'static str) -> Result<u16> {
-    if offset + 2 > buf.len() {
+    let end = offset
+        .checked_add(2)
+        .ok_or(PeError::InvalidOffset { context, offset })?;
+    if end > buf.len() {
         return Err(PeError::TruncatedData {
             context,
             offset,
@@ -340,7 +343,10 @@ pub fn read_u16_at(buf: &[u8], offset: usize, context: &'static str) -> Result<u
 /// Reads a `u32` at `offset` in `buf`.
 #[inline]
 pub fn read_u32_at(buf: &[u8], offset: usize, context: &'static str) -> Result<u32> {
-    if offset + 4 > buf.len() {
+    let end = offset
+        .checked_add(4)
+        .ok_or(PeError::InvalidOffset { context, offset })?;
+    if end > buf.len() {
         return Err(PeError::TruncatedData {
             context,
             offset,
@@ -359,7 +365,10 @@ pub fn read_u32_at(buf: &[u8], offset: usize, context: &'static str) -> Result<u
 /// Writes a `u16` at `offset` in `buf`.
 #[inline]
 pub fn write_u16_at(buf: &mut [u8], offset: usize, value: u16, context: &'static str) -> Result<()> {
-    if offset + 2 > buf.len() {
+    let end = offset
+        .checked_add(2)
+        .ok_or(PeError::InvalidOffset { context, offset })?;
+    if end > buf.len() {
         return Err(PeError::TruncatedData {
             context,
             offset,
@@ -367,14 +376,17 @@ pub fn write_u16_at(buf: &mut [u8], offset: usize, value: u16, context: &'static
             available: buf.len().saturating_sub(offset),
         });
     }
-    buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    buf[offset..end].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
 /// Writes a `u32` at `offset` in `buf`.
 #[inline]
 pub fn write_u32_at(buf: &mut [u8], offset: usize, value: u32, context: &'static str) -> Result<()> {
-    if offset + 4 > buf.len() {
+    let end = offset
+        .checked_add(4)
+        .ok_or(PeError::InvalidOffset { context, offset })?;
+    if end > buf.len() {
         return Err(PeError::TruncatedData {
             context,
             offset,
@@ -382,7 +394,7 @@ pub fn write_u32_at(buf: &mut [u8], offset: usize, value: u32, context: &'static
             available: buf.len().saturating_sub(offset),
         });
     }
-    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    buf[offset..end].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 

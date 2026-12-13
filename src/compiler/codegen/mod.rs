@@ -180,10 +180,10 @@ impl CompiledProgram {
         };
         blocks_buf.extend_from_slice(&self.nb_langtables_bytes);
 
-        // 5: NB_CTLCOLORS
+        // 5: NB_CTLCOLORS (upstream `ref/nsis/Source/build.cpp:2364-2365` leaves `num = 0`)
         blocks[BlockKind::CtlColors.as_index()] = BlockHeader {
             offset: checked_u31(hdr_size + blocks_buf.len(), "NB_CTLCOLORS offset")?,
-            num: checked_u32(self.ctl_colors.len(), "NB_CTLCOLORS count")?,
+            num: 0,
         };
         for cc in &self.ctl_colors {
             if is_64bit {
@@ -459,14 +459,27 @@ pub(crate) fn compile_program(
     // 2a. Sections
     for (sec_idx, sec) in program.sections.iter().enumerate() {
         let ctx = format!("{prog_label} section #{sec_idx} ('{}')", sec.name);
-        let name_ptr = if sec.name.is_empty() {
-            0
-        } else {
-            state.pool.add_string(&sec.name, vars, &mut state.planner)?
-        };
         let sec_start = state.entries.len();
 
         if (sec.flags & (SF_SECGRP | SF_SECGRPEND)) != 0 {
+            let is_group_end = (sec.flags & SF_SECGRPEND) != 0;
+            // Exact upstream `script.cpp:2673` & `build.cpp:1280-1333` parity:
+            // `SectionGroupEnd` stores `name = "\x1F"` (non-empty) and `install_types = 0`
+            // so `PrepareInstTypes` clears `SF_SELECTED` when `install_types[0] != 0`.
+            let name_ptr = if is_group_end {
+                let raw_name = if sec.name.is_empty() {
+                    "\x1F"
+                } else {
+                    sec.name.as_str()
+                };
+                state.pool.add_string(raw_name, vars, &mut state.planner)?
+            } else if sec.name.is_empty() {
+                0
+            } else {
+                state.pool.add_string(&sec.name, vars, &mut state.planner)?
+            };
+            let install_types = if is_group_end { 0 } else { sec.inst_types_mask };
+
             state.entries.push(Entry::new(Opcode::Ret, [0; 6]));
             state.skip_map.push(false);
             state.scopes.push(ScopeInfo {
@@ -475,7 +488,7 @@ pub(crate) fn compile_program(
             });
             sections.push(Section {
                 name_ptr,
-                install_types: sec.inst_types_mask,
+                install_types,
                 flags: sec.flags,
                 code: checked_i32(sec_start, "section code offset")?,
                 code_size: 0,
@@ -483,6 +496,12 @@ pub(crate) fn compile_program(
             });
             continue;
         }
+
+        let name_ptr = if sec.name.is_empty() {
+            0
+        } else {
+            state.pool.add_string(&sec.name, vars, &mut state.planner)?
+        };
 
         let (code_size, added_size_kb) = state.emit_scope_body(&sec.body, &ctx)?;
         let total_size_kb = (sec.extra_size_kb as i64)
@@ -670,10 +689,12 @@ fn prepare_inst_types(
         }
     }
 
-    // Normalize install type bitmask for hidden/unnamed, read-only, and SectionGroupEnd entries
-    // (`build.cpp:1332`, `build.cpp:2294-2302`).
+    // Normalize install type bitmask for hidden/unnamed and read-only entries
+    // (`build.cpp:1332`, `build.cpp:2294-2302`). `SF_SECGRPEND` retains `install_types = 0`
+    // matching upstream `build.cpp:1280-1333`.
     for sec in sections.iter_mut() {
-        if (sec.name_ptr == 0 || (sec.flags & (SF_RO | SF_SECGRPEND)) != 0)
+        if (sec.flags & SF_SECGRPEND) == 0
+            && (sec.name_ptr == 0 || (sec.flags & SF_RO) != 0)
             && sec.install_types == 0
         {
             sec.install_types = u32::MAX;

@@ -1,4 +1,4 @@
-//! `rsis build-stubs [--out-dir <dir>] [--arches x86,x64]` implementation.
+//! `rsis build-stubs [--out-dir <dir>] [--arches x86,x64[,arm64]]` implementation.
 //!
 //! Invokes `cargo build -p stub --profile release-stub` for all requested target architectures
 //! and lean single-codec stub variants (Unicode/ANSI, zlib/bzip2/lzma, non-solid/solid) plus
@@ -11,12 +11,13 @@ use std::process::Command;
 
 use crate::cli::args::BuildStubsArgs;
 use crate::cli::error::{CliError, Result};
-use crate::cli::paths::{clean_path, find_workspace_root, resolve_nsis_dir};
+use crate::cli::paths::{canonicalize_clean, clean_path, find_workspace_root, resolve_nsis_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StubArch {
     X86,
     X64,
+    Arm64,
 }
 
 impl StubArch {
@@ -24,8 +25,9 @@ impl StubArch {
         match raw.trim().to_ascii_lowercase().as_str() {
             "x86" | "i686" | "win32" => Ok(Self::X86),
             "x64" | "amd64" | "x86_64" => Ok(Self::X64),
+            "arm64" | "aarch64" | "arm64-unicode" => Ok(Self::Arm64),
             other => Err(CliError::Usage(format!(
-                "unsupported stub architecture '{other}' (expected 'x86' or 'x64')"
+                "unsupported stub architecture '{other}' (expected 'x86', 'x64', or 'arm64')"
             ))),
         }
     }
@@ -34,6 +36,7 @@ impl StubArch {
         match self {
             Self::X86 => "x86",
             Self::X64 => "x64",
+            Self::Arm64 => "arm64",
         }
     }
 }
@@ -129,6 +132,37 @@ const X64_VARIANTS: &[StubVariant] = &[
     },
 ];
 
+const ARM64_VARIANTS: &[StubVariant] = &[
+    StubVariant {
+        features: "unicode,zlib",
+        outputs: &["zlib-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,bzip2",
+        outputs: &["bzip2-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,lzma",
+        outputs: &["lzma-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,zlib,solid",
+        outputs: &["zlib_solid-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,bzip2,solid",
+        outputs: &["bzip2_solid-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,lzma,solid",
+        outputs: &["lzma_solid-arm64-unicode.exe"],
+    },
+    StubVariant {
+        features: "unicode,all-codecs",
+        outputs: &["stub-arm64-unicode.exe"],
+    },
+];
+
 /// Execute `rsis build-stubs`.
 pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
     let mut arches: Vec<StubArch> = Vec::new();
@@ -180,6 +214,7 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
         let variants = match arch {
             StubArch::X86 => X86_VARIANTS,
             StubArch::X64 => X64_VARIANTS,
+            StubArch::Arm64 => ARM64_VARIANTS,
         };
 
         println!("Building stub ({}, target {})...", arch.label(), triple);
@@ -202,7 +237,7 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
                 .arg("--no-default-features")
                 .arg("--features")
                 .arg(variant.features);
-            apply_static_crt_rustflags(&mut cmd);
+            apply_stub_rustflags(&mut cmd, &triple, &workspace_root);
 
             let status = cmd.status().map_err(|err| {
                 CliError::BuildStubs(format!("failed to execute cargo build: {err}"))
@@ -302,28 +337,139 @@ fn resolve_cargo_target_dir(workspace_root: &Path, manifest_path: &Path) -> Path
         .unwrap_or_else(|| workspace_root.join("target"))
 }
 
-fn apply_static_crt_rustflags(cmd: &mut Command) {
-    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
-        if !encoded.is_empty() {
-            let next = if encoded.contains("+crt-static") {
-                encoded
-            } else {
-                format!("{encoded}\x1f-C\x1ftarget-feature=+crt-static")
-            };
-            cmd.env("CARGO_ENCODED_RUSTFLAGS", next);
-            return;
-        }
+fn resolve_home_dir() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn resolve_cargo_home() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_home_dir().map(|h| h.join(".cargo")))
+        .map(|p| canonicalize_clean(&p))
+}
+
+fn resolve_rustup_home() -> Option<PathBuf> {
+    env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| resolve_home_dir().map(|h| h.join(".rustup")))
+        .map(|p| canonicalize_clean(&p))
+}
+
+fn has_flag_pair(flags: &[String], flag: &str, value_prefix: &str) -> bool {
+    flags.windows(2).any(|w| {
+        w[0] == flag && (w[1] == value_prefix || w[1].starts_with(value_prefix))
+    }) || flags.iter().any(|f| {
+        f.strip_prefix(flag)
+            .is_some_and(|rest| rest == value_prefix || rest.starts_with(value_prefix))
+    })
+}
+
+fn push_remap_flag(flags: &mut Vec<String>, host_path: &Path, virtual_prefix: &str) {
+    let cleaned = clean_path(host_path);
+    let raw = cleaned.to_string_lossy();
+    if raw.is_empty() {
+        return;
+    }
+    let arg = format!("--remap-path-prefix={raw}={virtual_prefix}");
+    if !flags.iter().any(|f| f == &arg) {
+        flags.push(arg);
+    }
+}
+
+/// Build the hardened `RUSTFLAGS` token list for compiling a Win32 stub target:
+/// - Static CRT (`-C target-feature=+crt-static`)
+/// - Control Flow Guard (`-C control-flow-guard`) on MSVC targets
+/// - Stripped debuginfo (`-C debuginfo=0`)
+/// - Host path remapping (`--remap-path-prefix=...`) for `CARGO_HOME`, `RUSTUP_HOME`, and workspace root
+fn build_stub_rustflags(
+    existing_flags: Vec<String>,
+    triple: &str,
+    workspace_root: &Path,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> Vec<String> {
+    let mut flags = existing_flags;
+
+    if !flags.iter().any(|f| f.contains("+crt-static")) {
+        flags.push("-C".to_string());
+        flags.push("target-feature=+crt-static".to_string());
     }
 
-    let existing = env::var("RUSTFLAGS").unwrap_or_default();
-    let next = if existing.contains("+crt-static") {
-        existing
-    } else if existing.trim().is_empty() {
-        "-C target-feature=+crt-static".to_string()
+    if triple.ends_with("-msvc") && !has_flag_pair(&flags, "-C", "control-flow-guard") {
+        flags.push("-C".to_string());
+        flags.push("control-flow-guard".to_string());
+    }
+
+    if !has_flag_pair(&flags, "-C", "debuginfo=") {
+        flags.push("-C".to_string());
+        flags.push("debuginfo=0".to_string());
+    }
+
+    if let Some(ch) = cargo_home {
+        push_remap_flag(&mut flags, ch, "/cargo");
+    }
+    if let Some(rh) = rustup_home {
+        push_remap_flag(&mut flags, rh, "/rustup");
+    }
+    let canon_ws = canonicalize_clean(workspace_root);
+    push_remap_flag(&mut flags, &canon_ws, "/rsis");
+    if canon_ws != workspace_root {
+        push_remap_flag(&mut flags, workspace_root, "/rsis");
+    }
+
+    flags
+}
+
+fn apply_stub_rustflags(cmd: &mut Command, triple: &str, workspace_root: &Path) {
+    let cargo_home = resolve_cargo_home();
+    let rustup_home = resolve_rustup_home();
+
+    let (use_encoded, existing): (bool, Vec<String>) =
+        if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+            if !encoded.is_empty() {
+                (true, encoded.split('\x1f').map(str::to_string).collect())
+            } else {
+                let raw = env::var("RUSTFLAGS").unwrap_or_default();
+                (false, raw.split_whitespace().map(str::to_string).collect())
+            }
+        } else {
+            let raw = env::var("RUSTFLAGS").unwrap_or_default();
+            (false, raw.split_whitespace().map(str::to_string).collect())
+        };
+
+    let flags = build_stub_rustflags(
+        existing,
+        triple,
+        workspace_root,
+        cargo_home.as_deref(),
+        rustup_home.as_deref(),
+    );
+
+    if use_encoded || flags.iter().any(|f| f.chars().any(char::is_whitespace)) {
+        cmd.env_remove("RUSTFLAGS");
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
     } else {
-        format!("{existing} -C target-feature=+crt-static")
-    };
-    cmd.env("RUSTFLAGS", next);
+        cmd.env("RUSTFLAGS", flags.join(" "));
+    }
+}
+
+fn host_windows_env_from_triple(host_triple: &str) -> Option<&'static str> {
+    let host = host_triple.trim();
+    if host.ends_with("-msvc") {
+        Some("msvc")
+    } else if host.ends_with("-gnu")
+        || host.ends_with("-musl")
+        || host.contains("-apple-darwin")
+    {
+        Some("gnu")
+    } else {
+        None
+    }
 }
 
 fn detect_host_windows_env() -> &'static str {
@@ -332,17 +478,14 @@ fn detect_host_windows_env() -> &'static str {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 if let Some(host) = line.strip_prefix("host:") {
-                    if host.trim().ends_with("-gnu") {
-                        return "gnu";
-                    }
-                    if host.trim().ends_with("-msvc") {
-                        return "msvc";
+                    if let Some(env_kind) = host_windows_env_from_triple(host) {
+                        return env_kind;
                     }
                 }
             }
         }
     }
-    if cfg!(target_env = "gnu") {
+    if cfg!(any(target_env = "gnu", target_env = "musl", target_os = "macos")) {
         "gnu"
     } else {
         "msvc"
@@ -367,9 +510,22 @@ fn list_installed_rustup_targets() -> Vec<String> {
 }
 
 fn select_target_triple(arch: StubArch, preferred_env: &str, installed: &[String]) -> String {
+    if arch == StubArch::Arm64 {
+        let msvc = "aarch64-pc-windows-msvc".to_string();
+        if installed.is_empty() || installed.iter().any(|t| t == &msvc) {
+            return msvc;
+        }
+        let gnullvm = "aarch64-pc-windows-gnullvm".to_string();
+        if preferred_env == "gnu" && installed.iter().any(|t| t == &gnullvm) {
+            return gnullvm;
+        }
+        return msvc;
+    }
+
     let cpu = match arch {
         StubArch::X86 => "i686",
         StubArch::X64 => "x86_64",
+        StubArch::Arm64 => unreachable!(),
     };
     let msvc = format!("{cpu}-pc-windows-msvc");
     let gnu = format!("{cpu}-pc-windows-gnu");
@@ -417,4 +573,79 @@ fn find_default_uninst_icon(workspace_root: &Path) -> Option<PathBuf> {
         );
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_env_detects_macos_and_musl_as_gnu() {
+        assert_eq!(
+            host_windows_env_from_triple("aarch64-apple-darwin"),
+            Some("gnu")
+        );
+        assert_eq!(
+            host_windows_env_from_triple("x86_64-apple-darwin"),
+            Some("gnu")
+        );
+        assert_eq!(
+            host_windows_env_from_triple("x86_64-unknown-linux-musl"),
+            Some("gnu")
+        );
+        assert_eq!(
+            host_windows_env_from_triple("x86_64-unknown-linux-gnu"),
+            Some("gnu")
+        );
+        assert_eq!(
+            host_windows_env_from_triple("x86_64-pc-windows-msvc"),
+            Some("msvc")
+        );
+    }
+
+    #[test]
+    fn arm64_stub_arch_parses_and_selects_msvc_triple() {
+        assert_eq!(StubArch::parse("arm64").unwrap(), StubArch::Arm64);
+        assert_eq!(StubArch::parse("aarch64").unwrap(), StubArch::Arm64);
+        assert_eq!(StubArch::Arm64.label(), "arm64");
+        assert_eq!(
+            select_target_triple(StubArch::Arm64, "msvc", &[]),
+            "aarch64-pc-windows-msvc"
+        );
+        assert_eq!(ARM64_VARIANTS.len(), 7);
+        assert!(ARM64_VARIANTS
+            .iter()
+            .all(|v| v.outputs.iter().all(|o| o.ends_with("-arm64-unicode.exe"))));
+    }
+
+    #[test]
+    fn msvc_rustflags_include_cfg_debuginfo_and_path_remapping() {
+        let flags = build_stub_rustflags(
+            Vec::new(),
+            "x86_64-pc-windows-msvc",
+            Path::new("/work/rsis"),
+            Some(Path::new("/home/dev/.cargo")),
+            Some(Path::new("/home/dev/.rustup")),
+        );
+        let joined = flags.join(" ");
+        assert!(joined.contains("-C target-feature=+crt-static"));
+        assert!(joined.contains("-C control-flow-guard"));
+        assert!(joined.contains("-C debuginfo=0"));
+        assert!(joined.contains("--remap-path-prefix=/home/dev/.cargo=/cargo"));
+        assert!(joined.contains("--remap-path-prefix=/home/dev/.rustup=/rustup"));
+        assert!(joined.contains("--remap-path-prefix=/work/rsis=/rsis"));
+
+        // Non-MSVC targets must NOT receive `-C control-flow-guard`, while still stripping debuginfo & remapping paths.
+        let gnu_flags = build_stub_rustflags(
+            Vec::new(),
+            "x86_64-pc-windows-gnu",
+            Path::new("/work/rsis"),
+            None,
+            None,
+        );
+        let gnu_joined = gnu_flags.join(" ");
+        assert!(!gnu_joined.contains("control-flow-guard"));
+        assert!(gnu_joined.contains("-C debuginfo=0"));
+        assert!(gnu_joined.contains("--remap-path-prefix=/work/rsis=/rsis"));
+    }
 }

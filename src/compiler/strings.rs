@@ -197,8 +197,17 @@ impl StringPool {
     }
 
     fn lookup_shell_const(&self, name: &str) -> Option<(u8, u8)> {
-        let upper = name.to_ascii_uppercase();
-        self.shell_constants.get(&upper).copied()
+        let bytes = name.as_bytes();
+        // All NSIS shell constants are pure ASCII identifiers (longest is 19 bytes).
+        if bytes.is_empty() || bytes.len() > 64 || !bytes.is_ascii() {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_uppercase();
+        }
+        let upper = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+        self.shell_constants.get(upper).copied()
     }
 
     /// Add a processed NSIS string during codegen / page emission (allocating any `$(Name)`

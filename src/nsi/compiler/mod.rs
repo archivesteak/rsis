@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexSet;
 
 use crate::ir::{
-    FrontendOptions, FunctionIr, InstallerIr, IrInstruction, OverwriteMode, PageIr, ProgramIr,
-    SectionIr,
+    CompressMode, FrontendOptions, FunctionIr, InstallerIr, IrInstruction, OverwriteMode, PageIr,
+    ProgramIr, SectionIr,
 };
 use crate::lang::{LanguageCatalog, LanguageSpec};
 use crate::nsi::ascii_ci::{AsciiCi, AsciiCiRef};
@@ -30,11 +30,14 @@ use crate::nsi::lexer::{
 };
 use crate::nsi::plugins::{PluginRegistry, PluginTarget};
 use crate::nsi::preproc::{
-    PackHdrSpec, PostBuildCmd, PreprocState, MAX_INCLUDE_DEPTH,
+    resolve_path_ci_fallback, PackHdrSpec, PostBuildCmd, PreprocState, MAX_INCLUDE_DEPTH,
 };
 use crate::nsi::tokens::{is_pp_branch_token, lookup_token, Placement, TokenId};
 
-pub use parse_helpers::{is_noconfig_define_key, options_has_noconfig};
+pub use parse_helpers::{
+    is_noconfig_define_key, options_has_noconfig, resolve_source_date_epoch,
+    system_time_to_filetime, unix_secs_to_filetime,
+};
 use parse_helpers::starts_with_ignore_ascii_case;
 
 /// Detailed compilation output returned by [`crate::nsi::NsiFrontend::compile_file_detailed`]
@@ -53,6 +56,33 @@ pub struct CompileResult {
     pub finalize_cmds: Vec<PostBuildCmd>,
     /// Uninstaller post-build commands recorded via `!uninstfinalize`.
     pub uninst_finalize_cmds: Vec<PostBuildCmd>,
+}
+
+impl CompileResult {
+    /// Returns `true` if the script recorded any `!packhdr`, `!finalize`, or `!uninstfinalize` hooks.
+    #[inline]
+    pub fn has_post_build_hooks(&self) -> bool {
+        self.pack_hdr.is_some()
+            || !self.finalize_cmds.is_empty()
+            || !self.uninst_finalize_cmds.is_empty()
+    }
+
+    /// Forward recorded `!packhdr`, `!uninstfinalize`, and `!finalize` hooks into `opts`
+    /// without clobbering any hooks already explicitly set on `opts`.
+    #[cfg(feature = "compiler")]
+    pub fn apply_hooks_to(&self, opts: &mut crate::compiler::CompileOptions) {
+        if opts.pack_hdr.is_none() {
+            if let Some(ref pack) = self.pack_hdr {
+                opts.pack_hdr = Some(pack.into());
+            }
+        }
+        if opts.uninst_finalize.is_empty() && !self.uninst_finalize_cmds.is_empty() {
+            opts.uninst_finalize = self.uninst_finalize_cmds.iter().map(Into::into).collect();
+        }
+        if opts.finalize.is_empty() && !self.finalize_cmds.is_empty() {
+            opts.finalize = self.finalize_cmds.iter().map(Into::into).collect();
+        }
+    }
 }
 
 /// Preprocess-only mode matching `makensis /PPO` and `/SAFEPPO`.
@@ -113,6 +143,9 @@ pub struct NsiCompiler {
     pub(super) date_save: bool,
     pub(super) current_overwrite: OverwriteMode,
     pub(super) last_overwrite: OverwriteMode,
+    pub(super) cur_compress_mode: CompressMode,
+    pub(super) cur_datablock_optimize: bool,
+    pub(super) cur_compress_level: u32,
     pub(super) compressor_set: bool,
     pub(super) compressor_final: bool,
     pub(super) target_locked: bool,
@@ -134,6 +167,15 @@ pub struct NsiCompiler {
 impl NsiCompiler {
     /// Create a new `NsiCompiler` configured for `cwd`, optional `nsis_dir`, and `options`.
     pub fn new(cwd: PathBuf, nsis_dir: Option<PathBuf>, options: &FrontendOptions) -> Self {
+        Self::new_with_epoch(cwd, nsis_dir, options, None)
+    }
+
+    pub(crate) fn new_with_epoch(
+        cwd: PathBuf,
+        nsis_dir: Option<PathBuf>,
+        options: &FrontendOptions,
+        source_date_epoch_override: Option<i64>,
+    ) -> Self {
         // Start with an empty catalog so explicit `LoadLanguageFile "...English.nlf"` never
         // collides with a pre-inserted default English table; synthesize English at finalize if empty.
         let mut ir = InstallerIr {
@@ -141,8 +183,11 @@ impl NsiCompiler {
             ..InstallerIr::default()
         };
 
+        let source_date_epoch = resolve_source_date_epoch(source_date_epoch_override, options);
+        ir.config.source_date_epoch = source_date_epoch;
+
         // Apply caller target architecture override BEFORE initializing `PreprocState` and `PluginRegistry`
-        // so `NSIS_CPU`, `NSIS_PTR_SIZE`, `NSIS_AMD64`, `NSIS_UNICODE`, and plugin dir lookups match.
+        // so `NSIS_CPU`, `NSIS_PTR_SIZE`, `NSIS_AMD64`, `NSIS_ARM64`, `NSIS_UNICODE`, and plugin dir lookups match.
         if let Some(arch) = options.target_arch_override {
             ir.config.target_arch = arch;
             if arch.is_64bit() {
@@ -152,8 +197,17 @@ impl NsiCompiler {
 
         let arch = ir.config.target_arch;
         let unicode = ir.config.unicode;
+        let cur_compress_mode = ir.config.compress_mode;
+        let cur_datablock_optimize = ir.config.datablock_optimize;
+        let cur_compress_level = ir.config.compress_level;
 
-        let mut pp = PreprocState::new(cwd, nsis_dir.clone(), arch, unicode);
+        let mut pp = PreprocState::new_with_epoch(
+            cwd,
+            nsis_dir.clone(),
+            arch,
+            unicode,
+            source_date_epoch,
+        );
         for inc_dir in &options.include_dirs {
             pp.include_dirs.push(inc_dir.clone());
         }
@@ -185,6 +239,9 @@ impl NsiCompiler {
             date_save: true,
             current_overwrite: OverwriteMode::On,
             last_overwrite: OverwriteMode::On,
+            cur_compress_mode,
+            cur_datablock_optimize,
+            cur_compress_level,
             compressor_set: false,
             compressor_final: false,
             target_locked: false,
@@ -211,7 +268,18 @@ impl NsiCompiler {
         no_config: bool,
         options: &FrontendOptions,
     ) -> Result<CompileResult> {
-        let mut compiler = Self::run_file(source, nsis_dir, no_config, options, None)?;
+        Self::compile_file_with_epoch(source, nsis_dir, no_config, options, None)
+    }
+
+    pub(crate) fn compile_file_with_epoch(
+        source: &Path,
+        nsis_dir: Option<PathBuf>,
+        no_config: bool,
+        options: &FrontendOptions,
+        source_date_epoch: Option<i64>,
+    ) -> Result<CompileResult> {
+        let mut compiler =
+            Self::run_file(source, nsis_dir, no_config, options, None, source_date_epoch)?;
         compiler.finish(options)
     }
 
@@ -223,8 +291,26 @@ impl NsiCompiler {
         no_config: bool,
         options: &FrontendOptions,
     ) -> Result<CompileResult> {
-        let mut compiler =
-            Self::run_str(content, virtual_name, nsis_dir, no_config, options, None)?;
+        Self::compile_str_with_epoch(content, virtual_name, nsis_dir, no_config, options, None)
+    }
+
+    pub(crate) fn compile_str_with_epoch(
+        content: &str,
+        virtual_name: &str,
+        nsis_dir: Option<PathBuf>,
+        no_config: bool,
+        options: &FrontendOptions,
+        source_date_epoch: Option<i64>,
+    ) -> Result<CompileResult> {
+        let mut compiler = Self::run_str(
+            content,
+            virtual_name,
+            nsis_dir,
+            no_config,
+            options,
+            None,
+            source_date_epoch,
+        )?;
         compiler.finish(options)
     }
 
@@ -236,12 +322,30 @@ impl NsiCompiler {
         options: &FrontendOptions,
         safe_mode: bool,
     ) -> Result<String> {
+        Self::preprocess_file_with_epoch(source, nsis_dir, no_config, options, safe_mode, None)
+    }
+
+    pub(crate) fn preprocess_file_with_epoch(
+        source: &Path,
+        nsis_dir: Option<PathBuf>,
+        no_config: bool,
+        options: &FrontendOptions,
+        safe_mode: bool,
+        source_date_epoch: Option<i64>,
+    ) -> Result<String> {
         let mode = if safe_mode {
             PreprocessMode::Safe
         } else {
             PreprocessMode::Full
         };
-        let compiler = Self::run_file(source, nsis_dir, no_config, options, Some(mode))?;
+        let compiler = Self::run_file(
+            source,
+            nsis_dir,
+            no_config,
+            options,
+            Some(mode),
+            source_date_epoch,
+        )?;
         compiler.finish_preprocess()
     }
 
@@ -254,13 +358,40 @@ impl NsiCompiler {
         options: &FrontendOptions,
         safe_mode: bool,
     ) -> Result<String> {
+        Self::preprocess_str_with_epoch(
+            content,
+            virtual_name,
+            nsis_dir,
+            no_config,
+            options,
+            safe_mode,
+            None,
+        )
+    }
+
+    pub(crate) fn preprocess_str_with_epoch(
+        content: &str,
+        virtual_name: &str,
+        nsis_dir: Option<PathBuf>,
+        no_config: bool,
+        options: &FrontendOptions,
+        safe_mode: bool,
+        source_date_epoch: Option<i64>,
+    ) -> Result<String> {
         let mode = if safe_mode {
             PreprocessMode::Safe
         } else {
             PreprocessMode::Full
         };
-        let compiler =
-            Self::run_str(content, virtual_name, nsis_dir, no_config, options, Some(mode))?;
+        let compiler = Self::run_str(
+            content,
+            virtual_name,
+            nsis_dir,
+            no_config,
+            options,
+            Some(mode),
+            source_date_epoch,
+        )?;
         compiler.finish_preprocess()
     }
 
@@ -270,8 +401,11 @@ impl NsiCompiler {
         no_config: bool,
         options: &FrontendOptions,
         ppo_mode: Option<PreprocessMode>,
+        source_date_epoch: Option<i64>,
     ) -> Result<Self> {
-        let abs_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+        let resolved_source = resolve_path_ci_fallback(source);
+        let abs_source =
+            fs::canonicalize(&resolved_source).unwrap_or_else(|_| resolved_source.clone());
         let default_cwd = abs_source
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -279,7 +413,7 @@ impl NsiCompiler {
             .unwrap_or_else(|| PathBuf::from("."));
         let cwd = options.base_dir.clone().unwrap_or(default_cwd);
 
-        let mut compiler = Self::new(cwd, nsis_dir, options);
+        let mut compiler = Self::new_with_epoch(cwd, nsis_dir, options, source_date_epoch);
         compiler.preprocess_only = ppo_mode;
         if !no_config && !options_has_noconfig(options) {
             compiler.load_nsisconf()?;
@@ -295,6 +429,7 @@ impl NsiCompiler {
         no_config: bool,
         options: &FrontendOptions,
         ppo_mode: Option<PreprocessMode>,
+        source_date_epoch: Option<i64>,
     ) -> Result<Self> {
         let cwd = options
             .base_dir
@@ -302,7 +437,7 @@ impl NsiCompiler {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let mut compiler = Self::new(cwd, nsis_dir, options);
+        let mut compiler = Self::new_with_epoch(cwd, nsis_dir, options, source_date_epoch);
         compiler.preprocess_only = ppo_mode;
         if !no_config && !options_has_noconfig(options) {
             compiler.load_nsisconf()?;
@@ -331,7 +466,7 @@ impl NsiCompiler {
             .map(PathBuf::from)
             .or_else(|| self.pp.nsis_dir.clone());
         if let Some(dir) = sys_dir {
-            let conf = dir.join("nsisconf.nsh");
+            let conf = resolve_path_ci_fallback(&dir.join("nsisconf.nsh"));
             if conf.is_file() {
                 let canon = fs::canonicalize(&conf).unwrap_or_else(|_| conf.clone());
                 self.include_file_path(&conf, CharsetSpec::Auto)?;
@@ -375,7 +510,14 @@ impl NsiCompiler {
         })?;
         let display_name = path.display().to_string();
         let span = SourceSpan::new(&display_name, 0);
-        let decoded = decode_bytes_with_default(&bytes, charset, self.ir.config.unicode, &span)?;
+        let decoded = match decode_bytes_with_default(&bytes, charset, self.ir.config.unicode, &span)
+        {
+            Ok(text) => text,
+            Err(mut err) => {
+                err.enrich_span("", &self.pp.call_stack);
+                return Err(err);
+            }
+        };
 
         self.pp.include_depth += 1;
         let saved = self.pp.push_file_predefines(path, true);
@@ -390,6 +532,16 @@ impl NsiCompiler {
         self.pp.include_depth -= 1;
 
         res
+    }
+
+    #[inline]
+    pub(super) fn in_section_or_function(&self) -> bool {
+        self.active_code.is_some()
+    }
+
+    #[inline]
+    pub(super) fn in_uninstaller(&self) -> bool {
+        self.uninstall_mode
     }
 
     pub(super) fn current_plugin_target(&self) -> PluginTarget {
@@ -449,7 +601,15 @@ impl NsiCompiler {
         source_name: &str,
         is_macro: bool,
     ) -> Result<()> {
+        let saved_line = self.pp.defines.snapshot_line();
+        let macro_prefix = if is_macro {
+            saved_line.as_deref()
+        } else {
+            None
+        };
         let mut cursor = 0usize;
+        let mut result = Ok(());
+
         while cursor < lines.len() {
             let line_no = cursor + 1;
             let raw = lines[cursor].trim_end_matches(['\r', '\n', ' ', '\t']);
@@ -460,15 +620,19 @@ impl NsiCompiler {
                 continue;
             }
 
-            let saved_line = self.pp.push_line_predefine(line_no, is_macro);
-            let expanded = self.pp.expand_line(raw);
+            self.pp.defines.set_line_in_place(macro_prefix, line_no);
+            let expanded = self.pp.expand_line_cow(raw);
             let span = SourceSpan::new(source_name, line_no);
 
-            let res = self.do_parse(&expanded, lines, &mut cursor, &span);
-            self.pp.pop_line_predefine(saved_line);
-            res?;
+            if let Err(mut err) = self.do_parse(&expanded, lines, &mut cursor, &span) {
+                err.enrich_span(raw, &self.pp.call_stack);
+                result = Err(err);
+                break;
+            }
         }
-        Ok(())
+
+        self.pp.defines.restore_line(saved_line);
+        result
     }
 
     fn do_parse(

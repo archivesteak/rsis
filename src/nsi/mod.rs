@@ -19,10 +19,13 @@ use std::path::{Path, PathBuf};
 use crate::ir::{FrontendKind, FrontendOptions, InstallerFrontend, InstallerIr, IrError};
 
 pub use crate::nsi::compiler::{CompileResult, NsiCompiler};
-pub use crate::nsi::error::{NsiError, NsiWarning, Result, SourceSpan};
+pub use crate::nsi::error::{CallFrame, NsiError, NsiWarning, Result, SourceSpan};
 pub use crate::nsi::lexer::{CharsetSpec, LineParseError, LineParser};
 pub use crate::nsi::plugins::{PluginCommandInfo, PluginRegistry, PluginTarget};
-pub use crate::nsi::preproc::{DefineMap, ExitCodeCmp, MacroDef, PackHdrSpec, PostBuildCmd, PreprocState};
+pub use crate::nsi::preproc::{
+    resolve_path_ci_fallback, DefineMap, ExitCodeCmp, MacroDef, PackHdrSpec, PostBuildCmd,
+    PreprocState,
+};
 pub use crate::nsi::tokens::{lookup_token, Placement, TokenId, TokenSpec};
 
 /// NSIS `.nsi` / `.nsh` frontend implementing [`crate::ir::InstallerFrontend`].
@@ -32,6 +35,7 @@ pub use crate::nsi::tokens::{lookup_token, Placement, TokenId, TokenSpec};
 pub struct NsiFrontend {
     nsis_dir: Option<PathBuf>,
     no_config: bool,
+    source_date_epoch: Option<i64>,
 }
 
 impl NsiFrontend {
@@ -46,12 +50,20 @@ impl NsiFrontend {
         Self {
             nsis_dir: Some(nsis_dir.into()),
             no_config: false,
+            source_date_epoch: None,
         }
     }
 
     /// Disable automatic loading of `${NSISDIR}/nsisconf.nsh` (equivalent to `makensis /NOCONFIG`).
     pub fn no_config(mut self, disable: bool) -> Self {
         self.no_config = disable;
+        self
+    }
+
+    /// Pin an explicit `SOURCE_DATE_EPOCH` Unix timestamp override for reproducible builds
+    /// (takes precedence over `FrontendOptions::defines` and the `SOURCE_DATE_EPOCH` env var).
+    pub fn source_date_epoch(mut self, epoch: Option<i64>) -> Self {
+        self.source_date_epoch = epoch;
         self
     }
 
@@ -85,7 +97,13 @@ impl NsiFrontend {
         options: &FrontendOptions,
     ) -> Result<CompileResult> {
         let nsis_dir = self.effective_nsis_dir(options);
-        NsiCompiler::compile_file(source, nsis_dir, self.no_config, options)
+        NsiCompiler::compile_file_with_epoch(
+            source,
+            nsis_dir,
+            self.no_config,
+            options,
+            self.source_date_epoch,
+        )
     }
 
     /// Compile an in-memory `.nsi` script and return full diagnostics.
@@ -96,7 +114,14 @@ impl NsiFrontend {
         options: &FrontendOptions,
     ) -> Result<CompileResult> {
         let nsis_dir = self.effective_nsis_dir(options);
-        NsiCompiler::compile_str(content, virtual_name, nsis_dir, self.no_config, options)
+        NsiCompiler::compile_str_with_epoch(
+            content,
+            virtual_name,
+            nsis_dir,
+            self.no_config,
+            options,
+            self.source_date_epoch,
+        )
     }
 
     /// Preprocess an `.nsi` file on disk (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`),
@@ -112,7 +137,14 @@ impl NsiFrontend {
         safe_mode: bool,
     ) -> Result<String> {
         let nsis_dir = self.effective_nsis_dir(options);
-        NsiCompiler::preprocess_file(path, nsis_dir, self.no_config, options, safe_mode)
+        NsiCompiler::preprocess_file_with_epoch(
+            path,
+            nsis_dir,
+            self.no_config,
+            options,
+            safe_mode,
+            self.source_date_epoch,
+        )
     }
 
     /// Preprocess an in-memory `.nsi` script (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`),
@@ -125,13 +157,14 @@ impl NsiFrontend {
         safe_mode: bool,
     ) -> Result<String> {
         let nsis_dir = self.effective_nsis_dir(options);
-        NsiCompiler::preprocess_str(
+        NsiCompiler::preprocess_str_with_epoch(
             content,
             virtual_name,
             nsis_dir,
             self.no_config,
             options,
             safe_mode,
+            self.source_date_epoch,
         )
     }
 }

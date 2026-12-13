@@ -30,9 +30,18 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
 /// 2. `NSISDIR` provided via `-D`/`/D` defines (if any)
 /// 3. `RSISDIR` environment variable
 /// 4. `NSISDIR` environment variable
-/// 5. `C:\Program Files (x86)\NSIS` if present on disk
-/// 6. `C:\Program Files\NSIS` if present on disk
-/// 7. `D:\NSIS` if present on disk
+/// 5. Standard Windows (`C:\Program Files (x86)\NSIS`, `C:\Program Files\NSIS`, `D:\NSIS`)
+///    and POSIX/macOS (`/usr/share/nsis`, `/usr/local/share/nsis`, `/opt/homebrew/share/nsis`)
+///    installation paths if present on disk
+const DEFAULT_NSIS_DIRS: &[&str] = &[
+    r"C:\Program Files (x86)\NSIS",
+    r"C:\Program Files\NSIS",
+    r"D:\NSIS",
+    "/usr/share/nsis",
+    "/usr/local/share/nsis",
+    "/opt/homebrew/share/nsis",
+];
+
 pub fn resolve_nsis_dir(
     explicit: Option<&Path>,
     define_nsis_dir: Option<&Path>,
@@ -53,11 +62,8 @@ pub fn resolve_nsis_dir(
     if let Some(val) = env::var_os("NSISDIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(val));
     }
-    for candidate in [
-        Path::new(r"C:\Program Files (x86)\NSIS"),
-        Path::new(r"C:\Program Files\NSIS"),
-        Path::new(r"D:\NSIS"),
-    ] {
+    for raw in DEFAULT_NSIS_DIRS {
+        let candidate = Path::new(raw);
         if candidate.is_dir() {
             return Some(candidate.to_path_buf());
         }
@@ -201,11 +207,8 @@ pub fn is_protected_dir(dir: &Path, nsis_dir: Option<&Path>) -> bool {
             return true;
         }
     }
-    for default_nsis in [
-        Path::new(r"C:\Program Files (x86)\NSIS"),
-        Path::new(r"C:\Program Files\NSIS"),
-        Path::new(r"D:\NSIS"),
-    ] {
+    for raw in DEFAULT_NSIS_DIRS {
+        let default_nsis = Path::new(raw);
         if default_nsis.is_dir() && path_is_within(dir, default_nsis) {
             return true;
         }

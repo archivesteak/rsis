@@ -1,4 +1,4 @@
-//! Modern `clap` CLI definition for `rsis` subcommands (`build`, `dump-ir`, `inspect`, `build-stubs`).
+//! Modern `clap` CLI definition for `rsis` subcommands (`build`, `dump-ir`, `inspect`, `diff`, `build-stubs`).
 
 use std::path::PathBuf;
 
@@ -31,6 +31,9 @@ pub enum Commands {
 
     /// Inspect an existing NSIS installer executable (PE metadata, overlay, CRC32, headers, and blocks).
     Inspect(InspectArgs),
+
+    /// Structurally compare two NSIS/RSIS installer executables.
+    Diff(DiffArgs),
 
     /// Build `stub` release variants and copy them into the stub output directory.
     BuildStubs(BuildStubsArgs),
@@ -69,6 +72,9 @@ pub enum ArchArg {
     /// 64-bit x86-64 / AMD64 (`amd64-unicode`).
     #[value(alias = "amd64")]
     X64,
+    /// 64-bit ARM64 / AArch64 (`arm64-unicode`).
+    #[value(alias = "aarch64")]
+    Arm64,
 }
 
 impl From<ArchArg> for TargetArch {
@@ -76,6 +82,7 @@ impl From<ArchArg> for TargetArch {
         match value {
             ArchArg::X86 => TargetArch::X86,
             ArchArg::X64 => TargetArch::X64,
+            ArchArg::Arm64 => TargetArch::Arm64,
         }
     }
 }
@@ -106,7 +113,7 @@ pub struct BuildArgs {
     #[arg(long = "nsis-dir", value_name = "DIR")]
     pub nsis_dir: Option<PathBuf>,
 
-    /// Override target CPU architecture (`x86` or `x64`).
+    /// Override target CPU architecture (`x86`, `x64`, or `arm64`).
     #[arg(long, value_enum)]
     pub arch: Option<ArchArg>,
 
@@ -125,6 +132,18 @@ pub struct BuildArgs {
     /// Do not change compilation base directory to the script's directory.
     #[arg(long = "no-cd")]
     pub no_cd: bool,
+
+    /// Produce deterministic, reproducible installer output (uses `SOURCE_DATE_EPOCH` if set, otherwise epoch `0`).
+    #[arg(long)]
+    pub reproducible: bool,
+
+    /// Treat compiler and frontend warnings as fatal errors (also accepts `-W` / `-Werror`).
+    #[arg(short = 'W', long = "warnings-as-errors", alias = "Werror")]
+    pub warnings_as_errors: bool,
+
+    /// Print a concise size and compression breakdown (PE stub, `.rsrc`, padding, header, datablock, uninstaller, ratio).
+    #[arg(long)]
+    pub stats: bool,
 }
 
 /// Arguments for `rsis dump-ir`.
@@ -152,6 +171,18 @@ pub struct DumpIrArgs {
     /// Do not change compilation base directory to the script's directory.
     #[arg(long = "no-cd")]
     pub no_cd: bool,
+
+    /// Produce deterministic, reproducible installer output (uses `SOURCE_DATE_EPOCH` if set, otherwise epoch `0`).
+    #[arg(long)]
+    pub reproducible: bool,
+
+    /// Treat compiler and frontend warnings as fatal errors (also accepts `-W` / `-Werror`).
+    #[arg(short = 'W', long = "warnings-as-errors", alias = "Werror")]
+    pub warnings_as_errors: bool,
+
+    /// Print a concise size and compression breakdown (PE stub, `.rsrc`, padding, header, datablock, uninstaller, ratio).
+    #[arg(long)]
+    pub stats: bool,
 }
 
 /// Arguments for `rsis inspect`.
@@ -167,6 +198,32 @@ pub struct InspectArgs {
     /// Skip CRC32 verification failure and inspect corrupted or modified installers anyway.
     #[arg(long = "ignore-crc")]
     pub ignore_crc: bool,
+
+    /// Disassemble NSIS VM bytecode instructions (`NB_ENTRIES`) with labels and resolved operands.
+    #[arg(long)]
+    pub disasm: bool,
+
+    /// Print detailed size breakdown (PE stub, `.rsrc`, padding, header blocks, uninstaller, files, dedup savings).
+    #[arg(long)]
+    pub breakdown: bool,
+}
+
+/// Arguments for `rsis diff`.
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// First NSIS/RSIS installer executable (`.exe`).
+    pub left: PathBuf,
+
+    /// Second NSIS/RSIS installer executable (`.exe`).
+    pub right: PathBuf,
+
+    /// Output structured diff report as pretty-printed JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Skip CRC32 verification failure when inspecting corrupted or modified installers.
+    #[arg(long = "ignore-crc")]
+    pub ignore_crc: bool,
 }
 
 /// Arguments for `rsis build-stubs`.
@@ -176,7 +233,7 @@ pub struct BuildStubsArgs {
     #[arg(long = "out-dir", value_name = "DIR")]
     pub out_dir: Option<PathBuf>,
 
-    /// Comma-separated target architectures to build (e.g., `x86,x64`, `x86`, `x64`).
+    /// Comma-separated target architectures to build (e.g., `x86,x64`, `x86`, `x64`, `arm64`).
     #[arg(long, default_value = "x86,x64", value_delimiter = ',')]
     pub arches: Vec<String>,
 }

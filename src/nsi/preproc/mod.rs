@@ -9,19 +9,23 @@ mod fmt;
 mod text_ops;
 mod version;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use chrono::{DateTime, Local};
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 
 use crate::ir::TargetArch;
 use crate::nsi::ascii_ci::{AsciiCi, AsciiCiRef};
-use crate::nsi::error::{NsiError, NsiWarning, Result, SourceSpan};
+use crate::nsi::error::{CallFrame, NsiError, NsiWarning, Result, SourceSpan};
 
 pub use fmt::format_intfmt;
-pub use text_ops::{normalize_slashes, wildcard_match_ci};
+pub use text_ops::{normalize_slashes, resolve_path_ci_fallback, wildcard_match_ci};
 pub use version::read_pe_version_info;
 
 /// Maximum nested `!include` depth (upstream NSIS uses 10; allow 32 for complex scripts).
@@ -34,11 +38,83 @@ pub const NSIS_VERSION_STR: &str = "v3.12";
 /// Packed NSIS version matching `makensis /HDRINFO` (`0x03012000`).
 pub const NSIS_PACKED_VERSION_STR: &str = "0x03012000";
 
-/// Case-insensitive symbol definition table (`DefineList` port) with zero-allocation lookups.
+/// Dedicated O(1) slots for hot built-in predefines so per-line/file/macro/scope
+/// updates never mutate or shift the underlying `IndexMap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum FastSlot {
+    Line = 0,
+    File = 1,
+    FileDir = 2,
+    Timestamp = 3,
+    Macro = 4,
+    Global = 5,
+    Section = 6,
+    Function = 7,
+    PageEx = 8,
+    Uninstall = 9,
+}
+
+impl FastSlot {
+    const COUNT: usize = 10;
+    const NAMES: [&'static str; Self::COUNT] = [
+        "__LINE__",
+        "__FILE__",
+        "__FILEDIR__",
+        "__TIMESTAMP__",
+        "__MACRO__",
+        "__GLOBAL__",
+        "__SECTION__",
+        "__FUNCTION__",
+        "__PAGEEX__",
+        "__UNINSTALL__",
+    ];
+
+    #[inline]
+    fn from_name(name: &str) -> Option<Self> {
+        let b = name.as_bytes();
+        if b.len() < 8
+            || b[0] != b'_'
+            || b[1] != b'_'
+            || b[b.len() - 2] != b'_'
+            || b[b.len() - 1] != b'_'
+        {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("__LINE__") {
+            Some(Self::Line)
+        } else if name.eq_ignore_ascii_case("__FILE__") {
+            Some(Self::File)
+        } else if name.eq_ignore_ascii_case("__FILEDIR__") {
+            Some(Self::FileDir)
+        } else if name.eq_ignore_ascii_case("__TIMESTAMP__") {
+            Some(Self::Timestamp)
+        } else if name.eq_ignore_ascii_case("__MACRO__") {
+            Some(Self::Macro)
+        } else if name.eq_ignore_ascii_case("__GLOBAL__") {
+            Some(Self::Global)
+        } else if name.eq_ignore_ascii_case("__SECTION__") {
+            Some(Self::Section)
+        } else if name.eq_ignore_ascii_case("__FUNCTION__") {
+            Some(Self::Function)
+        } else if name.eq_ignore_ascii_case("__PAGEEX__") {
+            Some(Self::PageEx)
+        } else if name.eq_ignore_ascii_case("__UNINSTALL__") {
+            Some(Self::Uninstall)
+        } else {
+            None
+        }
+    }
+}
+
+/// Case-insensitive symbol definition table (`DefineList` port) with zero-allocation lookups
+/// and O(1) fast-path slots for hot dynamic predefines (`__LINE__`, `__FILE__`, `__MACRO__`, etc.).
 #[derive(Debug, Clone, Default)]
 pub struct DefineMap {
     /// Keyed by case-insensitive `AsciiCi` (preserving original symbol casing) -> value.
     inner: IndexMap<AsciiCi, String>,
+    /// O(1) direct storage for hot dynamic predefines.
+    fast: [Option<String>; FastSlot::COUNT],
 }
 
 impl DefineMap {
@@ -46,19 +122,33 @@ impl DefineMap {
         Self::default()
     }
 
-    /// Look up symbol value (case-insensitive, zero allocation).
+    /// Look up symbol value (case-insensitive, zero allocation, O(1)).
     pub fn get(&self, name: &str) -> Option<&str> {
+        if let Some(slot) = FastSlot::from_name(name) {
+            return self.fast[slot as usize].as_deref();
+        }
         self.inner.get(&AsciiCiRef(name)).map(String::as_str)
     }
 
-    /// Returns `true` if `name` is defined (case-insensitive, zero allocation).
+    /// Returns `true` if `name` is defined (case-insensitive, zero allocation, O(1)).
     pub fn contains(&self, name: &str) -> bool {
+        if let Some(slot) = FastSlot::from_name(name) {
+            return self.fast[slot as usize].is_some();
+        }
         self.inner.contains_key(&AsciiCiRef(name))
     }
 
     /// Add a symbol only if not already defined. Returns `true` if added, `false` if already exists.
     pub fn add(&mut self, name: impl Into<String>, value: impl Into<String>) -> bool {
         let name = name.into();
+        if let Some(slot) = FastSlot::from_name(&name) {
+            let entry = &mut self.fast[slot as usize];
+            if entry.is_some() {
+                return false;
+            }
+            *entry = Some(value.into());
+            return true;
+        }
         if self.inner.contains_key(&AsciiCiRef(&name)) {
             return false;
         }
@@ -70,6 +160,10 @@ impl DefineMap {
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         let value = value.into();
+        if let Some(slot) = FastSlot::from_name(&name) {
+            self.fast[slot as usize] = Some(value);
+            return;
+        }
         if let Some(slot) = self.inner.get_mut(&AsciiCiRef(&name)) {
             *slot = value;
         } else {
@@ -77,14 +171,48 @@ impl DefineMap {
         }
     }
 
-    /// Remove a symbol if present. Returns `true` if it existed.
+    /// Remove a symbol if present in O(1). Returns `true` if it existed.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.inner.shift_remove(&AsciiCiRef(name)).is_some()
+        if let Some(slot) = FastSlot::from_name(name) {
+            return self.fast[slot as usize].take().is_some();
+        }
+        self.inner.swap_remove(&AsciiCiRef(name)).is_some()
     }
 
-    /// Iterate over `(name, value)` pairs.
+    /// Update `__LINE__` in-place in O(1), reusing its string buffer without mutating `IndexMap`.
+    pub(crate) fn set_line_in_place(&mut self, prefix: Option<&str>, line: usize) {
+        let slot = &mut self.fast[FastSlot::Line as usize];
+        let buf = slot.get_or_insert_with(|| String::with_capacity(16));
+        buf.clear();
+        match prefix {
+            Some(prev) => {
+                let _ = write!(buf, "{prev}.{line}");
+            }
+            None => {
+                let _ = write!(buf, "{line}");
+            }
+        }
+    }
+
+    /// Snapshot the current `__LINE__` value (for saving once per file/macro stream).
+    pub(crate) fn snapshot_line(&self) -> Option<String> {
+        self.fast[FastSlot::Line as usize].clone()
+    }
+
+    /// Restore `__LINE__` in O(1) without touching `IndexMap`.
+    pub(crate) fn restore_line(&mut self, prev: Option<String>) {
+        self.fast[FastSlot::Line as usize] = prev;
+    }
+
+    /// Iterate over `(name, value)` pairs, including active built-in fast-slot symbols.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.inner.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+        let fast_iter = self.fast.iter().enumerate().filter_map(|(idx, val)| {
+            val.as_deref().map(|v| (FastSlot::NAMES[idx], v))
+        });
+        self.inner
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(fast_iter)
     }
 }
 
@@ -124,7 +252,7 @@ pub struct SavedFilePredefines {
 }
 
 /// External command exit-code comparison operator (`!system`, `!execute`, `!makensis`, `!finalize`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExitCodeCmp {
     Less,
     Greater,
@@ -162,18 +290,68 @@ impl ExitCodeCmp {
 }
 
 /// Post-build finalization command recorded by `!finalize` / `!uninstfinalize`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostBuildCmd {
     pub command: String,
     pub cmp_op: ExitCodeCmp,
     pub cmp_val: i32,
 }
 
+impl PostBuildCmd {
+    /// Returns `true` if `exit_code` satisfies this command's configured exit-code check.
+    #[inline]
+    pub fn check_exit_code(&self, exit_code: i32) -> bool {
+        self.cmp_op.check(exit_code, self.cmp_val)
+    }
+}
+
 /// Executable header packer recorded by `!packhdr`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackHdrSpec {
     pub temp_file: String,
     pub command: String,
+}
+
+#[cfg(feature = "compiler")]
+impl From<ExitCodeCmp> for crate::compiler::HookExitCmp {
+    #[inline]
+    fn from(cmp: ExitCodeCmp) -> Self {
+        match cmp {
+            ExitCodeCmp::Less => Self::Less,
+            ExitCodeCmp::Greater => Self::Greater,
+            ExitCodeCmp::NotEqual => Self::NotEqual,
+            ExitCodeCmp::Equal => Self::Equal,
+            ExitCodeCmp::Ignore => Self::Ignore,
+        }
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl From<&PackHdrSpec> for crate::compiler::PackHdrHook {
+    fn from(spec: &PackHdrSpec) -> Self {
+        Self::new(spec.temp_file.clone(), spec.command.clone())
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl From<PackHdrSpec> for crate::compiler::PackHdrHook {
+    fn from(spec: PackHdrSpec) -> Self {
+        Self::new(spec.temp_file, spec.command)
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl From<&PostBuildCmd> for crate::compiler::FinalizeHook {
+    fn from(cmd: &PostBuildCmd) -> Self {
+        Self::new(cmd.command.clone(), cmd.cmp_op.into(), cmd.cmp_val)
+    }
+}
+
+#[cfg(feature = "compiler")]
+impl From<PostBuildCmd> for crate::compiler::FinalizeHook {
+    fn from(cmd: PostBuildCmd) -> Self {
+        Self::new(cmd.command, cmd.cmp_op.into(), cmd.cmp_val)
+    }
 }
 
 /// Per-warning disposition for `!pragma warning`.
@@ -195,7 +373,7 @@ pub(super) struct WarningPolicy {
 #[derive(Debug)]
 pub struct PreprocState {
     pub defines: DefineMap,
-    macros: IndexMap<AsciiCi, MacroDef>,
+    macros: IndexMap<AsciiCi, Rc<MacroDef>>,
     pub if_stack: Vec<IfBlock>,
     pub include_dirs: Vec<PathBuf>,
     pub(super) memfiles: HashMap<String, String>,
@@ -203,6 +381,7 @@ pub struct PreprocState {
     counter: u64,
     pub cwd: PathBuf,
     pub nsis_dir: Option<PathBuf>,
+    pub source_date_epoch: Option<i64>,
     pub verbosity: i32,
     pub(super) verbose_stack: Vec<i32>,
     pub(super) warning_policy: WarningPolicy,
@@ -216,6 +395,8 @@ pub struct PreprocState {
     pub include_depth: usize,
     pub macro_depth: usize,
     pub current_macro: Option<String>,
+    /// Active `!include` / `!insertmacro` caller frames (outermost first).
+    pub call_stack: Vec<CallFrame>,
 }
 
 impl Drop for PreprocState {
@@ -228,8 +409,33 @@ impl Drop for PreprocState {
 }
 
 impl PreprocState {
-    /// Create a fresh preprocessor state initialized with NSIS v3.12 standard predefines.
+    /// Parse a valid integer Unix timestamp from the `SOURCE_DATE_EPOCH` environment variable.
+    pub fn parse_source_date_epoch_env() -> Option<i64> {
+        std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+    }
+
+    /// Create a fresh preprocessor state initialized with NSIS v3.12 standard predefines
+    /// (honoring `SOURCE_DATE_EPOCH` from the environment if present).
     pub fn new(cwd: PathBuf, nsis_dir: Option<PathBuf>, arch: TargetArch, unicode: bool) -> Self {
+        Self::new_with_epoch(
+            cwd,
+            nsis_dir,
+            arch,
+            unicode,
+            Self::parse_source_date_epoch_env(),
+        )
+    }
+
+    /// Create a fresh preprocessor state with an explicit optional `SOURCE_DATE_EPOCH` override.
+    pub fn new_with_epoch(
+        cwd: PathBuf,
+        nsis_dir: Option<PathBuf>,
+        arch: TargetArch,
+        unicode: bool,
+        source_date_epoch: Option<i64>,
+    ) -> Self {
         let mut state = Self {
             defines: DefineMap::new(),
             macros: IndexMap::new(),
@@ -240,6 +446,7 @@ impl PreprocState {
             counter: 0,
             cwd,
             nsis_dir: nsis_dir.clone(),
+            source_date_epoch,
             verbosity: 4,
             verbose_stack: Vec::new(),
             warning_policy: WarningPolicy::default(),
@@ -253,10 +460,11 @@ impl PreprocState {
             include_depth: 0,
             macro_depth: 0,
             current_macro: None,
+            call_stack: Vec::new(),
         };
 
         if let Some(ref dir) = nsis_dir {
-            let inc = dir.join("Include");
+            let inc = resolve_path_ci_fallback(&dir.join("Include"));
             if inc.is_dir() {
                 state.include_dirs.push(inc);
             }
@@ -267,11 +475,19 @@ impl PreprocState {
     }
 
     fn init_builtin_defines(&mut self, arch: TargetArch, unicode: bool) {
-        let now = Local::now();
-        self.defines
-            .set("__DATE__", now.format("%Y-%m-%d").to_string());
-        self.defines
-            .set("__TIME__", now.format("%H:%M:%S").to_string());
+        if let Some(epoch) = self.source_date_epoch {
+            let dt = fmt::utc_datetime_from_epoch(epoch);
+            self.defines
+                .set("__DATE__", dt.format("%Y-%m-%d").to_string());
+            self.defines
+                .set("__TIME__", dt.format("%H:%M:%S").to_string());
+        } else {
+            let now = Local::now();
+            self.defines
+                .set("__DATE__", now.format("%Y-%m-%d").to_string());
+            self.defines
+                .set("__TIME__", now.format("%H:%M:%S").to_string());
+        }
         self.defines.set("__GLOBAL__", "");
 
         self.defines.set("NSIS_VERSION", NSIS_VERSION_STR);
@@ -331,21 +547,25 @@ impl PreprocState {
             "NSIS_SUPPORT_STROPTS",
             "NSIS_SUPPORT_VERSION_INFO",
             "NSIS_UNICODE_MAKENSIS",
-            "NSIS_WIN32_MAKENSIS",
         ];
         for sym in FEATURE_DEFINES {
             self.defines.set(*sym, "");
         }
+        #[cfg(windows)]
+        self.defines.set("NSIS_WIN32_MAKENSIS", "");
+        #[cfg(target_pointer_width = "64")]
+        self.defines.set("NSIS_MAKENSIS64", "");
 
         self.update_target_defines(arch, unicode);
     }
 
     /// Synchronize target-dependent symbols (`NSIS_UNICODE`, `NSIS_CHAR_SIZE`, `NSIS_PTR_SIZE`,
-    /// `NSIS_CPU`, `NSIS_IX86`, `NSIS_AMD64`) when `Target` / `CPU` / `Unicode` changes.
+    /// `NSIS_CPU`, `NSIS_IX86`, `NSIS_AMD64`, `NSIS_ARM64`) when `Target` / `CPU` / `Unicode` changes.
     pub fn update_target_defines(&mut self, arch: TargetArch, unicode: bool) {
         self.defines.remove("NSIS_UNICODE");
         self.defines.remove("NSIS_IX86");
         self.defines.remove("NSIS_AMD64");
+        self.defines.remove("NSIS_ARM64");
         if unicode {
             self.defines.set("NSIS_UNICODE", "");
             self.defines.set("NSIS_CHAR_SIZE", "2");
@@ -363,6 +583,11 @@ impl PreprocState {
                 self.defines.set("NSIS_CPU", "amd64");
                 self.defines.set("NSIS_PTR_SIZE", "8");
                 self.defines.set("NSIS_AMD64", "1");
+            }
+            TargetArch::Arm64 => {
+                self.defines.set("NSIS_CPU", "arm64");
+                self.defines.set("NSIS_PTR_SIZE", "8");
+                self.defines.set("NSIS_ARM64", "1");
             }
         }
     }
@@ -419,7 +644,11 @@ impl PreprocState {
 
         self.defines.remove("__TIMESTAMP__");
         if real_file {
-            if let Ok(meta) = fs::metadata(path) {
+            if let Some(epoch) = self.source_date_epoch {
+                let dt = fmt::utc_datetime_from_epoch(epoch);
+                self.defines
+                    .set("__TIMESTAMP__", dt.format("%Y-%m-%d %H:%M:%S").to_string());
+            } else if let Ok(meta) = fs::metadata(path) {
                 if let Ok(mtime) = meta.modified() {
                     let dt: DateTime<Local> = mtime.into();
                     self.defines
@@ -448,26 +677,15 @@ impl PreprocState {
 
     /// Set `__LINE__` (as `line` or `<prev>.<line>` inside macros), returning previous `__LINE__`.
     pub fn push_line_predefine(&mut self, line: usize, is_macro: bool) -> Option<String> {
-        let old = self.defines.get("__LINE__").map(str::to_owned);
-        let new_val = if is_macro {
-            if let Some(ref prev) = old {
-                format!("{prev}.{line}")
-            } else {
-                line.to_string()
-            }
-        } else {
-            line.to_string()
-        };
-        self.defines.set("__LINE__", new_val);
+        let old = self.defines.snapshot_line();
+        let prefix = if is_macro { old.as_deref() } else { None };
+        self.defines.set_line_in_place(prefix, line);
         old
     }
 
-    /// Restore `__LINE__`.
+    /// Restore `__LINE__` in O(1).
     pub fn pop_line_predefine(&mut self, old: Option<String>) {
-        self.defines.remove("__LINE__");
-        if let Some(v) = old {
-            self.defines.set("__LINE__", v);
-        }
+        self.defines.restore_line(old);
     }
 
     /// Record a warning (respecting `!pragma warning`). Returns `Err` if escalated to error.
@@ -483,17 +701,22 @@ impl PreprocState {
             .or(self.warning_policy.default_action)
             .unwrap_or(WarningAction::Default);
 
+        let enriched_span = span.map(|mut s| {
+            s.set_callstack_if_empty(&self.call_stack);
+            s
+        });
+
         match action {
             WarningAction::Disable => Ok(()),
             WarningAction::Error => Err(NsiError::preproc(
-                span.unwrap_or_else(|| SourceSpan::new("<unknown>", 0)),
+                enriched_span.unwrap_or_else(|| SourceSpan::new("<unknown>", 0)),
                 format!("warning treated as error: {message}"),
             )),
             WarningAction::Default | WarningAction::Enable => {
                 self.warnings.push(NsiWarning {
                     code,
                     message,
-                    span,
+                    span: enriched_span,
                 });
                 Ok(())
             }
@@ -529,19 +752,20 @@ impl PreprocState {
         self.macros.contains_key(&AsciiCiRef(name))
     }
 
-    /// Look up a defined macro by name (case-insensitive, zero allocation).
-    pub fn get_macro(&self, name: &str) -> Option<&MacroDef> {
+    /// Look up a defined macro by name (case-insensitive, zero allocation, cheap `Rc` handle).
+    pub fn get_macro(&self, name: &str) -> Option<&Rc<MacroDef>> {
         self.macros.get(&AsciiCiRef(name))
     }
 
-    /// Register a new macro definition.
-    pub fn insert_macro(&mut self, mac: MacroDef) {
+    /// Register a new macro definition (wrapped in `Rc<MacroDef>` for O(1) `!insertmacro` calls).
+    pub fn insert_macro(&mut self, mac: impl Into<Rc<MacroDef>>) {
+        let mac = mac.into();
         self.macros.insert(AsciiCi::new(&mac.name), mac);
     }
 
-    /// Remove a macro definition by name (case-insensitive). Returns `true` if it existed.
+    /// Remove a macro definition by name (case-insensitive, O(1)). Returns `true` if it existed.
     pub fn remove_macro(&mut self, name: &str) -> bool {
-        self.macros.shift_remove(&AsciiCiRef(name)).is_some()
+        self.macros.swap_remove(&AsciiCiRef(name)).is_some()
     }
 
     /// Resolve a path against the virtual working directory `self.cwd`.
@@ -561,13 +785,31 @@ impl PreprocState {
     /// - Handles dynamic symbols `${__COUNTER__}`, `${U+XXXX}`, `${\n}`, `${\r}`, `${\t}`, `${$}`
     /// - Expands `$%ENVVAR%` recursively with cycle guard
     pub fn expand_line(&mut self, input: &str) -> String {
+        if !input.contains('$') {
+            return input.to_string();
+        }
         let mut out = String::with_capacity(input.len());
         let mut hist = HashSet::new();
         self.expand_into(input, &mut out, &mut hist);
         out
     }
 
+    /// Zero-allocation fast-path expansion returning `Cow::Borrowed` when `input` contains no `$`.
+    pub(crate) fn expand_line_cow<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        if !input.contains('$') {
+            return Cow::Borrowed(input);
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut hist = HashSet::new();
+        self.expand_into(input, &mut out, &mut hist);
+        Cow::Owned(out)
+    }
+
     fn expand_into(&mut self, input: &str, out: &mut String, hist: &mut HashSet<String>) {
+        if !input.contains('$') {
+            out.push_str(input);
+            return;
+        }
         let bytes = input.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -676,16 +918,17 @@ impl PreprocState {
     pub fn check_file_exists(&self, pattern: &str) -> bool {
         let resolved = self.resolve_path(pattern);
         if !pattern.contains(['*', '?']) {
-            return resolved.exists();
+            return resolve_path_ci_fallback(&resolved).exists();
         }
         let dir = resolved
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(self.cwd.as_path());
+        let dir = resolve_path_ci_fallback(dir);
         let Some(spec) = resolved.file_name().and_then(|s| s.to_str()) else {
             return false;
         };
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = fs::read_dir(&dir) else {
             return false;
         };
         for entry in entries.flatten() {

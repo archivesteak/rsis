@@ -21,9 +21,12 @@ use windows_sys::Win32::UI::Shell::{CSIDL_APPDATA, CSIDL_DESKTOPDIRECTORY, CSIDL
 
 use crate::cmdline::{extract_uninstaller_orig_dir, parse_command_line};
 use crate::components::{get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type};
-use crate::exec::{apply_uninstaller_icon_patches, execute_code_segment};
+use crate::exec::{
+    apply_uninstaller_icon_patches, execute_code_segment, strip_pe_authenticode_header,
+};
 use crate::fileform::{
-    load_headers_from_source, parse_header_blocks, ImageSource, SolidVerifyCtx,
+    compute_crc32_with, load_headers_from_source, parse_header_blocks, resolve_rtl_compute_crc32,
+    ImageSource, PeChecksum, SolidVerifyCtx,
 };
 use crate::plugin::{
     exch_stack, free_all_stack, pop_stack, push_stack, ExtraParameters, PluginRegistry, StackT,
@@ -38,7 +41,12 @@ use crate::tchar::{
     format_nsis_int, myatoi, read_tstr_ptr, strtoiptr, tstr_eq_ignore_case, tstr_len,
     validate_filename_str, validpathspec, write_tstr, IS_UNICODE, TChar,
 };
-use crate::win32_util::{get_reg_key_and_sam, get_reg_root_key, KEY_FROMSCRIPT};
+use crate::ui::is_allowed_link_url;
+use crate::win32_util::{
+    create_restricted_directory, get_reg_key_and_sam, get_reg_root_key, my_delete,
+    my_get_temp_file_name, restricted_security_descriptor, G_RESTRICTED_ACL, KEY_FROMSCRIPT,
+    SE_DACL_PROTECTED_FLAG,
+};
 
 // ============================================================================
 // 1. ABI Layout, Struct Sizes, and Field Offset Verification
@@ -1133,4 +1141,438 @@ fn m1_lstrcmpi_and_m2_hkey_sign_extension_and_m3_string_truncation() {
     state.strings_raw = st.into_bytes();
     let expanded = get_nsis_string(&state, off);
     assert_eq!(expanded.len(), NSIS_MAX_STRLEN - 1);
+}
+
+// ============================================================================
+// 8. Wave 2C Security, Authenticode DD[4], CRC32 Parity & Bounds Tests
+// ============================================================================
+
+#[test]
+fn wave2c_my_delete_does_not_recurse_into_ntfs_junction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("victim_target");
+    std::fs::create_dir(&target).expect("create victim_target");
+    let canary = target.join("canary.txt");
+    std::fs::write(&canary, b"DO NOT DELETE").expect("write canary");
+
+    let parent = dir.path().join("install_parent");
+    std::fs::create_dir(&parent).expect("create install_parent");
+    std::fs::write(parent.join("normal.txt"), b"ok to delete").expect("write normal.txt");
+
+    let nested_junc = parent.join("nested_junc");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &nested_junc.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .expect("invoke mklink /J");
+    assert!(status.success(), "mklink /J failed: {status}");
+    assert!(nested_junc.join("canary.txt").exists());
+
+    // 1. Recursive delete of parent containing a nested junction must unlink the junction
+    //    without touching the junction target or its canary file.
+    let state = StubState::new(null_mut(), OsInfo::default());
+    my_delete(&state, &parent.to_string_lossy(), DEL_DIR | DEL_RECURSE);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 0);
+    assert!(!parent.exists());
+    assert!(target.exists(), "junction target directory was deleted!");
+    assert_eq!(
+        std::fs::read(&canary).expect("canary must survive"),
+        b"DO NOT DELETE"
+    );
+
+    // 2. Root path itself is a junction with a trailing backslash: must unlink directly
+    //    without recursing into target!
+    let root_junc = dir.path().join("root_junc");
+    let status2 = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &root_junc.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .expect("invoke mklink /J (root)");
+    assert!(status2.success());
+    let root_with_slash = format!("{}\\", root_junc.to_string_lossy());
+    my_delete(&state, &root_with_slash, DEL_DIR | DEL_RECURSE);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 0);
+    assert!(!root_junc.exists());
+    assert!(target.exists(), "root junction target directory was deleted!");
+    assert_eq!(
+        std::fs::read(&canary).expect("canary must survive root junction unlink"),
+        b"DO NOT DELETE"
+    );
+}
+
+#[test]
+fn wave2c_restricted_acl_protected_and_no_delete_child() {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Security::{IsValidAcl, IsValidSecurityDescriptor, SE_DACL_PRESENT};
+
+    let sd = restricted_security_descriptor();
+    assert_eq!(sd.Control, SE_DACL_PRESENT | SE_DACL_PROTECTED_FLAG);
+    assert_eq!(sd.Control, 0x1004);
+    assert!(sd.Owner.is_null());
+    assert!(sd.Group.is_null());
+    assert!(!sd.Dacl.is_null());
+
+    // Windows itself must accept both the DACL and the Security Descriptor.
+    assert_ne!(unsafe { IsValidAcl(sd.Dacl) }, 0);
+    assert_ne!(
+        unsafe { IsValidSecurityDescriptor(&sd as *const _ as *mut _) },
+        0
+    );
+
+    // Verify 3-ACE header and exact access masks:
+    // Header: AclRevision=2, AclSize=72 (0x48), AceCount=3
+    assert_eq!(G_RESTRICTED_ACL[0], 0x0048_0002);
+    assert_eq!(G_RESTRICTED_ACL[1], 0x0000_0003);
+    // ACE 1 (NT AUTHORITY\SYSTEM): GENERIC_ALL
+    assert_eq!(G_RESTRICTED_ACL[3], 0x1000_0000);
+    // ACE 2 (BUILTIN\Administrators): GENERIC_ALL
+    assert_eq!(G_RESTRICTED_ACL[8], 0x1000_0000);
+    // ACE 3 (WORLD\Everyone): RX (0x0012_00A9), ZERO FILE_DELETE_CHILD (0x40), ZERO write bits
+    let everyone_mask = G_RESTRICTED_ACL[14];
+    assert_eq!(everyone_mask, 0x0012_00A9);
+    const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+    const WRITE_AND_DELETE_BITS: u32 =
+        0x0000_0002 | 0x0000_0004 | 0x0000_0010 | 0x0000_0040 | 0x0000_0100 | 0x0001_0000
+            | 0x0004_0000 | 0x0008_0000;
+    assert_eq!(everyone_mask & FILE_DELETE_CHILD, 0);
+    assert_eq!(everyone_mask & WRITE_AND_DELETE_BITS, 0);
+
+    // Verify CreateDirectoryW succeeds with our protected 3-ACE DACL.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let restricted = dir.path().join("restricted_dir");
+    let ec = create_restricted_directory(&restricted.to_string_lossy());
+    assert_eq!(ec, ERROR_SUCCESS);
+    assert!(restricted.is_dir());
+
+    // Also verify atomic CSPRNG temp file creation produces unique files.
+    let f1 = my_get_temp_file_name(&dir.path().to_string_lossy()).expect("temp file 1");
+    let f2 = my_get_temp_file_name(&dir.path().to_string_lossy()).expect("temp file 2");
+    assert_ne!(f1, f2);
+    assert!(std::path::Path::new(&f1).is_file());
+    assert!(std::path::Path::new(&f2).is_file());
+}
+
+#[test]
+fn wave2c_format_nsis_int_rejects_cwe134_unsafe_specifiers() {
+    // Safe integer formats still work identically (exact Win32 wsprintf semantics).
+    assert_eq!(format_nsis_int("%d", -42, false), "-42");
+    assert_eq!(format_nsis_int("%06i", 7, false), "000007");
+    assert_eq!(format_nsis_int("%#08x", 0xAB, false), "0x000000ab");
+    assert_eq!(
+        format_nsis_int("%I64d", -12345, cfg!(target_pointer_width = "64")),
+        "-12345"
+    );
+    assert_eq!(format_nsis_int("plain 100%%", 123, false), "plain 100%");
+
+    // Unsafe / varargs-overread / write specifiers MUST be rejected cleanly without crashing!
+    for bad in [
+        "%s",
+        "%S",
+        "%ls",
+        "%hs",
+        "%n",
+        "%hn",
+        "%p",
+        "%f",
+        "%g",
+        "%d %d",
+        "%x%u",
+        "%*d",
+        "%.*d",
+        "%10s",
+        "dangling %",
+        "%I64c",
+    ] {
+        assert_eq!(
+            format_nsis_int(bad, 0x4141_4141usize as isize, false),
+            "",
+            "unsafe IntFmt {bad:?} must be rejected"
+        );
+    }
+}
+
+/// Builds a minimal valid PE32 (`0x010B`) or PE32+ (`0x020B`) stub prefix with a synthetic
+/// non-zero `OptionalHeader.CheckSum` and `DataDirectory[4]` (Authenticode Certificate Table).
+fn build_synthetic_signed_pe(is_pe64: bool) -> (Vec<u8>, usize, usize) {
+    let mut pe = vec![0u8; 1024];
+    pe[0] = b'M';
+    pe[1] = b'Z';
+    let e_lfanew = 0x80usize;
+    pe[60..64].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+    pe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+    let opt_size: u16 = if is_pe64 { 240 } else { 224 };
+    pe[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&opt_size.to_le_bytes());
+
+    let opt_off = e_lfanew + 24;
+    let magic: u16 = if is_pe64 { 0x020B } else { 0x010B };
+    pe[opt_off..opt_off + 2].copy_from_slice(&magic.to_le_bytes());
+
+    let csum_off = opt_off + 64;
+    pe[csum_off..csum_off + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+    let (num_rva_rel, dd_base_rel) = if is_pe64 { (108, 112) } else { (92, 96) };
+    pe[opt_off + num_rva_rel..opt_off + num_rva_rel + 4].copy_from_slice(&16u32.to_le_bytes());
+
+    let dd4_off = opt_off + dd_base_rel + 4 * 8;
+    pe[dd4_off..dd4_off + 4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    pe[dd4_off + 4..dd4_off + 8].copy_from_slice(&0x0000_2400u32.to_le_bytes());
+
+    (pe, csum_off, dd4_off)
+}
+
+#[test]
+fn wave2c_write_uninstaller_zeroes_authenticode_dd4_and_updates_checksum() {
+    // 1. Unit-test strip_pe_authenticode_header on both PE32 and PE32+.
+    for is_pe64 in [false, true] {
+        let (mut pe, csum_off, dd4_off) = build_synthetic_signed_pe(is_pe64);
+        assert_eq!(strip_pe_authenticode_header(&mut pe), Some(csum_off));
+        assert_eq!(&pe[dd4_off..dd4_off + 8], &[0u8; 8]);
+        assert_eq!(&pe[csum_off..csum_off + 4], &[0u8; 4]);
+    }
+
+    // 2. Malformed / truncated / huge e_lfanew must return None without panicking.
+    let mut bad = vec![0u8; 64];
+    bad[0] = b'M';
+    bad[1] = b'Z';
+    bad[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(strip_pe_authenticode_header(&mut bad), None);
+    assert_eq!(strip_pe_authenticode_header(&mut [0u8; 16]), None);
+
+    // 3. End-to-end Opcode::WriteUninstaller with a signed PE32+ stub prefix.
+    #[cfg(feature = "zlib")]
+    {
+        let mut patch = Vec::new();
+        patch.extend_from_slice(&4u32.to_le_bytes());
+        patch.extend_from_slice(&512u32.to_le_bytes());
+        patch.extend_from_slice(b"UICO");
+        patch.extend_from_slice(&0u32.to_le_bytes());
+
+        let uninst_tail = b"UNINST_OVERLAY_CONTENT_1234567890";
+        let entries: [&[u8]; 2] = [&patch, uninst_tail];
+        let (mut exe, offsets) = build_synthetic_installer(
+            CompressionMethod::Zlib,
+            cfg!(feature = "solid"),
+            0,
+            &entries,
+            &[],
+        );
+
+        // Replace the 1024-byte dummy prefix with a valid signed PE32+ header & recompute NSIS CRC.
+        let (signed_pe, csum_off, dd4_off) = build_synthetic_signed_pe(true);
+        exe[..1024].copy_from_slice(&signed_pe);
+        let crc_pos = exe.len() - 4;
+        let new_crc = compute_installer_crc32(&exe[..crc_pos]).unwrap();
+        exe[crc_pos..].copy_from_slice(&new_crc.to_le_bytes());
+
+        let loaded =
+            load_headers_from_source(ImageSource::from_memory(exe), 0, null_mut(), None, true)
+                .expect("load signed synthetic installer");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_path = dir.path().join("uninstall_unsigned.exe");
+        let mut st = StringTable::new(IS_UNICODE);
+        let s_out = st
+            .add_tokens(&[NsisToken::Literal(out_path.to_string_lossy().into_owned())])
+            .unwrap() as i32;
+
+        let mut state = StubState::new(null_mut(), OsInfo::default());
+        state.apply_parsed_headers(loaded.first_header, loaded.blocks, loaded.datablock);
+        state.strings_raw = st.into_bytes();
+        state.entries = vec![
+            Entry::new(
+                Opcode::WriteUninstaller,
+                [s_out, offsets[0] as i32, patch.len() as i32, s_out, 0, 0],
+            ),
+            Entry::new(Opcode::Ret, [0; 6]),
+        ];
+
+        assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+        assert_eq!(state.exec_flags_snapshot().exec_error, 0);
+
+        let written = std::fs::read(&out_path).expect("uninstaller written");
+        assert_eq!(&written[dd4_off..dd4_off + 8], &[0u8; 8]);
+        assert_eq!(&written[512..516], b"UICO");
+        assert_eq!(&written[1024..], uninst_tail);
+
+        // Verify stored CheckSum matches exact Windows PE CheckSum over the full uninstaller.
+        let stored_csum = u32::from_le_bytes([
+            written[csum_off],
+            written[csum_off + 1],
+            written[csum_off + 2],
+            written[csum_off + 3],
+        ]);
+        let mut zeroed_copy = written.clone();
+        zeroed_copy[csum_off..csum_off + 4].fill(0);
+        let mut expected = PeChecksum::new();
+        expected.update(&zeroed_copy);
+        assert_eq!(stored_csum, expected.finalize());
+    }
+}
+
+#[test]
+fn wave2c_rtl_compute_crc32_matches_nsis_crc32() {
+    let rtl = resolve_rtl_compute_crc32().expect("ntdll!RtlComputeCrc32 must resolve on Windows");
+    assert_eq!(compute_crc32_with(Some(rtl), 0, b""), 0);
+    assert_eq!(compute_crc32_with(Some(rtl), 0, b"123456789"), 0xCBF4_3926);
+    assert_eq!(
+        compute_crc32_with(Some(rtl), 0, b"123456789"),
+        rsis::format::nsis_crc32(0, b"123456789")
+    );
+
+    // 70 KiB pseudo-random buffer tested one-shot, with non-zero seed, and chunked.
+    let mut data = vec![0u8; 70 * 1024 + 13];
+    let mut x = 0xA55A_1234u32;
+    for b in &mut data {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *b = (x & 0xFF) as u8;
+    }
+
+    let one_shot_rtl = compute_crc32_with(Some(rtl), 0, &data);
+    let one_shot_ref = rsis::format::nsis_crc32(0, &data);
+    assert_eq!(one_shot_rtl, one_shot_ref);
+
+    let seeded_rtl = compute_crc32_with(Some(rtl), 0x1357_9BDF, &data[7..4099]);
+    let seeded_ref = rsis::format::nsis_crc32(0x1357_9BDF, &data[7..4099]);
+    assert_eq!(seeded_rtl, seeded_ref);
+
+    let mut streamed = 0u32;
+    for chunk in data.chunks(1021) {
+        streamed = compute_crc32_with(Some(rtl), streamed, chunk);
+    }
+    assert_eq!(streamed, one_shot_ref);
+}
+
+#[test]
+fn wave2c_richedit_url_scheme_filter_and_readmemory_bounds() {
+    assert!(is_allowed_link_url("http://nsis.sf.net/NSIS_Error"));
+    assert!(is_allowed_link_url("https://example.com/license?v=1"));
+    assert!(is_allowed_link_url("HTTPS://EXAMPLE.ORG"));
+    assert!(is_allowed_link_url("mailto:support@example.com"));
+    assert!(is_allowed_link_url("MAILTO:info@example.org"));
+
+    for blocked in [
+        "",
+        "http://",
+        "https://",
+        "mailto:",
+        "file:///C:/Windows/win.ini",
+        r"\\evil-host\share\payload.exe",
+        "javascript:alert(1)",
+        "ms-msdt:/id",
+        "cmd.exe",
+        "https://example.com\r\n",
+        "https://example.com\0bad",
+    ] {
+        assert!(!is_allowed_link_url(blocked), "must reject {blocked:?}");
+    }
+
+    // GETOSINFO_READMEMORY out-of-bounds offset or non-ABI address must safely yield 0.
+    let mut st = StringTable::new(IS_UNICODE);
+    let s_abi = st
+        .add_tokens(&[NsisToken::Literal(ABI_OSINFOADDRESS.to_string())])
+        .unwrap() as i32;
+    let s_bad_addr = st
+        .add_tokens(&[NsisToken::Literal("0x1000".into())])
+        .unwrap() as i32;
+    // offset = 64 == size_of::<ExecFlagsAndOsInfo>(), cb = 4 -> OOB!
+    let oob_spec = (size_of::<ExecFlagsAndOsInfo>() << 24) | 4;
+    let s_oob_spec = st
+        .add_tokens(&[NsisToken::Literal(oob_spec.to_string())])
+        .unwrap() as i32;
+    let valid_spec = 4usize;
+    let s_valid_spec = st
+        .add_tokens(&[NsisToken::Literal(valid_spec.to_string())])
+        .unwrap() as i32;
+
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    state.strings_raw = st.into_bytes();
+    state.entries = vec![
+        Entry::new(
+            Opcode::GetOsInfo,
+            [0, INST_0 as i32, s_abi, GETOSINFO_READMEMORY, s_oob_spec, 0],
+        ),
+        Entry::new(
+            Opcode::GetOsInfo,
+            [
+                0,
+                INST_1 as i32,
+                s_bad_addr,
+                GETOSINFO_READMEMORY,
+                s_valid_spec,
+                0,
+            ],
+        ),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+    assert_eq!(state.get_var(INST_0 as usize), "0");
+    assert_eq!(state.get_var(INST_1 as usize), "0");
+}
+
+#[cfg(feature = "zlib")]
+#[test]
+fn wave2c_extract_to_memory_cap_and_uninstaller_parm2_cap() {
+    let big = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(300); // 10,800 bytes
+    let tail = b"TAIL";
+    let entries: [&[u8]; 2] = [&big, tail];
+    let (exe, offsets) = build_synthetic_installer(
+        CompressionMethod::Zlib,
+        cfg!(feature = "solid"),
+        0,
+        &entries,
+        &[],
+    );
+    let mut loaded =
+        load_headers_from_source(ImageSource::from_memory(exe), 0, null_mut(), None, true)
+            .expect("load installer");
+
+    // Extract 10,800-byte entry into a 16-byte buffer: must cap cleanly at 16 bytes
+    // and still leave the sequential `-1` cursor positioned cleanly at entry 1!
+    let verify = SolidVerifyCtx::default();
+    let mut tiny = [0u8; 16];
+    let n = loaded
+        .datablock
+        .extract_to_memory(offsets[0] as i32, &mut tiny, verify)
+        .expect("capped extract_to_memory");
+    assert_eq!(n, 16);
+    assert_eq!(&tiny, &big[..16]);
+
+    let next_entry = loaded
+        .datablock
+        .read_entry_vec(-1, verify)
+        .expect("sequential read after capped extract_to_memory");
+    assert_eq!(next_entry, tail);
+
+    // Oversized WriteUninstaller parm2 (> file_hdr_size) must fail safely without OOM!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad_uninst = dir.path().join("bad_parm2.exe");
+    let mut st = StringTable::new(IS_UNICODE);
+    let s_bad = st
+        .add_tokens(&[NsisToken::Literal(bad_uninst.to_string_lossy().into_owned())])
+        .unwrap() as i32;
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    state.apply_parsed_headers(loaded.first_header, loaded.blocks, loaded.datablock);
+    state.strings_raw = st.into_bytes();
+    state.entries = vec![
+        Entry::new(
+            Opcode::WriteUninstaller,
+            [s_bad, 0, i32::MAX, s_bad, 0, 0],
+        ),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 1);
+    assert!(!bad_uninst.exists());
 }

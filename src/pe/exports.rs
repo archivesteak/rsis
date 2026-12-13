@@ -150,7 +150,20 @@ impl DllExportReader {
 
         let mut names_reader = BinaryReader::with_offset(pe_bytes, names_off)?;
         let mut ord_reader = BinaryReader::with_offset(pe_bytes, ordinals_off)?;
-        let mut exports = Vec::with_capacity(number_of_names as usize);
+        let max_possible_names = pe_bytes.len() / 4;
+        if (number_of_names as usize) > names_reader.remaining() / 4 {
+            return Err(PeError::InvalidExportDirectory(format!(
+                "NumberOfNames ({number_of_names}) exceeds remaining AddressOfNames table bytes ({})",
+                names_reader.remaining()
+            )));
+        }
+        if (number_of_names as usize) > ord_reader.remaining() / 2 {
+            return Err(PeError::InvalidExportDirectory(format!(
+                "NumberOfNames ({number_of_names}) exceeds remaining AddressOfNameOrdinals table bytes ({})",
+                ord_reader.remaining()
+            )));
+        }
+        let mut exports = Vec::with_capacity((number_of_names as usize).min(max_possible_names));
 
         for _ in 0..number_of_names {
             let sym_name_rva = names_reader.read_u32("AddressOfNames[i]")?;
@@ -166,8 +179,13 @@ impl DllExportReader {
             let name = read_cstr_at(pe_bytes, sym_name_off, "export symbol name")?;
 
             let func_rva = if ord_index < number_of_functions {
+                let func_byte_off = (ord_index as usize)
+                    .checked_mul(4)
+                    .ok_or_else(|| {
+                        PeError::InvalidExportDirectory("AddressOfFunctions index overflow".into())
+                    })?;
                 let func_entry_off = funcs_off
-                    .checked_add((ord_index as usize) * 4)
+                    .checked_add(func_byte_off)
                     .ok_or_else(|| {
                         PeError::InvalidExportDirectory("AddressOfFunctions index overflow".into())
                     })?;

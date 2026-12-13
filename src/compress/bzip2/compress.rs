@@ -4,7 +4,7 @@
 
 use std::io::{self, Write};
 
-use super::blocksort::block_sort;
+use super::blocksort::{block_sort, BlockSortScratch};
 use super::huffman::{assign_codes, make_code_lengths};
 use super::{
     BLOCK_MARKER, EOS_MARKER, G_SIZE, MAX_ALPHA_SIZE, MAX_HUFFMAN_LEN, MAX_SELECTORS, N_GROUPS,
@@ -25,10 +25,12 @@ pub fn compress(data: &[u8], level: u32) -> Result<Vec<u8>> {
     writer.finish()
 }
 
-/// MSB-first bit writer that persists across blocks (exact match to `compress.c` `bsBuff`/`bsLive`).
+/// MSB-first bit writer with a 64-bit accumulator draining 4 bytes whenever `live >= 32`.
+///
+/// Maintains exact bit-level continuity across block boundaries (matching `compress.c` `bsBuff`/`bsLive`).
 struct BitWriter<W: Write> {
     writer: W,
-    buff: u32,
+    buff: u64,
     live: u32,
     out_buf: Vec<u8>,
 }
@@ -44,23 +46,19 @@ impl<W: Write> BitWriter<W> {
     }
 
     #[inline]
-    fn flush_bytes_to_buf(&mut self) {
-        while self.live >= 8 {
-            self.out_buf.push((self.buff >> 24) as u8);
-            self.buff <<= 8;
-            self.live -= 8;
-        }
-    }
-
-    #[inline]
     fn write_bits(&mut self, n: u32, v: u32) -> io::Result<()> {
         debug_assert!(n > 0 && n <= 24);
-        self.flush_bytes_to_buf();
-        self.buff |= v << (32 - self.live - n);
-        self.live += n;
-        if self.out_buf.len() >= 4096 {
-            self.drain_out_buf()?;
+        if self.live >= 32 {
+            let word = (self.buff >> 32) as u32;
+            self.out_buf.extend_from_slice(&word.to_be_bytes());
+            self.buff <<= 32;
+            self.live -= 32;
+            if self.out_buf.len() >= 4096 {
+                self.drain_out_buf()?;
+            }
         }
+        self.buff |= (v as u64) << (64 - self.live - n);
+        self.live += n;
         Ok(())
     }
 
@@ -77,10 +75,10 @@ impl<W: Write> BitWriter<W> {
         Ok(())
     }
 
-    /// Flush remaining partial byte (zero-padded on the right) and return the inner writer.
+    /// Flush remaining partial bytes (zero-padded on the right) and return the inner writer.
     fn finish(mut self) -> io::Result<W> {
         while self.live > 0 {
-            self.out_buf.push((self.buff >> 24) as u8);
+            self.out_buf.push((self.buff >> 56) as u8);
             self.buff <<= 8;
             self.live = self.live.saturating_sub(8);
         }
@@ -88,6 +86,16 @@ impl<W: Write> BitWriter<W> {
         self.writer.flush()?;
         Ok(self.writer)
     }
+}
+
+/// Reusable per-block encoder working buffers (eliminates ~7.5 MiB per 900 KB block churn).
+#[derive(Default)]
+struct EncoderScratch {
+    ptr: Vec<u32>,
+    blocksort: BlockSortScratch,
+    mtfv: Vec<u16>,
+    selector: Vec<u8>,
+    selector_mtf: Vec<u8>,
 }
 
 /// Streaming NSIS custom BZip2 encoder matching `CBzip2` / `BZ2_bzCompress`.
@@ -101,6 +109,8 @@ pub struct Bzip2Writer<W: Write> {
     /// Current RLE1-encoded block buffer.
     block: Vec<u8>,
     in_use: [bool; 256],
+    /// Reusable working buffers across blocks.
+    scratch: EncoderScratch,
     finished: bool,
 }
 
@@ -118,6 +128,7 @@ impl<W: Write> Bzip2Writer<W> {
             state_in_len: 0,
             block: Vec::new(),
             in_use: [false; 256],
+            scratch: EncoderScratch::default(),
             finished: false,
         }
     }
@@ -183,15 +194,33 @@ impl<W: Write> Bzip2Writer<W> {
     fn compress_current_block(&mut self, is_last_block: bool) -> io::Result<()> {
         if !self.block.is_empty() {
             let nblock = self.block.len();
-            let mut ptr = vec![0u32; nblock];
-            let orig_ptr = block_sort(&mut self.block, &mut ptr, self.work_factor);
+            self.scratch.ptr.resize(nblock, 0);
+            let orig_ptr = block_sort(
+                &mut self.block,
+                &mut self.scratch.ptr[..nblock],
+                self.work_factor,
+                &mut self.scratch.blocksort,
+            );
 
             // NSIS block header: single byte 0x31 + 24-bit origPtr (no CRC, no randbit).
             self.bs.write_u8(BLOCK_MARKER)?;
             self.bs.write_bits(24, orig_ptr as u32)?;
 
-            let (n_in_use, mtfv, mtf_freq) = generate_mtf_values(&self.block, &ptr, &self.in_use);
-            send_mtf_values(&mut self.bs, &self.in_use, n_in_use, &mtfv, &mtf_freq)?;
+            let (n_in_use, mtf_freq) = generate_mtf_values(
+                &self.block,
+                &self.scratch.ptr[..nblock],
+                &self.in_use,
+                &mut self.scratch.mtfv,
+            );
+            send_mtf_values(
+                &mut self.bs,
+                &self.in_use,
+                n_in_use,
+                &self.scratch.mtfv,
+                &mtf_freq,
+                &mut self.scratch.selector,
+                &mut self.scratch.selector_mtf,
+            )?;
 
             self.block.clear();
             self.in_use = [false; 256];
@@ -245,12 +274,13 @@ impl<W: Write> Write for Bzip2Writer<W> {
     }
 }
 
-/// Generate MTF + RLE2 symbol sequence and symbol frequencies (`generateMTFValues`).
+/// Generate MTF + RLE2 symbol sequence into `mtfv` and return `(n_in_use, mtf_freq)` (`generateMTFValues`).
 fn generate_mtf_values(
     block: &[u8],
     ptr: &[u32],
     in_use: &[bool; 256],
-) -> (usize, Vec<u16>, [u32; MAX_ALPHA_SIZE]) {
+    mtfv: &mut Vec<u16>,
+) -> (usize, [u32; MAX_ALPHA_SIZE]) {
     let nblock = block.len();
     let mut unseq_to_seq = [0u8; 256];
     let mut n_in_use = 0usize;
@@ -263,7 +293,10 @@ fn generate_mtf_values(
 
     let eob = (n_in_use + 1) as u16;
     let mut mtf_freq = [0u32; MAX_ALPHA_SIZE];
-    let mut mtfv = Vec::with_capacity(nblock + 1);
+    mtfv.clear();
+    if mtfv.capacity() < nblock + 1 {
+        mtfv.reserve(nblock + 1);
+    }
 
     let mut yy = [0u8; 256];
     for (i, slot) in yy.iter_mut().enumerate().take(n_in_use) {
@@ -298,7 +331,7 @@ fn generate_mtf_values(
         if yy[0] == ll_i {
             z_pend += 1;
         } else {
-            emit_zeros(&mut z_pend, &mut mtfv, &mut mtf_freq);
+            emit_zeros(&mut z_pend, mtfv, &mut mtf_freq);
 
             let mut idx = 1usize;
             let mut rtmp = yy[1];
@@ -315,12 +348,12 @@ fn generate_mtf_values(
         }
     }
 
-    emit_zeros(&mut z_pend, &mut mtfv, &mut mtf_freq);
+    emit_zeros(&mut z_pend, mtfv, &mut mtf_freq);
 
     mtfv.push(eob);
     mtf_freq[eob as usize] += 1;
 
-    (n_in_use, mtfv, mtf_freq)
+    (n_in_use, mtf_freq)
 }
 
 /// Optimize Huffman tables and emit mapping table, selectors, code tables, and MTF symbols (`sendMTFValues`).
@@ -330,6 +363,8 @@ fn send_mtf_values<W: Write>(
     n_in_use: usize,
     mtfv: &[u16],
     mtf_freq: &[u32; MAX_ALPHA_SIZE],
+    selector: &mut Vec<u8>,
+    selector_mtf: &mut Vec<u8>,
 ) -> io::Result<()> {
     let n_mtf = mtfv.len();
     let alpha_size = n_in_use + 2;
@@ -387,14 +422,26 @@ fn send_mtf_values<W: Write>(
 
     let max_selectors_needed = n_mtf.div_ceil(G_SIZE);
     debug_assert!(max_selectors_needed <= MAX_SELECTORS);
-    let mut selector = vec![0u8; max_selectors_needed];
+    selector.clear();
+    selector.resize(max_selectors_needed, 0);
     let mut n_selectors = 0usize;
 
-    // Iteratively refine coding tables.
+    // Iteratively refine coding tables using packed u64 SWAR group costing:
+    // 6 groups * 10 bits/group = 60 bits. Max per-group cost is G_SIZE (50) * MAX_HUFFMAN_LEN (20)
+    // = 1000 <= 1023 (0x3FF), so lanes never carry into one another.
     let mut rfreq = [[0u32; MAX_ALPHA_SIZE]; N_GROUPS];
+    let mut len_packed = [0u64; MAX_ALPHA_SIZE];
     for _iter in 0..N_ITERS {
         for group_freq in rfreq.iter_mut().take(n_groups) {
             group_freq[..alpha_size].fill(0);
+        }
+
+        for (sym, packed_slot) in len_packed.iter_mut().enumerate().take(alpha_size) {
+            let mut packed = 0u64;
+            for (t, group_len) in len.iter().enumerate().take(n_groups) {
+                packed |= (group_len[sym] as u64) << (t * 10);
+            }
+            *packed_slot = packed;
         }
 
         n_selectors = 0;
@@ -402,17 +449,15 @@ fn send_mtf_values<W: Write>(
         while gs < n_mtf {
             let ge = (gs + G_SIZE - 1).min(n_mtf - 1);
 
-            let mut cost = [0u32; N_GROUPS];
+            let mut packed_cost = 0u64;
             for &icv in &mtfv[gs..=ge] {
-                let sym = icv as usize;
-                for t in 0..n_groups {
-                    cost[t] += len[t][sym] as u32;
-                }
+                packed_cost += len_packed[icv as usize];
             }
 
             let mut bc = u32::MAX;
             let mut bt = 0usize;
-            for (t, &c) in cost.iter().enumerate().take(n_groups) {
+            for t in 0..n_groups {
+                let c = ((packed_cost >> (t * 10)) & 0x3FF) as u32;
                 if c < bc {
                     bc = c;
                     bt = t;
@@ -435,7 +480,8 @@ fn send_mtf_values<W: Write>(
     }
 
     // MTF-encode selectors.
-    let mut selector_mtf = vec![0u8; n_selectors];
+    selector_mtf.clear();
+    selector_mtf.resize(n_selectors, 0);
     {
         let mut pos = [0u8; N_GROUPS];
         for (i, slot) in pos.iter_mut().enumerate().take(n_groups) {

@@ -1,24 +1,52 @@
 //! Localization commands (`LoadLanguageFile`, `LangString`, `LicenseLangString`).
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::lang::NlfFileSource;
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::{decode_bytes_with_default, parse_int, CharsetSpec, LineParser};
+use crate::nsi::preproc::{normalize_slashes, resolve_path_ci_fallback};
 
 use super::parse_helpers::starts_with_ignore_ascii_case;
 use super::NsiCompiler;
 
 impl NsiCompiler {
+    fn resolve_nlf_path(&self, raw_path: &str) -> Option<PathBuf> {
+        let direct = resolve_path_ci_fallback(&self.pp.resolve_path(raw_path));
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let normalized = normalize_slashes(raw_path);
+        let rel = Path::new(&normalized);
+        if rel.is_relative() {
+            if let Some(ref nsis_dir) = self.pp.nsis_dir {
+                let under_langs = resolve_path_ci_fallback(
+                    &nsis_dir
+                        .join("Contrib")
+                        .join("Language files")
+                        .join(rel),
+                );
+                if under_langs.is_file() {
+                    return Some(under_langs);
+                }
+                let under_root = resolve_path_ci_fallback(&nsis_dir.join(rel));
+                if under_root.is_file() {
+                    return Some(under_root);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn handle_load_nlf(&mut self, line: &LineParser, span: &SourceSpan) -> Result<()> {
         let raw_path = line.get_str(1);
-        let path = self.pp.resolve_path(raw_path);
-        if !path.is_file() {
+        let Some(path) = self.resolve_nlf_path(raw_path) else {
             return Err(NsiError::FileNotFound {
                 span: span.clone(),
                 path: raw_path.to_string(),
             });
-        }
+        };
 
         self.target_locked = true;
         let source = NlfFileSource::from_path(&path);
@@ -80,7 +108,7 @@ impl NsiCompiler {
         let name = line.get_str(1);
         let lang_id = self.parse_lang_id_param(line, 2, span)?;
         let file_arg = line.get_str(3);
-        let path = self.pp.resolve_path(file_arg);
+        let path = resolve_path_ci_fallback(&self.pp.resolve_path(file_arg));
 
         let bytes = fs::read(&path).map_err(|_| NsiError::FileNotFound {
             span: span.clone(),

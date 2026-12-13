@@ -8,7 +8,7 @@ use std::path::Path;
 
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::LineParser;
-use crate::nsi::preproc::{DefineMap, PreprocState};
+use crate::nsi::preproc::{resolve_path_ci_fallback, DefineMap, PreprocState};
 use crate::pe::{ParsedVersionInfo, ResourceEditor, ANY_LANG_ID, RT_VERSION, VS_VERSION_INFO_ID};
 
 impl PreprocState {
@@ -44,7 +44,7 @@ impl PreprocState {
 
         let file_arg = line.get_str(ti);
         let base_sym = line.get_str(ti + 1);
-        let path = self.resolve_path(file_arg);
+        let path = resolve_path_ci_fallback(&self.resolve_path(file_arg));
 
         let Ok(bytes) = fs::read(&path) else {
             if no_errors {
@@ -91,7 +91,7 @@ impl PreprocState {
 
         let file_arg = line.get_str(ti);
         let base_sym = line.get_str(ti + 1);
-        let path = self.resolve_path(file_arg);
+        let path = resolve_path_ci_fallback(&self.resolve_path(file_arg));
 
         let Some((bytes, res_id)) = open_tlb_source(&path) else {
             if no_errors {

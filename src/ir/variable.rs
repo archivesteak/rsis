@@ -1,15 +1,16 @@
 //! Built-in NSIS registers/variables, symbolic `VarRef`, and user `VariableTable`.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::format::strings::{
-    builtin_var_index, builtin_var_name, INST_0, INST_1, INST_2, INST_3, INST_4, INST_5, INST_6,
-    INST_7, INST_8, INST_9, INST_BASE_VARS_NUM, INST_CLICK, INST_CMDLINE, INST_EXEDIR,
-    INST_EXEFILE, INST_EXEPATH, INST_HWNDPARENT, INST_INSTDIR, INST_LANG, INST_OUTDIR,
-    INST_OUTDIR_ORIG, INST_PLUGINSDIR, INST_R0, INST_R1, INST_R2, INST_R3, INST_R4, INST_R5,
-    INST_R6, INST_R7, INST_R8, INST_R9, INST_TEMP, MAX_CODED,
+    builtin_var_name, INST_0, INST_1, INST_2, INST_3, INST_4, INST_5, INST_6, INST_7, INST_8,
+    INST_9, INST_BASE_VARS_NUM, INST_CLICK, INST_CMDLINE, INST_EXEDIR, INST_EXEFILE, INST_EXEPATH,
+    INST_HWNDPARENT, INST_INSTDIR, INST_LANG, INST_OUTDIR, INST_OUTDIR_ORIG, INST_PLUGINSDIR,
+    INST_R0, INST_R1, INST_R2, INST_R3, INST_R4, INST_R5, INST_R6, INST_R7, INST_R8, INST_R9,
+    INST_TEMP, MAX_CODED,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ir::error::IrError;
 
@@ -89,7 +90,7 @@ pub(crate) fn validate_user_var_name(name: &str) -> Result<(), &'static str> {
     if name.chars().any(char::is_whitespace) {
         return Err("variable name cannot contain whitespace");
     }
-    if BuiltinVar::from_name(name).is_some() {
+    if BuiltinVar::from_name_stripped(name).is_some() {
         return Err("name collides with a built-in NSIS variable");
     }
     if is_shell_constant(name) {
@@ -222,9 +223,70 @@ impl BuiltinVar {
     }
 
     /// Looks up a built-in variable by name (case-insensitive; strips an optional leading `$`).
+    #[inline]
     pub fn from_name(name: &str) -> Option<Self> {
         let stripped = name.strip_prefix('$').unwrap_or(name);
-        builtin_var_index(stripped).and_then(Self::from_index)
+        Self::from_name_stripped(stripped)
+    }
+
+    /// Constant-time case-insensitive built-in variable lookup for a name without a leading `$`.
+    #[inline]
+    pub(crate) fn from_name_stripped(stripped: &str) -> Option<Self> {
+        let bytes = stripped.as_bytes();
+        match bytes.len() {
+            1 => {
+                let d = bytes[0];
+                if d.is_ascii_digit() {
+                    return Some(Self::ALL[(d - b'0') as usize]);
+                }
+            }
+            2 => {
+                if bytes[0].eq_ignore_ascii_case(&b'R') && bytes[1].is_ascii_digit() {
+                    return Some(Self::ALL[10 + (bytes[1] - b'0') as usize]);
+                }
+            }
+            4 => {
+                if stripped.eq_ignore_ascii_case("TEMP") {
+                    return Some(Self::Temp);
+                }
+            }
+            6 => match bytes[0].to_ascii_uppercase() {
+                b'O' if stripped.eq_ignore_ascii_case("OUTDIR") => return Some(Self::OutDir),
+                b'E' if stripped.eq_ignore_ascii_case("EXEDIR") => return Some(Self::ExeDir),
+                b'_' if stripped.eq_ignore_ascii_case("_CLICK") => return Some(Self::Click),
+                _ => {}
+            },
+            7 => match bytes[0].to_ascii_uppercase() {
+                b'C' if stripped.eq_ignore_ascii_case("CMDLINE") => return Some(Self::CmdLine),
+                b'I' if stripped.eq_ignore_ascii_case("INSTDIR") => return Some(Self::InstDir),
+                b'_' if stripped.eq_ignore_ascii_case("_OUTDIR") => return Some(Self::OrigOutDir),
+                b'E' => {
+                    if stripped.eq_ignore_ascii_case("EXEPATH") {
+                        return Some(Self::ExePath);
+                    }
+                    if stripped.eq_ignore_ascii_case("EXEFILE") {
+                        return Some(Self::ExeFile);
+                    }
+                }
+                _ => {}
+            },
+            8 => {
+                if stripped.eq_ignore_ascii_case("LANGUAGE") {
+                    return Some(Self::Language);
+                }
+            }
+            10 => match bytes[0].to_ascii_uppercase() {
+                b'P' if stripped.eq_ignore_ascii_case("PLUGINSDIR") => {
+                    return Some(Self::PluginsDir);
+                }
+                b'H' if stripped.eq_ignore_ascii_case("HWNDPARENT") => {
+                    return Some(Self::HwndParent);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        None
     }
 
     /// Returns `true` if normal NSIS instructions (`StrCpy`, `Pop`, etc.) may write to this variable.
@@ -283,7 +345,7 @@ impl VarRef {
     /// one of the 32 built-in variables or `User` otherwise.
     pub fn parse(name: &str) -> Self {
         let stripped = name.strip_prefix('$').unwrap_or(name);
-        if let Some(builtin) = BuiltinVar::from_name(stripped) {
+        if let Some(builtin) = BuiltinVar::from_name_stripped(stripped) {
             Self::Builtin(builtin)
         } else {
             Self::User(stripped.to_string())
@@ -360,11 +422,45 @@ pub struct UserVarDecl {
 /// Built-in variables (`$0..$9`, `$R0..$R9`, `$CMDLINE`, `$INSTDIR`, `$OUTDIR`, `$EXEDIR`,
 /// `$LANGUAGE`, `$TEMP`, `$PLUGINSDIR`, `$EXEPATH`, `$EXEFILE`, `$HWNDPARENT`, `$_CLICK`,
 /// `$_OUTDIR`) occupy indices `0..32` automatically. User variables start at index `32`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct VariableTable {
     /// User-declared variables in exact index allocation order (`32 + i`).
     #[serde(default)]
     pub user_vars: Vec<UserVarDecl>,
+    /// Case-insensitive (`to_ascii_lowercase` UTF-8 bytes) lookup cache mapping name -> `user_vars` position.
+    #[serde(skip)]
+    index: HashMap<Vec<u8>, usize>,
+}
+
+impl fmt::Debug for VariableTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VariableTable")
+            .field("user_vars", &self.user_vars)
+            .finish()
+    }
+}
+
+impl PartialEq for VariableTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.user_vars == other.user_vars
+    }
+}
+
+impl Eq for VariableTable {}
+
+impl<'de> Deserialize<'de> for VariableTable {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct VariableTableWire {
+            #[serde(default)]
+            user_vars: Vec<UserVarDecl>,
+        }
+        let wire = VariableTableWire::deserialize(deserializer)?;
+        Ok(Self::from_user_vars(wire.user_vars))
+    }
 }
 
 impl VariableTable {
@@ -372,6 +468,46 @@ impl VariableTable {
     pub fn new() -> Self {
         Self {
             user_vars: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// Construct a `VariableTable` from an existing list of user variable declarations and
+    /// populate its O(1) case-insensitive lookup index.
+    pub fn from_user_vars(user_vars: Vec<UserVarDecl>) -> Self {
+        let index = Self::build_index(&user_vars);
+        Self { user_vars, index }
+    }
+
+    /// Rebuild the internal O(1) lookup index after direct mutations to [`Self::user_vars`].
+    pub fn rebuild_index(&mut self) {
+        self.index = Self::build_index(&self.user_vars);
+    }
+
+    fn build_index(user_vars: &[UserVarDecl]) -> HashMap<Vec<u8>, usize> {
+        let mut index = HashMap::with_capacity(user_vars.len());
+        for (pos, decl) in user_vars.iter().enumerate() {
+            let key: Vec<u8> = decl.name.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            index.entry(key).or_insert(pos);
+        }
+        index
+    }
+
+    fn lookup_cached_pos(&self, stripped: &str) -> Option<usize> {
+        let bytes = stripped.as_bytes();
+        if !bytes.iter().any(u8::is_ascii_uppercase) {
+            return self.index.get(bytes).copied();
+        }
+        const STACK_CAP: usize = 64;
+        if bytes.len() <= STACK_CAP {
+            let mut buf = [0u8; STACK_CAP];
+            for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            self.index.get(&buf[..bytes.len()]).copied()
+        } else {
+            let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            self.index.get(lower.as_slice()).copied()
         }
     }
 
@@ -389,11 +525,11 @@ impl VariableTable {
                 reason: reason.into(),
             });
         }
-        if self
-            .user_vars
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case(&clean))
-        {
+        if self.index.len() != self.user_vars.len() {
+            self.rebuild_index();
+        }
+        let lower_key: Vec<u8> = clean.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        if self.index.contains_key(lower_key.as_slice()) {
             return Err(IrError::InvalidVariableDecl {
                 name: clean,
                 reason: "duplicate user variable declaration".into(),
@@ -405,12 +541,15 @@ impl VariableTable {
                 reason: format!("exceeded maximum user variable limit ({MAX_USER_VARS})"),
             });
         }
-        let idx = INST_BASE_VARS_NUM + self.user_vars.len() as u16;
+        let pos = self.user_vars.len();
+        let idx = INST_BASE_VARS_NUM + pos as u16;
         self.user_vars.push(UserVarDecl { name: clean, scope });
+        self.index.insert(lower_key, pos);
         Ok(idx)
     }
 
     /// Look up the NSIS variable index (`0..=MAX_CODED`) for a [`VarRef`].
+    #[inline]
     pub fn resolve(&self, var: &VarRef) -> Option<u16> {
         match var {
             VarRef::Builtin(b) => Some(b.index()),
@@ -419,17 +558,36 @@ impl VariableTable {
     }
 
     /// Look up the NSIS variable index (`0..=MAX_CODED`) by name (built-in or user, case-insensitive).
+    #[inline]
     pub fn resolve_name(&self, name: &str) -> Option<u16> {
         let stripped = name.strip_prefix('$').unwrap_or(name);
-        if let Some(builtin) = BuiltinVar::from_name(stripped) {
+        if let Some(builtin) = BuiltinVar::from_name_stripped(stripped) {
             return Some(builtin.index());
         }
-        self.user_var_index(stripped)
+        self.user_var_index_stripped(stripped)
     }
 
     /// Look up the NSIS variable index (`>= INST_BASE_VARS_NUM`) of a user-declared variable.
+    #[inline]
     pub fn user_var_index(&self, name: &str) -> Option<u16> {
         let stripped = name.strip_prefix('$').unwrap_or(name);
+        self.user_var_index_stripped(stripped)
+    }
+
+    fn user_var_index_stripped(&self, stripped: &str) -> Option<u16> {
+        if self.user_vars.is_empty() {
+            return None;
+        }
+        if self.index.len() == self.user_vars.len() {
+            let pos = self.lookup_cached_pos(stripped)?;
+            if self
+                .user_vars
+                .get(pos)
+                .is_some_and(|v| v.name.eq_ignore_ascii_case(stripped))
+            {
+                return Some(INST_BASE_VARS_NUM + pos as u16);
+            }
+        }
         self.user_vars
             .iter()
             .position(|v| v.name.eq_ignore_ascii_case(stripped))

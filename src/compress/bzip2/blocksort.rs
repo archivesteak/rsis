@@ -22,19 +22,33 @@ const INCS: [usize; 14] = [
     1, 4, 13, 40, 121, 364, 1093, 3280, 9841, 29524, 88573, 265720, 797161, 2391484,
 ];
 
+/// Reusable scratch buffers for [`block_sort`] across blocks in a multi-block stream.
+#[derive(Default)]
+pub(crate) struct BlockSortScratch {
+    quadrant: Vec<u16>,
+    ftab: Vec<u32>,
+    bhtab: Vec<u32>,
+    eclass: Vec<u32>,
+}
+
 /// Perform the Burrows-Wheeler block sort (`BZ2_blockSort`).
 ///
 /// On return:
 /// - `block` retains its original `nblock` bytes unchanged.
 /// - `ptr[0..nblock]` holds the sorted rotation start indices.
 /// - Returns `orig_ptr` (the index `i` where `ptr[i] == 0`).
-pub(crate) fn block_sort(block: &mut Vec<u8>, ptr: &mut [u32], work_factor: usize) -> usize {
+pub(crate) fn block_sort(
+    block: &mut Vec<u8>,
+    ptr: &mut [u32],
+    work_factor: usize,
+    scratch: &mut BlockSortScratch,
+) -> usize {
     let nblock = block.len();
     debug_assert!(nblock > 0);
     debug_assert_eq!(ptr.len(), nblock);
 
     if nblock < 10_000 {
-        fallback_sort(block, ptr);
+        fallback_sort(block, ptr, scratch);
     } else {
         let wfact = work_factor.clamp(1, 100);
         let mut budget = (nblock as i64) * (((wfact - 1) / 3) as i64);
@@ -46,13 +60,13 @@ pub(crate) fn block_sort(block: &mut Vec<u8>, ptr: &mut [u32], work_factor: usiz
             block.push(b);
         }
 
-        main_sort(ptr, block, nblock, &mut budget);
+        main_sort(ptr, block, nblock, &mut budget, scratch);
 
         // Restore exact block length.
         block.truncate(nblock);
 
         if budget < 0 {
-            fallback_sort(block, ptr);
+            fallback_sort(block, ptr, scratch);
         }
     }
 
@@ -227,7 +241,7 @@ fn fallback_qsort3(fmap: &mut [u32], eclass: &[u32], lo_st: isize, hi_st: isize)
     }
 }
 
-fn fallback_sort(block: &[u8], fmap: &mut [u32]) {
+fn fallback_sort(block: &[u8], fmap: &mut [u32], scratch: &mut BlockSortScratch) {
     let nblock = block.len();
     let mut ftab = [0usize; 257];
     for &b in block {
@@ -246,23 +260,26 @@ fn fallback_sort(block: &[u8], fmap: &mut [u32]) {
 
     // Extra word beyond `2 + nblock/32` guarantees all sentinel bits at `nblock + 63` are in bounds.
     let n_bhtab = 3 + (nblock / 32);
-    let mut bhtab = vec![0u32; n_bhtab];
+    scratch.bhtab.clear();
+    scratch.bhtab.resize(n_bhtab, 0);
+    let bhtab = &mut scratch.bhtab;
     for &start in &ftab[..256] {
-        set_bh(&mut bhtab, start);
+        set_bh(bhtab, start);
     }
 
     // Sentinel bits for block-end detection.
     for i in 0..32 {
-        set_bh(&mut bhtab, nblock + 2 * i);
-        clear_bh(&mut bhtab, nblock + 2 * i + 1);
+        set_bh(bhtab, nblock + 2 * i);
+        clear_bh(bhtab, nblock + 2 * i + 1);
     }
 
-    let mut eclass = vec![0u32; nblock];
+    scratch.eclass.resize(nblock, 0);
+    let eclass = &mut scratch.eclass;
     let mut h = 1usize;
     loop {
         let mut j = 0u32;
         for (i, &fi_u32) in fmap.iter().enumerate().take(nblock) {
-            if is_set_bh(&bhtab, i) {
+            if is_set_bh(bhtab, i) {
                 j = i as u32;
             }
             let fi = fi_u32 as usize;
@@ -274,14 +291,14 @@ fn fallback_sort(block: &[u8], fmap: &mut [u32]) {
         let mut r: isize = -1;
         loop {
             let mut k = (r + 1) as usize;
-            while is_set_bh(&bhtab, k) && (k & 31) != 0 {
+            while is_set_bh(bhtab, k) && (k & 31) != 0 {
                 k += 1;
             }
-            if is_set_bh(&bhtab, k) {
+            if is_set_bh(bhtab, k) {
                 while bhtab[k >> 5] == 0xFFFF_FFFF {
                     k += 32;
                 }
-                while is_set_bh(&bhtab, k) {
+                while is_set_bh(bhtab, k) {
                     k += 1;
                 }
             }
@@ -289,14 +306,14 @@ fn fallback_sort(block: &[u8], fmap: &mut [u32]) {
             if l >= nblock {
                 break;
             }
-            while !is_set_bh(&bhtab, k) && (k & 31) != 0 {
+            while !is_set_bh(bhtab, k) && (k & 31) != 0 {
                 k += 1;
             }
-            if !is_set_bh(&bhtab, k) {
+            if !is_set_bh(bhtab, k) {
                 while bhtab[k >> 5] == 0 {
                     k += 32;
                 }
-                while !is_set_bh(&bhtab, k) {
+                while !is_set_bh(bhtab, k) {
                     k += 1;
                 }
             }
@@ -308,13 +325,13 @@ fn fallback_sort(block: &[u8], fmap: &mut [u32]) {
             let ru = r as usize;
             if ru > l {
                 n_not_done += ru - l + 1;
-                fallback_qsort3(fmap, &eclass, l as isize, r);
+                fallback_qsort3(fmap, eclass, l as isize, r);
 
                 let mut cc = -1i64;
                 for i in l..=ru {
                     let cc1 = eclass[fmap[i] as usize] as i64;
                     if cc != cc1 {
-                        set_bh(&mut bhtab, i);
+                        set_bh(bhtab, i);
                         cc = cc1;
                     }
                 }
@@ -588,9 +605,19 @@ fn big_freq(ftab: &[u32], b: usize) -> u32 {
     ftab[(b + 1) << 8] - ftab[b << 8]
 }
 
-fn main_sort(ptr: &mut [u32], block: &[u8], nblock: usize, budget: &mut i64) {
-    let mut quadrant = vec![0u16; nblock + BZ_N_OVERSHOOT];
-    let mut ftab = vec![0u32; 65537];
+fn main_sort(
+    ptr: &mut [u32],
+    block: &[u8],
+    nblock: usize,
+    budget: &mut i64,
+    scratch: &mut BlockSortScratch,
+) {
+    scratch.quadrant.clear();
+    scratch.quadrant.resize(nblock + BZ_N_OVERSHOOT, 0);
+    scratch.ftab.clear();
+    scratch.ftab.resize(65537, 0);
+    let quadrant = &mut scratch.quadrant;
+    let ftab = &mut scratch.ftab;
 
     // 2-byte initial radix sort.
     let mut j = (block[0] as usize) << 8;
@@ -628,7 +655,7 @@ fn main_sort(ptr: &mut [u32], block: &[u8], nblock: usize, budget: &mut i64) {
             for i in h..256 {
                 let vv = running_order[i];
                 let mut jj = i;
-                while big_freq(&ftab, running_order[jj - h]) > big_freq(&ftab, vv) {
+                while big_freq(ftab, running_order[jj - h]) > big_freq(ftab, vv) {
                     running_order[jj] = running_order[jj - h];
                     jj -= h;
                     if jj < h {
@@ -652,7 +679,7 @@ fn main_sort(ptr: &mut [u32], block: &[u8], nblock: usize, budget: &mut i64) {
                     let lo = (ftab[sb] & CLEAR_MASK) as isize;
                     let hi = (ftab[sb + 1] & CLEAR_MASK) as isize - 1;
                     if hi > lo {
-                        main_qsort3(ptr, block, &quadrant, nblock, lo, hi, BZ_N_RADIX, budget);
+                        main_qsort3(ptr, block, quadrant, nblock, lo, hi, BZ_N_RADIX, budget);
                         if *budget < 0 {
                             return;
                         }

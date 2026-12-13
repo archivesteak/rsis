@@ -80,7 +80,7 @@ impl PreprocState {
             .collect();
 
         let matched = if is_file {
-            let path = self.resolve_path(source_arg);
+            let path = resolve_path_ci_fallback(&self.resolve_path(source_arg));
             let bytes = fs::read(&path).map_err(|_| {
                 NsiError::preproc(
                     span.clone(),
@@ -164,6 +164,70 @@ pub fn normalize_slashes(raw: &str) -> String {
     }
 }
 
+/// Resolve a filesystem path with case-insensitive component fallback on case-sensitive
+/// platforms (Linux/macOS). On Windows, returns `path` unchanged.
+pub fn resolve_path_ci_fallback(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        if path.exists() {
+            return path.to_path_buf();
+        }
+        resolve_path_ci_components(path).unwrap_or_else(|| path.to_path_buf())
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_path_ci_components(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir => acc.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {
+                if acc.as_os_str().is_empty() {
+                    acc.push(".");
+                }
+            }
+            Component::ParentDir => acc.push(".."),
+            Component::Normal(name) => {
+                let direct = acc.join(name);
+                if direct.exists() {
+                    acc = direct;
+                    continue;
+                }
+                let target = name.to_str()?;
+                let dir_to_scan = if acc.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    acc.as_path()
+                };
+                let entries = fs::read_dir(dir_to_scan).ok()?;
+                let mut matches: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                    .filter(|n| n.eq_ignore_ascii_case(target))
+                    .collect();
+                if matches.is_empty() {
+                    return None;
+                }
+                matches.sort_by(|a, b| {
+                    a.to_ascii_lowercase()
+                        .cmp(&b.to_ascii_lowercase())
+                        .then_with(|| a.cmp(b))
+                });
+                acc.push(&matches[0]);
+            }
+        }
+    }
+    Some(acc)
+}
+
 /// Case-insensitive Windows/NSIS wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
 pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
     ascii_ci::wildcard_match_ci(pattern, text)
@@ -172,8 +236,9 @@ pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
 pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
     let path_str = path.to_string_lossy();
     if !path_str.contains(['*', '?']) {
-        return if path.is_file() {
-            vec![path.to_path_buf()]
+        let candidate = resolve_path_ci_fallback(path);
+        return if candidate.is_file() {
+            vec![candidate]
         } else {
             Vec::new()
         };
@@ -182,10 +247,11 @@ pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else {
         return Vec::new();
     };
+    let resolved_dir = resolve_path_ci_fallback(dir);
     let Some(spec) = path.file_name().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(&resolved_dir) else {
         return Vec::new();
     };
     let mut out: Vec<PathBuf> = entries
@@ -198,7 +264,13 @@ pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
                     .is_some_and(|n| wildcard_match_ci(n, spec))
         })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| {
+        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+    });
     out
 }
 

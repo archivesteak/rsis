@@ -1124,3 +1124,593 @@ SectionEnd
     assert!(!cbs.contains_key(".onInit"));
     assert!(!cbs.contains_key(".onInstSuccess"));
 }
+
+#[test]
+fn build_reproducible_produces_byte_identical_outputs() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let payload = tmp.path().join("asset.txt");
+    fs::write(&payload, b"Reproducible payload contents 12345").expect("write asset.txt");
+
+    let script = tmp.path().join("repro.nsi");
+    fs::write(
+        &script,
+        r#"
+!define /utcdate BUILD_STAMP "%Y-%m-%dT%H:%M:%SZ"
+Name "ReproApp ${__DATE__} ${__TIME__} ${BUILD_STAMP}"
+OutFile "repro.exe"
+InstallDir "$TEMP\ReproApp"
+Page instfiles
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "asset.txt"
+  DetailPrint "Stamp=${BUILD_STAMP} TS=${__TIMESTAMP__}"
+SectionEnd
+"#,
+    )
+    .expect("write repro.nsi");
+
+    let out1 = tmp.path().join("repro1.exe");
+    let out2 = tmp.path().join("repro2.exe");
+
+    let run1 = Command::new(rsis_bin())
+        .env_remove("SOURCE_DATE_EPOCH")
+        .arg("build")
+        .arg(&script)
+        .arg("--reproducible")
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&out1)
+        .output()
+        .expect("run reproducible build #1");
+    assert_success(&run1, "reproducible build #1");
+
+    // Re-write payload so its mtime advances before build #2.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&payload, b"Reproducible payload contents 12345").expect("rewrite asset.txt");
+
+    let run2 = Command::new(rsis_bin())
+        .env_remove("SOURCE_DATE_EPOCH")
+        .arg("build")
+        .arg(&script)
+        .arg("--reproducible")
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&out2)
+        .output()
+        .expect("run reproducible build #2");
+    assert_success(&run2, "reproducible build #2");
+
+    let bytes1 = fs::read(&out1).expect("read repro1.exe");
+    let bytes2 = fs::read(&out2).expect("read repro2.exe");
+    assert_eq!(
+        bytes1, bytes2,
+        "--reproducible without SOURCE_DATE_EPOCH must produce byte-identical installers"
+    );
+
+    // Explicit SOURCE_DATE_EPOCH overrides epoch 0 and stays byte-identical across runs.
+    let out3 = tmp.path().join("repro_epoch_a.exe");
+    let out4 = tmp.path().join("repro_epoch_b.exe");
+    for dst in [&out3, &out4] {
+        let out = Command::new(rsis_bin())
+            .env("SOURCE_DATE_EPOCH", "1700000000")
+            .arg("build")
+            .arg(&script)
+            .arg("--reproducible")
+            .arg("--stub-dir")
+            .arg(&stubs_dir)
+            .arg("--no-config")
+            .arg("-o")
+            .arg(dst)
+            .output()
+            .expect("run reproducible build with SOURCE_DATE_EPOCH");
+        assert_success(&out, "reproducible build with SOURCE_DATE_EPOCH");
+    }
+    let bytes3 = fs::read(&out3).expect("read repro_epoch_a.exe");
+    let bytes4 = fs::read(&out4).expect("read repro_epoch_b.exe");
+    assert_eq!(bytes3, bytes4, "SOURCE_DATE_EPOCH builds must be byte-identical");
+    assert_ne!(
+        bytes1, bytes3,
+        "explicit SOURCE_DATE_EPOCH=1700000000 must differ from default epoch 0"
+    );
+}
+
+#[test]
+fn build_stats_and_inspect_breakdown_and_disasm() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let file_a = tmp.path().join("alpha.bin");
+    let file_b = tmp.path().join("beta.bin");
+    let file_dup = tmp.path().join("alpha_copy.bin");
+    let data_a = b"Alpha repeated data block for compression and dedup testing! ".repeat(64);
+    let data_b = b"Beta distinct payload content 9876543210 ".repeat(32);
+    fs::write(&file_a, &data_a).expect("write alpha.bin");
+    fs::write(&file_b, &data_b).expect("write beta.bin");
+    fs::write(&file_dup, &data_a).expect("write alpha_copy.bin");
+
+    let script = tmp.path().join("inspect_rich.nsi");
+    fs::write(
+        &script,
+        r#"
+Name "InspectRichApp"
+OutFile "inspect_rich.exe"
+InstallDir "$TEMP\InspectRichApp"
+Page directory
+Page instfiles
+
+Function .onInit
+  StrCpy $R0 "init_val"
+  Call HelperFn
+FunctionEnd
+
+Function HelperFn
+  StrCmp $R0 "init_val" matched done
+matched:
+  DetailPrint "Helper matched: $R0"
+done:
+FunctionEnd
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "alpha.bin"
+  File "beta.bin"
+  File "alpha_copy.bin"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\alpha.bin"
+  Delete "$INSTDIR\Uninstall.exe"
+SectionEnd
+"#,
+    )
+    .expect("write inspect_rich.nsi");
+
+    let out_exe = tmp.path().join("inspect_rich.exe");
+    let build = Command::new(rsis_bin())
+        .arg("build")
+        .arg(&script)
+        .arg("--stats")
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&out_exe)
+        .output()
+        .expect("run rsis build --stats");
+    assert_success(&build, "rsis build --stats");
+
+    let build_stdout = String::from_utf8_lossy(&build.stdout);
+    assert!(build_stdout.contains("[Build Stats]"), "missing [Build Stats]:\n{build_stdout}");
+    assert!(build_stdout.contains("PE stub:"), "missing PE stub:\n{build_stdout}");
+    assert!(build_stdout.contains("PE .rsrc:"), "missing PE .rsrc:\n{build_stdout}");
+    assert!(build_stdout.contains("Padding:"), "missing Padding:\n{build_stdout}");
+    assert!(build_stdout.contains("Header:"), "missing Header:\n{build_stdout}");
+    assert!(build_stdout.contains("Datablock:"), "missing Datablock:\n{build_stdout}");
+    assert!(build_stdout.contains("Uninstaller:"), "missing Uninstaller:\n{build_stdout}");
+    assert!(build_stdout.contains("Compression:"), "missing Compression:\n{build_stdout}");
+    assert!(build_stdout.contains("Total EXE:"), "missing Total EXE:\n{build_stdout}");
+
+    // Default `inspect --json` stays concise without disassembly/breakdown fields
+    let default_json = Command::new(rsis_bin())
+        .args(["inspect", "--json"])
+        .arg(&out_exe)
+        .output()
+        .expect("inspect default json");
+    assert_success(&default_json, "inspect default json");
+    let dv: Value = serde_json::from_slice(&default_json.stdout).unwrap();
+    assert!(dv.get("disassembly").is_none());
+    assert!(dv.get("breakdown").is_none());
+
+    // `inspect --disasm` human & JSON
+    let disasm_human = Command::new(rsis_bin())
+        .args(["inspect", "--disasm"])
+        .arg(&out_exe)
+        .output()
+        .expect("inspect --disasm");
+    assert_success(&disasm_human, "inspect --disasm");
+    let disasm_text = String::from_utf8_lossy(&disasm_human.stdout);
+    assert!(disasm_text.contains("[Disassembly]"), "missing [Disassembly]:\n{disasm_text}");
+    assert!(disasm_text.contains(".onInit:"), "missing .onInit label:\n{disasm_text}");
+    assert!(disasm_text.contains("section#0 \"Main\":"), "missing section label:\n{disasm_text}");
+    assert!(disasm_text.contains("EW_CALL"), "missing EW_CALL:\n{disasm_text}");
+    assert!(disasm_text.contains("EW_EXTRACTFILE"), "missing EW_EXTRACTFILE:\n{disasm_text}");
+    assert!(disasm_text.contains("db@0x"), "missing datablock offset:\n{disasm_text}");
+    assert!(disasm_text.contains("EW_WRITEUNINSTALLER"), "missing EW_WRITEUNINSTALLER:\n{disasm_text}");
+    assert!(disasm_text.contains("Helper matched: $R0"), "missing resolved string/var:\n{disasm_text}");
+
+    let disasm_json = Command::new(rsis_bin())
+        .args(["inspect", "--disasm", "--breakdown", "--json"])
+        .arg(&out_exe)
+        .output()
+        .expect("inspect --disasm --breakdown --json");
+    assert_success(&disasm_json, "inspect --disasm --breakdown --json");
+    let rv: Value = serde_json::from_slice(&disasm_json.stdout).unwrap();
+    let disasm_arr = rv["disassembly"].as_array().expect("disassembly array");
+    assert!(!disasm_arr.is_empty());
+    assert!(disasm_arr.iter().any(|e| e["opcode"] == "EW_EXTRACTFILE"));
+
+    let bd = &rv["breakdown"];
+    assert!(bd["pe_stub_code_bytes"].as_u64().unwrap() > 0);
+    assert!(bd["pe_rsrc_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(bd["first_header_bytes"], 28);
+    assert!(bd["header_strings_bytes"].as_u64().unwrap() > 0);
+    assert!(bd["header_lang_tables_bytes"].as_u64().unwrap() > 0);
+    assert!(bd["embedded_uninstaller"].is_object());
+    assert_eq!(bd["files"].as_array().unwrap().len(), 3);
+    assert_eq!(bd["dedup_reference_count"], 1);
+    assert_eq!(bd["dedup_saved_uncompressed_bytes"], data_a.len() as u64);
+
+    // `inspect --breakdown` human output
+    let bd_human = Command::new(rsis_bin())
+        .args(["inspect", "--breakdown"])
+        .arg(&out_exe)
+        .output()
+        .expect("inspect --breakdown");
+    assert_success(&bd_human, "inspect --breakdown");
+    let bd_text = String::from_utf8_lossy(&bd_human.stdout);
+    assert!(bd_text.contains("[Breakdown]"), "missing [Breakdown]:\n{bd_text}");
+    assert!(bd_text.contains("NB_STRINGS:"), "missing NB_STRINGS:\n{bd_text}");
+    assert!(bd_text.contains("NB_LANGTABLES:"), "missing NB_LANGTABLES:\n{bd_text}");
+    assert!(bd_text.contains("[DEDUP]"), "missing [DEDUP] marker:\n{bd_text}");
+    assert!(bd_text.contains("Dedup savings:"), "missing Dedup savings:\n{bd_text}");
+}
+
+#[test]
+fn warnings_as_errors_and_wx_leave_no_output_exe_and_skip_finalize() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Frontend `!warning` inside a macro -> rich snippet + callstack, no `.exe`
+    let front_script = tmp.path().join("front_warn.nsi");
+    fs::write(
+        &front_script,
+        r#"
+!macro EMIT_WARN
+  !warning "macro warning payload"
+!macroend
+Name "FrontWarn"
+OutFile "front_warn.exe"
+!insertmacro EMIT_WARN
+Section "S"
+  Nop
+SectionEnd
+"#,
+    )
+    .expect("write front_warn.nsi");
+
+    let front_out = tmp.path().join("front_warn.exe");
+    let front_res = Command::new(rsis_bin())
+        .arg("build")
+        .arg(&front_script)
+        .arg("--warnings-as-errors")
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&front_out)
+        .output()
+        .expect("run build --warnings-as-errors on frontend warning");
+    assert!(!front_res.status.success());
+    assert!(
+        !front_out.exists(),
+        "failed --warnings-as-errors build must not leave output exe on disk"
+    );
+    let front_err = String::from_utf8_lossy(&front_res.stderr);
+    assert!(
+        front_err.contains("macro warning payload") && front_err.contains("from !insertmacro EMIT_WARN"),
+        "expected rich warning + macro callstack in stderr, got:\n{front_err}"
+    );
+
+    // 2. Backend warning (`SetCompressor /SOLID` + `SetCompress off`) with `!finalize` marker:
+    //    both `rsis build -Werror` AND `rsis /WX` must fail, leave NO `.exe`, and NOT run `!finalize`.
+    let marker_build = tmp.path().join("finalize_should_not_run_build.txt");
+    let back_script_build = tmp.path().join("back_warn_build.nsi");
+    fs::write(
+        &back_script_build,
+        format!(
+            r#"
+SetCompressor /SOLID zlib
+SetCompress off
+!finalize 'cmd /c echo RAN > "{}"'
+Name "BackWarnBuild"
+OutFile "back_warn_build.exe"
+Section "S"
+  Nop
+SectionEnd
+"#,
+            marker_build.display()
+        ),
+    )
+    .expect("write back_warn_build.nsi");
+
+    let back_out_build = tmp.path().join("back_warn_build.exe");
+    let back_res_build = Command::new(rsis_bin())
+        .arg("build")
+        .arg(&back_script_build)
+        .arg("-Werror")
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&back_out_build)
+        .output()
+        .expect("run build -Werror on backend warning");
+    assert!(!back_res_build.status.success());
+    assert!(
+        !back_out_build.exists(),
+        "rsis build -Werror must NOT leave newly built .exe on disk after backend warning"
+    );
+    assert!(
+        !marker_build.exists(),
+        "rsis build -Werror must NOT run !finalize when backend warning gate fails"
+    );
+
+    let marker_wx = tmp.path().join("finalize_should_not_run_wx.txt");
+    let back_script_wx = tmp.path().join("back_warn_wx.nsi");
+    let back_out_wx = tmp.path().join("back_warn_wx.exe");
+    fs::write(
+        &back_script_wx,
+        format!(
+            r#"
+SetCompressor /SOLID zlib
+SetCompress off
+!finalize 'cmd /c echo RAN > "{}"'
+Name "BackWarnWx"
+OutFile "{}"
+Section "S"
+  Nop
+SectionEnd
+"#,
+            marker_wx.display(),
+            back_out_wx.display()
+        ),
+    )
+    .expect("write back_warn_wx.nsi");
+
+    let back_res_wx = Command::new(rsis_bin())
+        .env("RSIS_STUBS_DIR", &stubs_dir)
+        .args(["/NOCONFIG", "/WX"])
+        .arg(&back_script_wx)
+        .output()
+        .expect("run makensis /WX on backend warning");
+    assert!(!back_res_wx.status.success());
+    assert!(
+        !back_out_wx.exists(),
+        "makensis /WX must NOT leave newly built .exe on disk after backend warning"
+    );
+    assert!(
+        !marker_wx.exists(),
+        "makensis /WX must NOT run !finalize when backend warning gate fails"
+    );
+}
+
+#[test]
+fn diff_subcommand_reports_equal_and_changed_installers() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Verify `rsis --help` lists `diff`
+    let help = Command::new(rsis_bin())
+        .arg("--help")
+        .output()
+        .expect("run rsis --help");
+    assert_success(&help, "rsis --help");
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("diff"), "missing diff in --help:\n{help_out}");
+
+    fs::write(tmp.path().join("p1.txt"), b"payload one").expect("write p1.txt");
+    fs::write(tmp.path().join("p2.txt"), b"payload two with different length")
+        .expect("write p2.txt");
+
+    let script_a = tmp.path().join("a.nsi");
+    fs::write(
+        &script_a,
+        r#"
+Name "DiffApp"
+OutFile "a.exe"
+Page instfiles
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "p1.txt"
+  DetailPrint "hello A"
+SectionEnd
+"#,
+    )
+    .expect("write a.nsi");
+
+    let script_b = tmp.path().join("b.nsi");
+    fs::write(
+        &script_b,
+        r#"
+Name "DiffAppChanged"
+OutFile "b.exe"
+Page directory
+Page instfiles
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "p2.txt"
+  DetailPrint "hello B"
+  Sleep 1
+SectionEnd
+"#,
+    )
+    .expect("write b.nsi");
+
+    let exe_a1 = tmp.path().join("a1.exe");
+    let exe_a2 = tmp.path().join("a2.exe");
+    let exe_b = tmp.path().join("b.exe");
+
+    for (script, out_exe) in [(&script_a, &exe_a1), (&script_a, &exe_a2), (&script_b, &exe_b)] {
+        let res = Command::new(rsis_bin())
+            .env_remove("SOURCE_DATE_EPOCH")
+            .arg("build")
+            .arg(script)
+            .arg("--reproducible")
+            .arg("--stub-dir")
+            .arg(&stubs_dir)
+            .arg("--no-config")
+            .arg("-o")
+            .arg(out_exe)
+            .output()
+            .expect("build diff fixture");
+        assert_success(&res, "build diff fixture");
+    }
+
+    // 1. Structurally equivalent -> exit 0
+    let eq_human = Command::new(rsis_bin())
+        .arg("diff")
+        .arg(&exe_a1)
+        .arg(&exe_a2)
+        .output()
+        .expect("run rsis diff equal");
+    assert_success(&eq_human, "rsis diff equal");
+    assert!(String::from_utf8_lossy(&eq_human.stdout).contains("structurally equivalent"));
+
+    let eq_json = Command::new(rsis_bin())
+        .args(["diff", "--json"])
+        .arg(&exe_a1)
+        .arg(&exe_a2)
+        .output()
+        .expect("run rsis diff --json equal");
+    assert_success(&eq_json, "rsis diff --json equal");
+    let eq_val: Value = serde_json::from_slice(&eq_json.stdout).unwrap();
+    assert_eq!(eq_val["equivalent"], true);
+    assert_eq!(eq_val["diff_count"], 0);
+
+    // 2. Changed installers -> exit 1 with structured diff JSON (and empty stderr)
+    let ne_json = Command::new(rsis_bin())
+        .args(["diff", "--json"])
+        .arg(&exe_a1)
+        .arg(&exe_b)
+        .output()
+        .expect("run rsis diff --json changed");
+    assert_eq!(ne_json.status.code(), Some(1));
+    assert!(
+        ne_json.stderr.is_empty(),
+        "expected empty stderr on structural diff, got: {}",
+        String::from_utf8_lossy(&ne_json.stderr)
+    );
+    let ne_val: Value = serde_json::from_slice(&ne_json.stdout).unwrap();
+    assert_eq!(ne_val["equivalent"], false);
+    assert!(ne_val["diff_count"].as_u64().unwrap() > 0);
+    let cats = ne_val["category_counts"].as_object().unwrap();
+    assert!(cats.contains_key("pages"), "expected pages diff: {cats:?}");
+    assert!(cats.contains_key("entries"), "expected entries diff: {cats:?}");
+    assert!(cats.contains_key("strings"), "expected strings diff: {cats:?}");
+    assert!(cats.contains_key("lang_tables"), "expected lang_tables diff: {cats:?}");
+    assert!(cats.contains_key("datablock"), "expected datablock diff: {cats:?}");
+
+    let ne_human = Command::new(rsis_bin())
+        .arg("diff")
+        .arg(&exe_a1)
+        .arg(&exe_b)
+        .output()
+        .expect("run rsis diff human changed");
+    assert_eq!(ne_human.status.code(), Some(1));
+    let ne_text = String::from_utf8_lossy(&ne_human.stdout);
+    assert!(ne_text.contains("[Pages]"), "missing [Pages]:\n{ne_text}");
+    assert!(ne_text.contains("[Entries]"), "missing [Entries]:\n{ne_text}");
+    assert!(ne_text.contains("[Datablock]"), "missing [Datablock]:\n{ne_text}");
+}
+
+#[test]
+fn packhdr_uninstfinalize_and_finalize_hooks_execute_in_build_and_makensis() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Test in both `rsis build` and `makensis` compatibility mode
+    for mode in ["build", "makensis"] {
+        let dir = tmp.path().join(mode);
+        fs::create_dir_all(&dir).expect("mkdir mode dir");
+
+        let pack_marker = dir.join("packhdr_ran.txt");
+        let uninst_marker = dir.join("uninstfinalize_ran.txt");
+        let final_marker = dir.join("finalize_ran.txt");
+        let out_exe = dir.join("hooked.exe");
+        let script = dir.join("hooks.nsi");
+
+        fs::write(
+            &script,
+            format!(
+                r#"
+!packhdr "hdr_stub.tmp" 'cmd /c if exist "hdr_stub.tmp" echo PACKHDR_OK > "{}"'
+!uninstfinalize 'cmd /c if exist "%1" echo UNINST_OK > "{}"' = 0
+!finalize 'cmd /c if exist "%1" echo FINAL_OK > "{}"' = 0
+
+Name "HooksTest"
+OutFile "hooked.exe"
+Page instfiles
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  Delete "$INSTDIR\Uninstall.exe"
+SectionEnd
+"#,
+                pack_marker.display(),
+                uninst_marker.display(),
+                final_marker.display(),
+            ),
+        )
+        .expect("write hooks.nsi");
+
+        let output = if mode == "build" {
+            Command::new(rsis_bin())
+                .arg("build")
+                .arg(&script)
+                .arg("--stub-dir")
+                .arg(&stubs_dir)
+                .arg("--no-config")
+                .arg("-o")
+                .arg(&out_exe)
+                .output()
+                .expect("run rsis build with hooks")
+        } else {
+            Command::new(rsis_bin())
+                .env("RSIS_STUBS_DIR", &stubs_dir)
+                .arg("/NOCONFIG")
+                .arg(&script)
+                .output()
+                .expect("run makensis with hooks")
+        };
+        assert_success(&output, &format!("{mode} hooks"));
+
+        assert!(out_exe.is_file(), "[{mode}] expected {}", out_exe.display());
+        assert!(
+            pack_marker.is_file(),
+            "[{mode}] !packhdr hook did not execute"
+        );
+        assert!(
+            uninst_marker.is_file(),
+            "[{mode}] !uninstfinalize hook did not execute"
+        );
+        assert!(
+            final_marker.is_file(),
+            "[{mode}] !finalize hook did not execute"
+        );
+        assert!(
+            !dir.join("hdr_stub.tmp").exists(),
+            "[{mode}] !packhdr temp file should be cleaned up"
+        );
+
+        let inspect = Command::new(rsis_bin())
+            .args(["inspect", "--json"])
+            .arg(&out_exe)
+            .output()
+            .expect("inspect hooked exe");
+        assert_success(&inspect, &format!("inspect {mode} hooked exe"));
+        let v: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+        assert_eq!(v["overlay"]["crc_verified"], true);
+    }
+}

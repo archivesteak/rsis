@@ -177,6 +177,7 @@ pub struct StubCore {
     pub delta: i32,
     pub progress_bar_pos: i32,
     pub progress_bar_len: i32,
+    pub last_progress_scaled: usize,
     pub status_tmp: String,
     pub selcom: SelComState,
     pub dir_dont_set_def_style: bool,
@@ -335,7 +336,7 @@ fn alloc_usrvars(num_vars: usize) -> Box<[UnsafeCell<TChar>]> {
 impl StubState {
     /// Creates an initial `StubState` before headers are loaded.
     pub fn new(hinstance: HMODULE, os_info: OsInfo) -> Self {
-        let initial_vars = 256usize;
+        let initial_vars = INST_BASE_VARS_NUM as usize;
         let usrvars = alloc_usrvars(initial_vars);
 
         let abi = Box::new(PluginAbiStorage {
@@ -397,6 +398,7 @@ impl StubState {
                 delta: 0,
                 progress_bar_pos: 0,
                 progress_bar_len: 0,
+                last_progress_scaled: usize::MAX,
                 status_tmp: String::new(),
                 selcom: SelComState::default(),
                 dir_dont_set_def_style: false,

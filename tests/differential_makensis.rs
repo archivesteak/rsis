@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use rsis::format::{CallbackKind, Opcode, SF_EXPAND, SF_SECGRP, SF_SECGRPEND};
+use rsis::format::{BlockKind, CallbackKind, Opcode, StringTable, SF_EXPAND, SF_SECGRP, SF_SECGRPEND};
 use rsis::pe::{IDD_INST, RT_DIALOG};
 use common::{
     compile_nsi_file_with_makensis, compile_nsi_file_with_rsis, nsis_example, ParsedInstaller,
@@ -146,7 +146,7 @@ fn verify_differential_script(
         "[{rel_path}] pages (dlg_id, wndproc_id) mismatch"
     );
 
-    // 7. Sections count, flags, and install_types parity
+    // 7. Sections count, strict flags, install_types, and SF_SECGRPEND sentinel parity
     assert_eq!(
         rsis_parsed.sections.len(),
         mk_parsed.sections.len(),
@@ -154,22 +154,47 @@ fn verify_differential_script(
         rsis_parsed.sections.len(),
         mk_parsed.sections.len()
     );
-    let normalize_sec = |s: &rsis::format::Section| -> (u32, u32) {
-        if (s.flags & SF_SECGRPEND) != 0 {
-            // `SectionGroupEnd` is a closing sentinel: upstream `build.cpp:1280-1332` leaves
-            // `name = "\x1F"` so `install_types = 0` (and `PrepareInstTypes` clears `SF_SELECTED`),
-            // whereas `SectionIr::group_end()` sets `u32::MAX`. Compare the sentinel marker bit.
-            (SF_SECGRPEND, 0)
-        } else {
-            (s.flags, s.install_types)
-        }
-    };
-    let rsis_sec_flags: Vec<(u32, u32)> = rsis_parsed.sections.iter().map(normalize_sec).collect();
-    let mk_sec_flags: Vec<(u32, u32)> = mk_parsed.sections.iter().map(normalize_sec).collect();
+    let rsis_sec_flags: Vec<(u32, u32)> = rsis_parsed
+        .sections
+        .iter()
+        .map(|s| (s.flags, s.install_types))
+        .collect();
+    let mk_sec_flags: Vec<(u32, u32)> = mk_parsed
+        .sections
+        .iter()
+        .map(|s| (s.flags, s.install_types))
+        .collect();
     assert_eq!(
         rsis_sec_flags, mk_sec_flags,
-        "[{rel_path}] section (flags, install_types) mismatch"
+        "[{rel_path}] strict section (flags, install_types) mismatch"
     );
+    let rsis_st = StringTable::from_bytes(rsis_parsed.strings_raw.clone(), unicode)
+        .expect("parse rsis string table");
+    let mk_st = StringTable::from_bytes(mk_parsed.strings_raw.clone(), mk_unicode)
+        .expect("parse makensis string table");
+    for (idx, (rs, ms)) in rsis_parsed
+        .sections
+        .iter()
+        .zip(mk_parsed.sections.iter())
+        .enumerate()
+    {
+        if (rs.flags & SF_SECGRPEND) != 0 {
+            assert_ne!(
+                rs.name_ptr, 0,
+                "[{rel_path}] RSIS SF_SECGRPEND section #{idx} must have non-zero name_ptr"
+            );
+            assert_ne!(
+                ms.name_ptr, 0,
+                "[{rel_path}] makensis SF_SECGRPEND section #{idx} must have non-zero name_ptr"
+            );
+            let r_tokens = rsis_st.get_tokens(rs.name_ptr as u32).expect("rsis secgrpend name");
+            let m_tokens = mk_st.get_tokens(ms.name_ptr as u32).expect("mk secgrpend name");
+            assert_eq!(
+                r_tokens, m_tokens,
+                "[{rel_path}] SF_SECGRPEND section #{idx} name token mismatch"
+            );
+        }
+    }
 
     // 8. Language tables count, LANGIDs, and RTL flags
     assert_eq!(
@@ -288,7 +313,18 @@ fn verify_differential_script(
         "[{rel_path}] expected RT_GROUP_ICON in compiled RSIS executable"
     );
 
-    // 10. CtlColors & BgFont parity, plus non-negative NB_LANGTABLES entries
+    // 10. CtlColors (`blocks[NB_CTLCOLORS].num == 0` + parsed count) & BgFont parity,
+    //     plus non-negative NB_LANGTABLES entries
+    assert_eq!(
+        rsis_parsed.common_header.block(BlockKind::CtlColors).num,
+        0,
+        "[{rel_path}] RSIS blocks[NB_CTLCOLORS].num must be 0 matching upstream makensis"
+    );
+    assert_eq!(
+        rsis_parsed.common_header.block(BlockKind::CtlColors).num,
+        mk_parsed.common_header.block(BlockKind::CtlColors).num,
+        "[{rel_path}] blocks[NB_CTLCOLORS].num mismatch"
+    );
     assert_eq!(
         rsis_parsed.ctl_colors.len(),
         mk_parsed.ctl_colors.len(),

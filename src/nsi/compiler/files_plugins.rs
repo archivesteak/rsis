@@ -15,7 +15,7 @@ use crate::nsi::ascii_ci::nsis_file_wildcard_match_ci;
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::LineParser;
 use crate::nsi::plugins::{PluginCommandInfo, PluginTarget};
-use crate::nsi::preproc::normalize_slashes;
+use crate::nsi::preproc::{normalize_slashes, resolve_path_ci_fallback};
 
 use super::parse_helpers::{
     file_timestamp_from_path, host_file_attributes, starts_with_ignore_ascii_case,
@@ -225,12 +225,13 @@ impl NsiCompiler {
             } else if let Some(found) = self.plugins.find_dll_path(target, raw_spec) {
                 return vec![found.to_string_lossy().into_owned()];
             } else if let Some(ref nsis_dir) = self.pp.nsis_dir {
-                return vec![nsis_dir
-                    .join("Plugins")
-                    .join(target.dir_name())
-                    .join(raw_spec)
-                    .to_string_lossy()
-                    .into_owned()];
+                let candidate = resolve_path_ci_fallback(
+                    &nsis_dir
+                        .join("Plugins")
+                        .join(target.dir_name())
+                        .join(raw_spec),
+                );
+                return vec![candidate.to_string_lossy().into_owned()];
             }
         }
 
@@ -253,7 +254,7 @@ impl NsiCompiler {
         emitted_first: &mut bool,
     ) {
         let (dir_part, spec) = split_dir_and_spec(lgss);
-        let local_dir = self.pp.resolve_path(&dir_part);
+        let local_dir = resolve_path_ci_fallback(&self.pp.resolve_path(&dir_part));
 
         let is_top_level = basedir.is_empty();
         if is_top_level {
@@ -438,14 +439,18 @@ impl NsiCompiler {
 
         let mut asset = DatablockAsset::from_path(path);
         asset.reserve = reserve;
-        asset.no_compress = self.ir.config.compress_mode == CompressMode::Off;
+        asset.compress_mode = Some(self.cur_compress_mode);
+        asset.no_compress = self.cur_compress_mode == CompressMode::Off;
+        asset.datablock_optimize = Some(self.cur_datablock_optimize);
+        asset.compress_level = Some(self.cur_compress_level);
+        asset.for_uninstaller = self.in_uninstaller();
         let ts = if self.date_save
             || matches!(
                 self.current_overwrite,
                 OverwriteMode::IfNewer | OverwriteMode::IfDiff
             ) {
             // M1: FAT 2-second rounding on `File` timestamps (`script.cpp:5420`).
-            file_timestamp_from_path(path, true)
+            file_timestamp_from_path(path, true, self.ir.config.source_date_epoch)
         } else {
             None
         };
@@ -565,7 +570,11 @@ impl NsiCompiler {
                 self.compressor_set = true;
                 self.target_locked = true;
                 let mut asset = DatablockAsset::from_path(&info.dll_path);
-                asset.no_compress = self.ir.config.compress_mode == CompressMode::Off;
+                asset.compress_mode = Some(self.cur_compress_mode);
+                asset.no_compress = self.cur_compress_mode == CompressMode::Off;
+                asset.datablock_optimize = Some(self.cur_datablock_optimize);
+                asset.compress_level = Some(self.cur_compress_level);
+                asset.for_uninstaller = self.in_uninstaller();
                 if let Ok(meta) = fs::metadata(&info.dll_path) {
                     asset.file_size = Some(meta.len());
                 }
@@ -738,8 +747,16 @@ fn read_dir_filtered(dir: &Path, basedir: &str, excluded: &[String]) -> (Vec<Str
         }
     }
 
-    files.sort_by_key(|s| s.to_ascii_lowercase());
-    dirs.sort_by_key(|s| s.to_ascii_lowercase());
+    files.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    dirs.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     (files, dirs)
 }
 

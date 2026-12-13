@@ -11,6 +11,8 @@
 //! - `NS_VAR_CODE   (0x03)` + 2-byte `CODE_SHORT(var_idx)`
 //! - `NS_SKIP_CODE  (0x04)` + 1 escaped literal unit (`u16` in Unicode, `u8` in ANSI)
 
+use std::collections::HashMap;
+
 #[cfg(feature = "encoding")]
 use encoding_rs::{Encoding, WINDOWS_1252};
 #[cfg(feature = "serde")]
@@ -506,6 +508,131 @@ pub fn decode_nsis_string_ansi(bytes: &[u8]) -> Result<Vec<NsisToken>, FormatErr
     }
 }
 
+/// Lazily-maintained exact + tail-code-unit bucket index for [`StringTable::add_raw`].
+///
+/// Scans candidate entries in strictly ascending byte-offset order so deduplicated offsets
+/// are 100% byte-identical to `ExeHeadStringList::add` in `Source/strlist.cpp`.
+#[derive(Debug, Clone, Default)]
+struct StringTableIndex {
+    /// Exact encoded string bytes (without trailing NUL, NUL-free) -> earliest NSIS offset.
+    exact: HashMap<Vec<u8>, u32>,
+    /// Last single code unit -> earliest NSIS offset for a 1-code-unit suffix match.
+    tail1_first: HashMap<u16, u32>,
+    /// Last two code units -> `(start_byte, end_byte)` of NUL-terminated entries in ascending order.
+    tail2_buckets: HashMap<u32, Vec<(u32, u32)>>,
+}
+
+#[inline]
+fn last_code_unit(bytes: &[u8], unicode: bool) -> u16 {
+    let len = bytes.len();
+    if unicode {
+        u16::from_le_bytes([bytes[len - 2], bytes[len - 1]])
+    } else {
+        bytes[len - 1] as u16
+    }
+}
+
+#[inline]
+fn last_two_code_units(bytes: &[u8], unicode: bool) -> u32 {
+    let len = bytes.len();
+    if unicode {
+        let u0 = u16::from_le_bytes([bytes[len - 4], bytes[len - 3]]) as u32;
+        let u1 = u16::from_le_bytes([bytes[len - 2], bytes[len - 1]]) as u32;
+        (u0 << 16) | u1
+    } else {
+        ((bytes[len - 2] as u32) << 8) | (bytes[len - 1] as u32)
+    }
+}
+
+#[inline]
+fn contains_nul_unit(bytes: &[u8], unicode: bool) -> bool {
+    if unicode {
+        bytes.as_chunks::<2>().0.iter().any(|&[lo, hi]| lo == 0 && hi == 0)
+    } else {
+        bytes.contains(&0)
+    }
+}
+
+#[inline]
+fn ends_with_nul_unit(data: &[u8], unicode: bool) -> bool {
+    if unicode {
+        data.len() >= 2 && data[data.len() - 2] == 0 && data[data.len() - 1] == 0
+    } else {
+        data.last() == Some(&0)
+    }
+}
+
+impl StringTableIndex {
+    fn find_suffix_in_bucket(
+        &self,
+        data: &[u8],
+        needle: &[u8],
+        key2: u32,
+        char_size: usize,
+    ) -> Option<u32> {
+        let bucket = self.tail2_buckets.get(&key2)?;
+        for &(start_u32, end_u32) in bucket {
+            let start = start_u32 as usize;
+            let str_end = end_u32 as usize;
+            let str_bytes = str_end - start;
+            if str_bytes >= needle.len() {
+                let cand = str_end - needle.len();
+                if &data[cand..str_end] == needle {
+                    return Some((cand / char_size) as u32);
+                }
+            }
+        }
+        None
+    }
+
+    fn index_range(
+        &mut self,
+        data: &[u8],
+        mut pos: usize,
+        unicode: bool,
+        check_earlier_suffix: bool,
+    ) {
+        let char_size = if unicode { 2usize } else { 1usize };
+        while pos < data.len() {
+            let start = pos;
+            if unicode {
+                while pos + 1 < data.len() && !(data[pos] == 0 && data[pos + 1] == 0) {
+                    pos += 2;
+                }
+            } else {
+                while pos < data.len() && data[pos] != 0 {
+                    pos += 1;
+                }
+            }
+            let str_end = pos;
+            let str_bytes = str_end - start;
+            if str_bytes > 0 {
+                let slice = &data[start..str_end];
+                let last1 = last_code_unit(slice, unicode);
+                self.tail1_first
+                    .entry(last1)
+                    .or_insert(((str_end - char_size) / char_size) as u32);
+
+                if str_bytes >= 2 * char_size {
+                    let key2 = last_two_code_units(slice, unicode);
+                    let earliest_off = if check_earlier_suffix {
+                        self.find_suffix_in_bucket(data, slice, key2, char_size)
+                            .unwrap_or((start / char_size) as u32)
+                    } else {
+                        (start / char_size) as u32
+                    };
+                    self.exact.entry(slice.to_vec()).or_insert(earliest_off);
+                    self.tail2_buckets
+                        .entry(key2)
+                        .or_default()
+                        .push((start as u32, str_end as u32));
+                }
+            }
+            pos = (str_end + char_size).min(data.len());
+        }
+    }
+}
+
 /// NSIS string block (`NB_STRINGS`) builder and reader matching `ExeHeadStringList`
 /// in `Source/strlist.cpp`.
 ///
@@ -513,17 +640,30 @@ pub fn decode_nsis_string_ansi(bytes: &[u8]) -> Result<Vec<NsisToken>, FormatErr
 /// - In Unicode mode, offsets are in **UTF-16 code units** (`byte_offset / 2`).
 /// - In ANSI mode, offsets are in **bytes**.
 /// - Identical strings and exact suffixes are deduplicated on insertion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct StringTable {
     data: Vec<u8>,
     unicode: bool,
+    index: Option<StringTableIndex>,
 }
+
+impl PartialEq for StringTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.unicode == other.unicode && self.data == other.data
+    }
+}
+
+impl Eq for StringTable {}
 
 impl StringTable {
     /// Creates a new `StringTable` initialized with the mandatory empty string at offset 0.
     pub fn new(unicode: bool) -> Self {
         let data = if unicode { vec![0, 0] } else { vec![0] };
-        Self { data, unicode }
+        Self {
+            data,
+            unicode,
+            index: Some(StringTableIndex::default()),
+        }
     }
 
     /// Wraps an existing raw `NB_STRINGS` byte block for reading (or appending).
@@ -531,7 +671,11 @@ impl StringTable {
         if unicode && !data.len().is_multiple_of(2) {
             return Err(FormatError::OddUnicodeByteLength(data.len()));
         }
-        Ok(Self { data, unicode })
+        Ok(Self {
+            data,
+            unicode,
+            index: None,
+        })
     }
 
     /// Returns `true` if this string table stores UTF-16LE strings.
@@ -549,6 +693,17 @@ impl StringTable {
         self.data
     }
 
+    fn ensure_index(&mut self) -> &mut StringTableIndex {
+        let unicode = self.unicode;
+        let data = &self.data;
+        self.index.get_or_insert_with(|| {
+            let mut idx = StringTableIndex::default();
+            let char_size = if unicode { 2usize } else { 1usize };
+            idx.index_range(data, char_size, unicode, true);
+            idx
+        })
+    }
+
     /// Inserts already-encoded bytes (without trailing NUL), deduplicating suffixes
     /// identically to `ExeHeadStringList::add` in `Source/strlist.cpp`, and returns
     /// the NSIS string offset (UTF-16 code units if Unicode, bytes if ANSI).
@@ -560,39 +715,73 @@ impl StringTable {
             return Err(FormatError::OddUnicodeByteLength(encoded_no_nul.len()));
         }
 
-        // Scan existing NUL-terminated entries (skipping offset 0 empty string) for suffix match.
-        let char_size = if self.unicode { 2 } else { 1 };
-        let mut pos = char_size;
-        while pos < self.data.len() {
-            let start = pos;
-            if self.unicode {
-                while pos + 1 < self.data.len() && !(self.data[pos] == 0 && self.data[pos + 1] == 0)
-                {
-                    pos += 2;
+        let unicode = self.unicode;
+        let char_size = if unicode { 2usize } else { 1usize };
+        let has_embedded_nul = contains_nul_unit(encoded_no_nul, unicode);
+
+        if !has_embedded_nul {
+            let idx = self.ensure_index();
+            if encoded_no_nul.len() == char_size {
+                let last1 = last_code_unit(encoded_no_nul, unicode);
+                if let Some(&off) = idx.tail1_first.get(&last1) {
+                    return Ok(off);
                 }
             } else {
-                while pos < self.data.len() && self.data[pos] != 0 {
-                    pos += 1;
+                if let Some(&off) = idx.exact.get(encoded_no_nul) {
+                    return Ok(off);
+                }
+                let key2 = last_two_code_units(encoded_no_nul, unicode);
+                let data = &self.data;
+                if let Some(off) =
+                    self.index
+                        .as_ref()
+                        .unwrap()
+                        .find_suffix_in_bucket(data, encoded_no_nul, key2, char_size)
+                {
+                    self.index
+                        .as_mut()
+                        .unwrap()
+                        .exact
+                        .insert(encoded_no_nul.to_vec(), off);
+                    return Ok(off);
                 }
             }
-            let str_end = pos;
-            let str_bytes = str_end - start;
-            if str_bytes >= encoded_no_nul.len() {
-                let cand = str_end - encoded_no_nul.len();
-                if &self.data[cand..str_end] == encoded_no_nul {
-                    return Ok((cand / char_size) as u32);
-                }
-            }
-            pos = (str_end + char_size).min(self.data.len());
         }
 
-        let offset = (self.data.len() / char_size) as u32;
+        let was_nul_terminated = ends_with_nul_unit(&self.data, unicode);
+        let old_len = self.data.len();
+        let offset = (old_len / char_size) as u32;
         self.data.extend_from_slice(encoded_no_nul);
-        if self.unicode {
+        if unicode {
             self.data.extend_from_slice(&[0, 0]);
         } else {
             self.data.push(0);
         }
+
+        if !was_nul_terminated {
+            // Raw `from_bytes` input lacked a trailing NUL so appending mutated the last entry;
+            // drop the index so the next lookup lazily rebuilds with exact offsets.
+            self.index = None;
+        } else if let Some(idx) = self.index.as_mut() {
+            if has_embedded_nul {
+                idx.index_range(&self.data, old_len, unicode, true);
+            } else {
+                let str_end = old_len + encoded_no_nul.len();
+                let last1 = last_code_unit(encoded_no_nul, unicode);
+                idx.tail1_first
+                    .entry(last1)
+                    .or_insert(((str_end - char_size) / char_size) as u32);
+                if encoded_no_nul.len() >= 2 * char_size {
+                    let key2 = last_two_code_units(encoded_no_nul, unicode);
+                    idx.exact.insert(encoded_no_nul.to_vec(), offset);
+                    idx.tail2_buckets
+                        .entry(key2)
+                        .or_default()
+                        .push((old_len as u32, str_end as u32));
+                }
+            }
+        }
+
         Ok(offset)
     }
 
@@ -624,6 +813,202 @@ impl StringTable {
             decode_nsis_string_unicode(&self.data[byte_offset..])
         } else {
             decode_nsis_string_ansi(&self.data[byte_offset..])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verbatim reference `O(S^2)` linear-scan `add_raw` matching original `ExeHeadStringList::add`.
+    fn reference_add_raw(data: &mut Vec<u8>, unicode: bool, encoded_no_nul: &[u8]) -> u32 {
+        if encoded_no_nul.is_empty() {
+            return 0;
+        }
+        let char_size = if unicode { 2 } else { 1 };
+        let mut pos = char_size;
+        while pos < data.len() {
+            let start = pos;
+            if unicode {
+                while pos + 1 < data.len() && !(data[pos] == 0 && data[pos + 1] == 0) {
+                    pos += 2;
+                }
+            } else {
+                while pos < data.len() && data[pos] != 0 {
+                    pos += 1;
+                }
+            }
+            let str_end = pos;
+            let str_bytes = str_end - start;
+            if str_bytes >= encoded_no_nul.len() {
+                let cand = str_end - encoded_no_nul.len();
+                if &data[cand..str_end] == encoded_no_nul {
+                    return (cand / char_size) as u32;
+                }
+            }
+            pos = (str_end + char_size).min(data.len());
+        }
+
+        let offset = (data.len() / char_size) as u32;
+        data.extend_from_slice(encoded_no_nul);
+        if unicode {
+            data.extend_from_slice(&[0, 0]);
+        } else {
+            data.push(0);
+        }
+        offset
+    }
+
+    fn encode_test_str(s: &str, unicode: bool) -> Vec<u8> {
+        if unicode {
+            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        } else {
+            s.as_bytes().to_vec()
+        }
+    }
+
+    #[test]
+    fn add_raw_indexed_is_byte_identical_to_linear_scan() {
+        for unicode in [true, false] {
+            let mut st = StringTable::new(unicode);
+            let mut ref_data = if unicode { vec![0, 0] } else { vec![0] };
+
+            let curated = [
+                "",
+                "a",
+                "ab",
+                "C:\\Program Files\\MyApp\\bin\\plugin.dll",
+                "plugin.dll",
+                ".dll",
+                "ll",
+                "l",
+                "C:\\Program Files\\MyApp\\lib\\plugin.dll",
+                "bin\\plugin.dll",
+                "plugin.dll",
+                "MyApp",
+                "App",
+                "p",
+                "x",
+                "xy",
+                "xyz",
+                "yz",
+                "z",
+                "abc",
+                "xbc",
+                "bc",
+                "c",
+            ];
+
+            for s in curated {
+                let raw = encode_test_str(s, unicode);
+                let got = st.add_raw(&raw).unwrap();
+                let exp = reference_add_raw(&mut ref_data, unicode, &raw);
+                assert_eq!(got, exp, "offset mismatch for unicode={unicode} str={s:?}");
+                assert_eq!(st.as_bytes(), ref_data.as_slice());
+            }
+
+            // Stress with 600 pseudo-random strings sharing suffixes over a small alphabet.
+            let mut state = 0xCAFE_BABE_1234_5678u64 ^ u64::from(unicode);
+            let mut next_u64 = || {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            };
+            let suffixes = ["", ".dll", ".exe", "\\bin", "App", "01", "a", "ab", "z"];
+            let mut raw = Vec::new();
+            for i in 0..600usize {
+                raw.clear();
+                let prefix_len = (next_u64() % 10) as usize;
+                let suffix = suffixes[(next_u64() as usize) % suffixes.len()];
+                let mut s = String::new();
+                for _ in 0..prefix_len {
+                    let ch = (b'a' + (next_u64() % 6) as u8) as char;
+                    s.push(ch);
+                }
+                s.push_str(suffix);
+                if unicode && i % 11 == 0 {
+                    s.push('é');
+                    s.push('中');
+                }
+                raw = encode_test_str(&s, unicode);
+                let got = st.add_raw(&raw).unwrap();
+                let exp = reference_add_raw(&mut ref_data, unicode, &raw);
+                assert_eq!(got, exp, "stress mismatch iter={i} unicode={unicode} s={s:?}");
+            }
+            assert_eq!(st.as_bytes(), ref_data.as_slice());
+
+            // Equality ignores lazy index state (`from_bytes` vs incrementally built table).
+            let parsed = StringTable::from_bytes(ref_data.clone(), unicode).unwrap();
+            assert_eq!(st, parsed);
+        }
+    }
+
+    #[test]
+    fn add_raw_after_from_bytes_preserves_earliest_suffix_offset() {
+        for unicode in [true, false] {
+            // Raw table containing BOTH "foo_bar" (earlier) AND duplicate "bar" (later).
+            let mut raw_table = if unicode { vec![0, 0] } else { vec![0] };
+            for s in ["foo_bar", "bar", "zzz"] {
+                raw_table.extend_from_slice(&encode_test_str(s, unicode));
+                if unicode {
+                    raw_table.extend_from_slice(&[0, 0]);
+                } else {
+                    raw_table.push(0);
+                }
+            }
+            let mut ref_data = raw_table.clone();
+            let mut st = StringTable::from_bytes(raw_table, unicode).unwrap();
+
+            for query in ["bar", "ar", "r", "foo_bar", "new_bar", "bar", "zz", "z"] {
+                let raw = encode_test_str(query, unicode);
+                let got = st.add_raw(&raw).unwrap();
+                let exp = reference_add_raw(&mut ref_data, unicode, &raw);
+                assert_eq!(got, exp, "from_bytes parity mismatch unicode={unicode} query={query:?}");
+            }
+            assert_eq!(st.as_bytes(), ref_data.as_slice());
+        }
+    }
+
+    #[test]
+    fn add_raw_handles_embedded_nul_and_unterminated_from_bytes() {
+        for unicode in [true, false] {
+            // 1. Embedded NUL in raw bytes matches linear scan semantics.
+            let mut st = StringTable::new(unicode);
+            let mut ref_data = if unicode { vec![0, 0] } else { vec![0] };
+            let embedded = if unicode {
+                vec![b'a', 0, 0, 0, b'b', 0, b'c', 0]
+            } else {
+                b"a\0bc".to_vec()
+            };
+            let seq: Vec<Vec<u8>> = vec![
+                encode_test_str("a", unicode),
+                embedded.clone(),
+                encode_test_str("bc", unicode),
+                encode_test_str("c", unicode),
+                encode_test_str("a", unicode),
+                embedded,
+            ];
+            for item in &seq {
+                let got = st.add_raw(item).unwrap();
+                let exp = reference_add_raw(&mut ref_data, unicode, item);
+                assert_eq!(got, exp);
+            }
+            assert_eq!(st.as_bytes(), ref_data.as_slice());
+
+            // 2. Unterminated `from_bytes` input matches linear scan semantics.
+            let mut unterminated = if unicode { vec![0, 0] } else { vec![0] };
+            unterminated.extend_from_slice(&encode_test_str("ab", unicode));
+            let mut ref2 = unterminated.clone();
+            let mut st2 = StringTable::from_bytes(unterminated, unicode).unwrap();
+            for q in ["xy", "bxy", "y", "abxy"] {
+                let raw = encode_test_str(q, unicode);
+                let got = st2.add_raw(&raw).unwrap();
+                let exp = reference_add_raw(&mut ref2, unicode, &raw);
+                assert_eq!(got, exp, "unterminated mismatch unicode={unicode} q={q:?}");
+            }
+            assert_eq!(st2.as_bytes(), ref2.as_slice());
         }
     }
 }

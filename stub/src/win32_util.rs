@@ -6,7 +6,8 @@ use std::mem::{size_of, zeroed};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{null, null_mut};
 #[cfg(test)]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rsis::format::{
     CH_FLAGS_NO_ROOT_DIR, DELREGKEY_ONLYIFNOSUBKEYS, DELREGKEY_ONLYIFNOVALUES, DEL_DIR, DEL_REBOOT,
@@ -15,26 +16,28 @@ use rsis::format::{
 };
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_CAN_NOT_COMPLETE, ERROR_INVALID_HANDLE,
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, MAX_PATH,
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_CAN_NOT_COMPLETE,
+    ERROR_FILE_EXISTS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS,
+    ERROR_SUCCESS, FILETIME, GENERIC_WRITE, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, MAX_PATH,
     S_OK, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    ACL, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PRESENT,
+    ACL, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PRESENT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, DeleteFileW, FindClose, FindFirstFileW, FindNextFileW,
-    GetFileAttributesW, GetTempFileNameW, MoveFileExW, ReadFile, RemoveDirectoryW,
-    SetFileAttributesW, SetFilePointer, WriteFile, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_READONLY, FILE_BEGIN, FILE_CURRENT, FILE_SHARE_READ, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
+    GetFileAttributesW, GetTempPathW, MoveFileExW, ReadFile, RemoveDirectoryW, SetFileAttributesW,
+    SetFilePointer, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_CURRENT,
+    FILE_SHARE_READ, INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IIDFromString, CLSCTX_INPROC_SERVER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-    LOAD_LIBRARY_SEARCH_USER_DIRS, LOAD_WITH_ALTERED_SEARCH_PATH,
+    GetModuleHandleA, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegEnumKeyW, RegEnumValueW, RegOpenKeyExW,
@@ -42,15 +45,15 @@ use windows_sys::Win32::System::Registry::{
     KEY_QUERY_VALUE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetSystemDirectoryW, GetTickCount, GetVersionExW, OSVERSIONINFOEXW,
+    GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount, GetVersionExW, OSVERSIONINFOEXW,
 };
-#[cfg(test)]
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::System::Threading::{
-    AcquireSRWLockExclusive, CreateProcessW, GetExitCodeProcess, ReleaseSRWLockExclusive,
-    WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE, PROCESS_INFORMATION, SRWLOCK, SRWLOCK_INIT,
-    STARTUPINFOW,
+    AcquireSRWLockExclusive, CreateProcessW, GetCurrentProcessId, GetCurrentThreadId,
+    GetExitCodeProcess, ReleaseSRWLockExclusive, WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE,
+    PROCESS_INFORMATION, SRWLOCK, SRWLOCK_INIT, STARTUPINFOW,
 };
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Shell::{
     SHGetFolderPathW, SHGetPathFromIDListW, ShellExecuteExW, SHELLEXECUTEINFOW,
     SHGFP_TYPE_CURRENT,
@@ -63,8 +66,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::resource_ids::IDI_ICON2;
 use crate::state::StubState;
 use crate::tchar::{
-    add_trailing_slash, from_wide, from_wide_ptr, to_wide, trim_slash_to_end,
-    validate_filename_str,
+    add_trailing_slash, from_wide, from_wide_ptr, push_u64_hex_upper_fixed, skip_root_index,
+    to_wide, trim_slash_to_end, validate_filename_str,
 };
 
 /// Lightweight non-reentrant Win32 `SRWLOCK` mutex without `std::sync::Mutex` poisoning bloat.
@@ -158,25 +161,108 @@ pub const NSIS_REGSAM_PRIVATEMASK: u32 = KEY_FROMSCRIPT;
 #[cfg(target_pointer_width = "32")]
 const NSIS_OSINFO_PROD_WOW64FLAG: u8 = 0x80;
 
-/// Exact restricted ACL from `util.c` lines 59-67 (`BUILTIN\Administrators` = `GENERIC_ALL`,
-/// `WORLD\Everyone` = read/list/delete-child).
-const G_RESTRICTED_ACL: [u32; 13] = [
-    0x0034_0002,
-    0x0000_0002,
+/// `SE_DACL_PROTECTED` security descriptor control flag (`0x1000`).
+pub(crate) const SE_DACL_PROTECTED_FLAG: u16 = 0x1000;
+
+/// Protected 3-ACE restricted DACL for admin temp/uninstaller directories and temp files:
+/// - `NT AUTHORITY\SYSTEM` (`S-1-5-18`) = `GENERIC_ALL` (`0x1000_0000`)
+/// - `BUILTIN\Administrators` (`S-1-5-32-544`) = `GENERIC_ALL` (`0x1000_0000`)
+/// - `WORLD\Everyone` (`S-1-1-0`) = `0x0012_00A9` (read + exec only; ZERO `FILE_DELETE_CHILD` / write)
+pub(crate) const G_RESTRICTED_ACL: [u32; 18] = [
+    // ACL header: AclRevision=2, Sbz1=0, AclSize=72 (0x0048), AceCount=3, Sbz2=0
+    0x0048_0002,
+    0x0000_0003,
+    // ACE 1: NT AUTHORITY\SYSTEM (S-1-5-18), OI|CI, AceSize=20 (0x0014), GENERIC_ALL
+    0x0014_0300,
+    0x1000_0000,
+    0x0000_0101,
+    0x0500_0000,
+    0x0000_0012,
+    // ACE 2: BUILTIN\Administrators (S-1-5-32-544), OI|CI, AceSize=24 (0x0018), GENERIC_ALL
     0x0018_0300,
     0x1000_0000,
     0x0000_0201,
     0x0500_0000,
     0x0000_0020,
     0x0000_0220,
+    // ACE 3: WORLD\Everyone (S-1-1-0), OI|CI, AceSize=20 (0x0014), RX (no FILE_DELETE_CHILD/write)
     0x0014_0300,
-    0x0012_00c1,
+    0x0012_00A9,
     0x0000_0101,
     0x0100_0000,
     0x0000_0000,
 ];
 
-/// Initializes `OsInfo` matching `Main.c` lines 102-196.
+/// Builds a protected `SECURITY_DESCRIPTOR` (`SE_DACL_PRESENT | SE_DACL_PROTECTED`, `0x1004`)
+/// backed by [`G_RESTRICTED_ACL`] with `Owner` and `Group` left `null_mut()`.
+pub(crate) fn restricted_security_descriptor() -> SECURITY_DESCRIPTOR {
+    SECURITY_DESCRIPTOR {
+        Revision: 1,
+        Sbz1: 0,
+        Control: SE_DACL_PRESENT | SE_DACL_PROTECTED_FLAG,
+        Owner: null_mut(),
+        Group: null_mut(),
+        Sacl: null_mut(),
+        Dacl: G_RESTRICTED_ACL.as_ptr() as *mut ACL,
+    }
+}
+
+/// Resolves an export strictly from already-loaded `kernel32.dll` (never loads any DLL).
+pub(crate) fn get_kernel32_proc(func: &str) -> Option<*const c_void> {
+    const KERNEL32_W: [u16; 13] = [
+        b'k' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    let mut func_c = func.as_bytes().to_vec();
+    func_c.push(0);
+    unsafe {
+        let hmod = GetModuleHandleW(KERNEL32_W.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        GetProcAddress(hmod, func_c.as_ptr()).map(|f| f as *const c_void)
+    }
+}
+
+/// Hardens the process DLL search order immediately on startup:
+/// 1. Calls `kernel32!SetDllDirectoryW(L"")` to remove CWD from the search path.
+/// 2. Calls `kernel32!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`.
+///
+/// Returns `true` if `SetDefaultDllDirectories` succeeded (allowing the legacy 11-DLL preload loop
+/// to be skipped).
+pub fn harden_dll_search_order() -> bool {
+    if let Some(fp) = get_kernel32_proc("SetDllDirectoryW") {
+        unsafe {
+            let set_dll_dir: unsafe extern "system" fn(*const u16) -> BOOL =
+                std::mem::transmute(fp);
+            let empty = [0u16; 1];
+            let _ = set_dll_dir(empty.as_ptr());
+        }
+    }
+    if let Some(fp) = get_kernel32_proc("SetDefaultDllDirectories") {
+        unsafe {
+            let set_default: unsafe extern "system" fn(u32) -> BOOL = std::mem::transmute(fp);
+            if set_default(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Initializes `OsInfo` matching `Main.c` lines 102-196 (using `kernel32!IsWow64Process` on x86
+/// instead of loading `SHLWAPI` ordinal 437).
 pub fn init_os_info() -> OsInfo {
     unsafe {
         let mut ovi: OSVERSIONINFOEXW = zeroed();
@@ -192,10 +278,11 @@ pub fn init_os_info() -> OsInfo {
 
         #[cfg(target_pointer_width = "32")]
         {
-            // Check WoW64 via SHLWAPI ordinal 437 (`IsOS(OS_WOW6432 = 30)`)
-            if let Some(fp) = get_system_proc_ordinal("SHLWAPI", 437) {
-                let is_os: unsafe extern "system" fn(u32) -> BOOL = std::mem::transmute(fp);
-                if is_os(30) != 0 {
+            if let Some(fp) = get_kernel32_proc("IsWow64Process") {
+                let is_wow64_proc: unsafe extern "system" fn(HANDLE, *mut BOOL) -> BOOL =
+                    std::mem::transmute(fp);
+                let mut wow64: BOOL = 0;
+                if is_wow64_proc(GetCurrentProcess(), &mut wow64) != 0 && wow64 != 0 {
                     prod |= NSIS_OSINFO_PROD_WOW64FLAG;
                 }
             }
@@ -209,11 +296,6 @@ pub fn init_os_info() -> OsInfo {
             wv_maj: ovi.dwMajorVersion as u8,
         }
     }
-}
-
-#[inline]
-pub fn is_win_vista(osi: &OsInfo) -> bool {
-    osi.wv_maj == 6 && osi.wv_min == 0
 }
 
 #[inline]
@@ -240,21 +322,33 @@ pub const fn alt_view_regsam() -> u32 {
 }
 
 /// Loads a DLL strictly from `System32` (`LoadSystemLibrary` in `util.c`).
+///
+/// Returns `null_mut()` if `GetSystemDirectoryW` fails or exceeds `MAX_PATH`, and prefers
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32` (falling back to `LOAD_WITH_ALTERED_SEARCH_PATH` only on
+/// `ERROR_INVALID_PARAMETER` for unpatched pre-KB2533623 systems).
 pub fn load_system_library(name: &str) -> HMODULE {
     let mut sys_dir = [0u16; MAX_PATH as usize + 1];
     let cch = unsafe { GetSystemDirectoryW(sys_dir.as_mut_ptr(), MAX_PATH) } as usize;
-    let mut path = if cch > 0 && cch <= MAX_PATH as usize {
-        from_wide(&sys_dir[..cch])
-    } else {
-        String::new()
-    };
-    if !path.is_empty() && !path.ends_with('\\') {
+    if cch == 0 || cch > MAX_PATH as usize {
+        return null_mut();
+    }
+    let mut path = from_wide(&sys_dir[..cch]);
+    if !path.ends_with('\\') {
         path.push('\\');
     }
     path.push_str(name);
     path.push_str(".dll");
     let wide = to_wide(&path);
-    unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }
+    unsafe {
+        let h = LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if !h.is_null() {
+            return h;
+        }
+        if GetLastError() == ERROR_INVALID_PARAMETER {
+            return LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
+        null_mut()
+    }
 }
 
 /// Resolves a named export from a system DLL (checking `GetModuleHandleA` first).
@@ -291,16 +385,8 @@ pub fn get_system_proc_ordinal(dll: &str, ordinal: u16) -> Option<*const c_void>
     }
 }
 
-/// Applies NSIS DLL search-order hardening (`Main.c` lines 135-169).
-pub fn preload_security_dlls(osi: &OsInfo) {
-    if !is_win_vista(osi) {
-        if let Some(fp) = get_system_proc("KERNEL32", "SetDefaultDllDirectories") {
-            unsafe {
-                let func: unsafe extern "system" fn(u32) -> BOOL = std::mem::transmute(fp);
-                func(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
-            }
-        }
-    }
+/// Preloads legacy Windows system DLLs when `SetDefaultDllDirectories` is unavailable.
+pub fn preload_security_dlls() {
     for dll in [
         "UXTHEME",
         "USERENV",
@@ -318,6 +404,94 @@ pub fn preload_security_dlls(osi: &OsInfo) {
     }
 }
 
+/// Queries the temp directory path, preferring `kernel32!GetTempPath2W` (Win10/11 SYSTEM-safe)
+/// and falling back cleanly to `GetTempPathW`.
+pub fn get_temp_path_secure(buf: &mut [u16]) -> u32 {
+    if let Some(fp) = get_kernel32_proc("GetTempPath2W") {
+        unsafe {
+            let func: unsafe extern "system" fn(u32, *mut u16) -> u32 = std::mem::transmute(fp);
+            let n = func(buf.len() as u32, buf.as_mut_ptr());
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    unsafe { GetTempPathW(buf.len() as u32, buf.as_mut_ptr()) }
+}
+
+/// Fills `buf` with cryptographically strong random bytes via `bcrypt!BCryptGenRandom`,
+/// falling back to `advapi32!SystemFunction036` (`RtlGenRandom`) and a SplitMix64 entropy mix.
+pub fn fill_random_bytes(buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+
+    // 1. Preferred: bcrypt!BCryptGenRandom(NULL, buf, len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    if let Some(fp) = get_system_proc("BCRYPT", "BCryptGenRandom") {
+        unsafe {
+            let func: unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32 =
+                std::mem::transmute(fp);
+            if func(
+                null_mut(),
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            ) >= 0
+            {
+                return;
+            }
+        }
+    }
+
+    // 2. Fallback: advapi32!SystemFunction036 (RtlGenRandom)
+    if let Some(fp) = get_system_proc("ADVAPI32", "SystemFunction036") {
+        unsafe {
+            let func: unsafe extern "system" fn(*mut u8, u32) -> u8 = std::mem::transmute(fp);
+            if func(buf.as_mut_ptr(), buf.len().min(u32::MAX as usize) as u32) != 0 {
+                return;
+            }
+        }
+    }
+
+    // 3. Last-resort entropy fallback (SplitMix64 seeded with OS time, PID, TID, stack ptr, counter)
+    static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (pid, tid, tick) = unsafe {
+        GetSystemTimeAsFileTime(&mut ft);
+        (GetCurrentProcessId(), GetCurrentThreadId(), GetTickCount())
+    };
+    let ft64 = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let ctr = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stack_addr = (&ft as *const FILETIME) as usize as u64;
+    let mut state = ft64
+        ^ ((pid as u64) << 32)
+        ^ (tid as u64)
+        ^ ((tick as u64).rotate_left(17))
+        ^ stack_addr
+        ^ ctr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+
+    for chunk in buf.chunks_mut(8) {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+}
+
+/// Returns a random `u64` from [`fill_random_bytes`].
+pub fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    fill_random_bytes(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// Returns true if the current user is a member of the Administrators group (`IsUserAnAdmin`).
 pub fn user_is_admin_grp_member() -> bool {
     if let Some(fp) = get_system_proc_ordinal("SHELL32", 680) {
@@ -329,21 +503,11 @@ pub fn user_is_admin_grp_member() -> bool {
     false
 }
 
-/// Creates a directory with NSIS's restricted Admin-only writable ACL (`CreateRestrictedDirectory`).
+/// Creates a directory with a protected restricted DACL (`CreateRestrictedDirectory`).
 pub fn create_restricted_directory(path: &str) -> u32 {
     let wide = to_wide(path);
     unsafe {
-        let admin_sid = (&G_RESTRICTED_ACL[4] as *const u32) as PSID;
-        let admin_acl = G_RESTRICTED_ACL.as_ptr() as *mut ACL;
-        let mut sd = SECURITY_DESCRIPTOR {
-            Revision: 1,
-            Sbz1: 0,
-            Control: SE_DACL_PRESENT,
-            Owner: admin_sid,
-            Group: admin_sid,
-            Sacl: null_mut(),
-            Dacl: admin_acl,
-        };
+        let mut sd = restricted_security_descriptor();
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR) as PSECURITY_DESCRIPTOR,
@@ -387,12 +551,12 @@ pub fn file_exists(path: &str) -> Option<WIN32_FIND_DATAW> {
     }
 }
 
-/// Exact port of `util.c::remove_ro_attr`.
+/// Clears `FILE_ATTRIBUTE_READONLY` only when actually set (`util.c::remove_ro_attr`).
 pub fn remove_ro_attr(path: &str) -> u32 {
     let wide = to_wide(path);
     unsafe {
         let attr = GetFileAttributesW(wide.as_ptr());
-        if attr != INVALID_FILE_ATTRIBUTES {
+        if attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) != 0 {
             SetFileAttributesW(wide.as_ptr(), attr & !FILE_ATTRIBUTE_READONLY);
         }
         attr
@@ -462,19 +626,67 @@ pub fn utf16le_bom(h: HANDLE, for_write: bool) -> Result<bool, ()> {
     }
 }
 
-/// Exact port of `util.c::my_GetTempFileName`.
-pub fn my_get_temp_file_name(dir: &str) -> Option<String> {
-    let dir_wide = to_wide(dir);
-    let mut out = [0u16; MAX_PATH as usize + 1];
-    for _ in 0..100 {
-        let c = b'a' + (unsafe { GetTickCount() } % 26) as u8;
-        let prefix: [u16; 4] = [b'n' as u16, b's' as u16, c as u16, 0];
-        let res = unsafe { GetTempFileNameW(dir_wide.as_ptr(), prefix.as_ptr(), 0, out.as_mut_ptr()) };
-        if res != 0 {
-            return Some(from_wide(&out));
+/// Atomically creates a CSPRNG-named temporary file in `dir` with `CREATE_NEW` and
+/// `FILE_SHARE_NONE` (`0`), applying the protected restricted DACL when running elevated.
+/// Returns `(full_path, open_handle)` with zero TOCTOU window.
+pub fn create_unique_temp_file(
+    dir: &str,
+    desired_access: u32,
+    flags_and_attrs: u32,
+) -> Option<(String, HANDLE)> {
+    if dir.is_empty() {
+        return None;
+    }
+    let mut base = String::from(dir);
+    add_trailing_slash(&mut base);
+
+    let admin = user_is_admin_grp_member();
+    let mut sd = restricted_security_descriptor();
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR) as PSECURITY_DESCRIPTOR,
+        bInheritHandle: 0,
+    };
+    let sa_ptr = if admin { &sa as *const _ } else { null() };
+
+    for _ in 0..128 {
+        let mut path = String::with_capacity(base.len() + 22);
+        path.push_str(&base);
+        path.push_str("ns");
+        push_u64_hex_upper_fixed(&mut path, random_u64());
+        path.push_str(".tmp");
+        let wide = to_wide(&path);
+
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                0, // FILE_SHARE_NONE
+                sa_ptr,
+                CREATE_NEW,
+                flags_and_attrs,
+                null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE {
+            return Some((path, h));
         }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+            continue;
+        }
+        return None;
     }
     None
+}
+
+/// Atomically creates a uniquely named temporary file in `dir` via CSPRNG + `CREATE_NEW`.
+pub fn my_get_temp_file_name(dir: &str) -> Option<String> {
+    let (path, h) = create_unique_temp_file(dir, GENERIC_WRITE, FILE_ATTRIBUTE_NORMAL)?;
+    unsafe {
+        CloseHandle(h);
+    }
+    Some(path)
 }
 
 /// Exact port of `util.c::MoveFileOnReboot`.
@@ -525,6 +737,15 @@ pub fn is_valid_instpath(ch_flags: u32, path: &str) -> bool {
     unsafe { GetFileAttributesW(wide.as_ptr()) != INVALID_FILE_ATTRIBUTES }
 }
 
+fn strip_trailing_slashes_preserve_root(path: &str) -> &str {
+    let min_len = skip_root_index(path).unwrap_or(0);
+    let mut s = path;
+    while s.len() > min_len && s.ends_with('\\') {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
 fn delete_with_ro_attr_handling(file_or_dir: &str, flags: u32) -> bool {
     let attr = remove_ro_attr(file_or_dir);
     if attr != INVALID_FILE_ATTRIBUTES {
@@ -539,7 +760,7 @@ fn delete_with_ro_attr_handling(file_or_dir: &str, flags: u32) -> bool {
         if ok {
             return true;
         }
-        if (flags & DEL_REBOOT) == 0 {
+        if (flags & DEL_REBOOT) == 0 && (attr & FILE_ATTRIBUTE_READONLY) != 0 {
             unsafe {
                 SetFileAttributesW(wide.as_ptr(), attr);
             }
@@ -548,7 +769,12 @@ fn delete_with_ro_attr_handling(file_or_dir: &str, flags: u32) -> bool {
     false
 }
 
-/// Exact port of `util.c::myDelete` (handles `Delete`, `RMDir`, `/r`, `/REBOOTOK`, `DEL_SIMPLE`).
+/// Reparse-point-safe port of `util.c::myDelete` (`Delete`, `RMDir`, `/r`, `/REBOOTOK`, `DEL_SIMPLE`).
+///
+/// Checks `FILE_ATTRIBUTE_REPARSE_POINT` on both the root path (with trailing `\` stripped) and
+/// every enumerated child; reparse points (junctions, symlinks, mount points) are unlinked
+/// directly (`RemoveDirectoryW` if directory else `DeleteFileW`) and NEVER recursed into.
+/// Never appends a trailing `\` before `RemoveDirectoryW`.
 pub fn my_delete(state: &StubState, path: &str, flags: u32) {
     let reboot_flag = flags & DEL_REBOOT;
     let valid_dir = is_valid_instpath(state.header_flags(), path);
@@ -561,25 +787,61 @@ pub fn my_delete(state: &StubState, path: &str, flags: u32) {
         return;
     }
 
-    let mut cur_buf = String::from(path);
+    let clean_root = strip_trailing_slashes_preserve_root(path);
+
+    // Check root path for reparse point BEFORE any recursion or directory traversal.
+    if (flags & DEL_DIR) != 0 {
+        let root_w = to_wide(clean_root);
+        let root_attr = unsafe { GetFileAttributesW(root_w.as_ptr()) };
+        if root_attr != INVALID_FILE_ATTRIBUTES && (root_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if !valid_dir {
+                state.add_exec_error(1);
+                return;
+            }
+            let is_dir = (root_attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let del_flags = if is_dir {
+                DEL_DIR | reboot_flag
+            } else {
+                reboot_flag
+            };
+            if !delete_with_ro_attr_handling(clean_root, del_flags) {
+                if reboot_flag != 0 {
+                    crate::ui::update_status_text(state, LANG_DELETEONREBOOT, Some(clean_root));
+                    move_file_on_reboot(clean_root, None, state);
+                } else {
+                    state.add_exec_error(1);
+                }
+            } else {
+                let lang = if is_dir {
+                    LANG_REMOVEDIR
+                } else {
+                    LANG_DELETEFILE
+                };
+                crate::ui::update_status_text(state, lang, Some(clean_root));
+            }
+            return;
+        }
+    }
 
     if (flags & DEL_DIR) == 0 || (valid_dir && (flags & DEL_RECURSE) != 0) {
-        let search_pattern = if (flags & DEL_DIR) != 0 {
-            let mut pat = String::with_capacity(cur_buf.len() + 4);
-            pat.push_str(&cur_buf);
-            pat.push_str("\\*.*");
-            pat
+        let (base_prefix, search_pattern) = if (flags & DEL_DIR) != 0 {
+            let mut pat = String::with_capacity(clean_root.len() + 4);
+            pat.push_str(clean_root);
+            if !pat.ends_with('\\') {
+                pat.push('\\');
+            }
+            let prefix = pat.clone();
+            pat.push_str("*.*");
+            (prefix, pat)
         } else {
-            let orig = cur_buf.clone();
+            let orig = String::from(path);
             let dir_len = trim_slash_to_end(&orig).0.len();
-            cur_buf.truncate(dir_len);
-            orig
+            let mut prefix = orig[..dir_len].to_string();
+            if !prefix.is_empty() || orig.starts_with('\\') {
+                prefix.push('\\');
+            }
+            (prefix, orig)
         };
-
-        if !cur_buf.is_empty() || search_pattern.starts_with('\\') {
-            cur_buf.push('\\');
-        }
-        let base_prefix = cur_buf.clone();
 
         let search_w = to_wide(&search_pattern);
         let mut fd: WIN32_FIND_DATAW = unsafe { zeroed() };
@@ -591,7 +853,46 @@ pub fn my_delete(state: &StubState, path: &str, flags: u32) {
                     let mut full = String::with_capacity(base_prefix.len() + name.len());
                     full.push_str(&base_prefix);
                     full.push_str(&name);
-                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    let is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if is_reparse {
+                        // Never recurse into junctions / directory symlinks / mount points!
+                        if is_dir {
+                            if (flags & (DEL_DIR | DEL_RECURSE)) == (DEL_DIR | DEL_RECURSE) {
+                                if !delete_with_ro_attr_handling(&full, DEL_DIR | reboot_flag) {
+                                    if reboot_flag != 0 {
+                                        crate::ui::update_status_text(
+                                            state,
+                                            LANG_DELETEONREBOOT,
+                                            Some(&full),
+                                        );
+                                        move_file_on_reboot(&full, None, state);
+                                    } else {
+                                        state.add_exec_error(1);
+                                    }
+                                } else {
+                                    crate::ui::update_status_text(
+                                        state,
+                                        LANG_REMOVEDIR,
+                                        Some(&full),
+                                    );
+                                }
+                            }
+                        } else if !delete_with_ro_attr_handling(&full, reboot_flag) {
+                            if reboot_flag != 0 {
+                                crate::ui::update_status_text(
+                                    state,
+                                    LANG_DELETEONREBOOT,
+                                    Some(&full),
+                                );
+                                move_file_on_reboot(&full, None, state);
+                            } else {
+                                state.add_exec_error(1);
+                            }
+                        } else {
+                            crate::ui::update_status_text(state, LANG_DELETEFILE, Some(&full));
+                        }
+                    } else if is_dir {
                         if (flags & (DEL_DIR | DEL_RECURSE)) == (DEL_DIR | DEL_RECURSE) {
                             my_delete(state, &full, flags);
                         }
@@ -614,26 +915,22 @@ pub fn my_delete(state: &StubState, path: &str, flags: u32) {
                 FindClose(h);
             }
         }
-
-        if (flags & DEL_DIR) != 0 && cur_buf.ends_with('\\') {
-            cur_buf.pop();
-        }
     }
 
     if (flags & DEL_DIR) != 0 {
         if !valid_dir {
             state.add_exec_error(1);
-        } else if file_exists(&cur_buf).is_some() {
-            add_trailing_slash(&mut cur_buf);
-            if !delete_with_ro_attr_handling(&cur_buf, DEL_DIR | reboot_flag) {
+        } else if file_exists(clean_root).is_some() {
+            // Never append a trailing `\` before RemoveDirectoryW.
+            if !delete_with_ro_attr_handling(clean_root, DEL_DIR | reboot_flag) {
                 if reboot_flag != 0 {
-                    crate::ui::update_status_text(state, LANG_DELETEONREBOOT, Some(&cur_buf));
-                    move_file_on_reboot(&cur_buf, None, state);
+                    crate::ui::update_status_text(state, LANG_DELETEONREBOOT, Some(clean_root));
+                    move_file_on_reboot(clean_root, None, state);
                 } else {
                     state.add_exec_error(1);
                 }
             } else {
-                crate::ui::update_status_text(state, LANG_REMOVEDIR, Some(&cur_buf));
+                crate::ui::update_status_text(state, LANG_REMOVEDIR, Some(clean_root));
             }
         }
     }
@@ -951,15 +1248,16 @@ pub fn enable_sh_autocomplete(hwnd: HWND) {
     }
 }
 
-/// Exact port of `util.c::myCreateProcess`.
-pub fn my_create_process(cmd: &str) -> Option<HANDLE> {
+/// Spawns a child process via `CreateProcessW`, optionally passing an explicit `lpApplicationName`.
+pub fn my_create_process_with_app(app_name: Option<&str>, cmd: &str) -> Option<HANDLE> {
+    let app_w = app_name.map(to_wide);
     let mut cmd_w = to_wide(cmd);
     unsafe {
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = zeroed();
         let ok = CreateProcessW(
-            null(),
+            app_w.as_ref().map_or(null(), |v| v.as_ptr()),
             cmd_w.as_mut_ptr(),
             null(),
             null(),
@@ -976,6 +1274,11 @@ pub fn my_create_process(cmd: &str) -> Option<HANDLE> {
         CloseHandle(pi.hThread);
         Some(pi.hProcess)
     }
+}
+
+/// Exact port of `util.c::myCreateProcess`.
+pub fn my_create_process(cmd: &str) -> Option<HANDLE> {
+    my_create_process_with_app(None, cmd)
 }
 
 /// Exact port of `util.c::MessageLoop`.
@@ -1278,7 +1581,6 @@ pub fn create_directories_recursive(path: &str, restrict_final_acl: bool) -> boo
         };
 
         if ec != ERROR_SUCCESS {
-            const ERROR_ALREADY_EXISTS: u32 = 183;
             if ec != ERROR_ALREADY_EXISTS {
                 had_error = true;
             } else {

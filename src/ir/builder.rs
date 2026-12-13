@@ -176,6 +176,8 @@ impl InstallerIrBuilder {
     );
 
     builder_setters!(some_into ir.config:
+        file_buf_size_mb(size_mb: u32) => file_buf_size_mb;
+        source_date_epoch(epoch: i64) => source_date_epoch;
         install_dir(path: impl Into<String>) => install_dir;
         install_dir_auto_append(suffix: impl Into<String>) => install_dir_auto_append;
         bg_font(font: BgFont) => bg_font;

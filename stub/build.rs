@@ -75,64 +75,18 @@ fn main() {
     let sconf_path = out_dir.join("nsis-sconf.h");
     fs::write(&sconf_path, sconf).expect("failed to write nsis-sconf.h");
 
-    let (rc_exe, sdk_ver) = find_rc_exe().expect("failed to locate Windows SDK rc.exe");
-    let sdk_includes = find_sdk_include_dirs(sdk_ver.as_deref());
-    let msvc_includes = find_msvc_include_dirs();
-
-    let res_path = out_dir.join("nsis_stub.res");
-
-    let mut cmd = Command::new(&rc_exe);
-    cmd.arg("/nologo")
-        .arg("/d")
-        .arg("EXEHEAD")
-        .arg("/d")
-        .arg("_WIN32")
-        .arg("/d")
-        .arg("WIN32_LEAN_AND_MEAN")
-        .arg("/d")
-        .arg("_WIN32_IE=0x0500")
-        .arg("/d")
-        .arg("INT_MAX=2147483647");
-
-    if is_unicode {
-        cmd.arg("/d").arg("UNICODE");
-    }
-
-    cmd.arg("/i")
-        .arg(&out_dir)
-        .arg("/i")
-        .arg(&resources_dir);
-
-    for inc in &msvc_includes {
-        cmd.arg("/i").arg(inc);
-    }
-    for inc in &sdk_includes {
-        cmd.arg("/i").arg(inc);
-    }
-
-    cmd.arg("/fo").arg(&res_path).arg(&resource_rc);
-
-    let output = cmd
-        .output()
-        .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", rc_exe.display()));
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!(
-            "rc.exe failed with status {}:\nstdout:\n{}\nstderr:\n{}",
-            output.status, stdout, stderr
-        );
-    }
-
-    assert!(
-        res_path.is_file(),
-        "rc.exe did not produce {}",
-        res_path.display()
-    );
-
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+
+    let res_path = out_dir.join("nsis_stub.res");
+    compile_resources(
+        &resource_rc,
+        &resources_dir,
+        &out_dir,
+        &res_path,
+        is_unicode,
+        &target_arch,
+    );
 
     let link_artifact = if target_env == "gnu" {
         // GNU ld requires a COFF object file rather than a raw .res file.
@@ -150,12 +104,191 @@ fn main() {
     if target_env == "msvc" {
         // Match NSIS SCons/Config/ms:44 so Windows 10/11 uses SM_CXPADDEDBORDER == 0
         // and classic/MUI2 dialog non-client frame heights match official stubs.
-        if target_arch == "x86" {
-            println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.01");
-        } else if target_arch == "x86_64" {
-            println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.02");
+        // Emit `/ENTRY:mainCRTStartup` alongside `/SUBSYSTEM:WINDOWS,...` so MSVC `cargo test`
+        // binaries (which define `main` rather than `WinMain`) link cleanly as well.
+        match target_arch.as_str() {
+            "x86" => println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.01"),
+            "x86_64" => println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,5.02"),
+            "aarch64" => println!("cargo:rustc-link-arg-bin=stub=/SUBSYSTEM:WINDOWS,10.00"),
+            _ => {}
+        }
+        println!("cargo:rustc-link-arg-bin=stub=/ENTRY:mainCRTStartup");
+
+        // PE security hardening, determinism, and binary size cuts for the stub executable.
+        // Keep `.fptable` in its own dedicated section (never merged into `.data` or `.rdata`):
+        // MSVC CRT writes dynamically resolved API pointers into `.fptable` at startup and
+        // then calls `VirtualProtect(..., PAGE_READONLY)` at 4 KiB page granularity before `main`.
+        for flag in [
+            "/INCREMENTAL:NO",
+            "/OPT:REF",
+            "/OPT:ICF=9",
+            "/DEBUG:NONE",
+            "/NOCOFFGRPINFO",
+            "/DYNAMICBASE",
+            "/NXCOMPAT",
+            "/TSAWARE",
+            "/GUARD:CF",
+            "/DEPENDENTLOADFLAG:0x800",
+            "/BREPRO",
+        ] {
+            println!("cargo:rustc-link-arg-bin=stub={flag}");
+        }
+        if matches!(target_arch.as_str(), "x86_64" | "aarch64") {
+            println!("cargo:rustc-link-arg-bin=stub=/HIGHENTROPYVA");
+        }
+    } else if target_env == "gnu" {
+        println!("cargo:rustc-link-arg-bin=stub=-Wl,--dynamicbase,--nxcompat,--tsaware");
+        if matches!(target_arch.as_str(), "x86_64" | "aarch64") {
+            println!("cargo:rustc-link-arg-bin=stub=-Wl,--high-entropy-va");
         }
     }
+}
+
+enum RcCompiler {
+    WindowsRc(PathBuf, Option<String>),
+    LlvmRc(PathBuf),
+    Windres(PathBuf),
+}
+
+fn compile_resources(
+    resource_rc: &Path,
+    resources_dir: &Path,
+    out_dir: &Path,
+    res_path: &Path,
+    is_unicode: bool,
+    target_arch: &str,
+) {
+    let compiler = find_rc_compiler(target_arch)
+        .expect("failed to locate Windows SDK rc.exe, llvm-rc, or windres");
+
+    let (tool_name, output) = match compiler {
+        RcCompiler::WindowsRc(rc_exe, sdk_ver) => {
+            let sdk_includes = find_sdk_include_dirs(sdk_ver.as_deref());
+            let msvc_includes = find_msvc_include_dirs();
+            let mut cmd = Command::new(&rc_exe);
+            cmd.arg("/nologo")
+                .arg("/d")
+                .arg("EXEHEAD")
+                .arg("/d")
+                .arg("_WIN32")
+                .arg("/d")
+                .arg("WIN32_LEAN_AND_MEAN")
+                .arg("/d")
+                .arg("_WIN32_IE=0x0500")
+                .arg("/d")
+                .arg("INT_MAX=2147483647");
+            if is_unicode {
+                cmd.arg("/d").arg("UNICODE");
+            }
+            cmd.arg("/i").arg(out_dir).arg("/i").arg(resources_dir);
+            for inc in &msvc_includes {
+                cmd.arg("/i").arg(inc);
+            }
+            for inc in &sdk_includes {
+                cmd.arg("/i").arg(inc);
+            }
+            cmd.arg("/fo").arg(res_path).arg(resource_rc);
+            let out = cmd
+                .output()
+                .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", rc_exe.display()));
+            (rc_exe, out)
+        }
+        RcCompiler::LlvmRc(llvm_rc) => {
+            let sdk_includes = find_sdk_include_dirs(None);
+            let msvc_includes = find_msvc_include_dirs();
+            let mut cmd = Command::new(&llvm_rc);
+            cmd.arg("/D")
+                .arg("EXEHEAD")
+                .arg("/D")
+                .arg("_WIN32")
+                .arg("/D")
+                .arg("WIN32_LEAN_AND_MEAN")
+                .arg("/D")
+                .arg("_WIN32_IE=0x0500")
+                .arg("/D")
+                .arg("INT_MAX=2147483647");
+            if is_unicode {
+                cmd.arg("/D").arg("UNICODE");
+            }
+            cmd.arg("/I").arg(out_dir).arg("/I").arg(resources_dir);
+            for inc in &msvc_includes {
+                cmd.arg("/I").arg(inc);
+            }
+            for inc in &sdk_includes {
+                cmd.arg("/I").arg(inc);
+            }
+            cmd.arg("/FO").arg(res_path).arg(resource_rc);
+            let out = cmd
+                .output()
+                .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", llvm_rc.display()));
+            (llvm_rc, out)
+        }
+        RcCompiler::Windres(windres) => {
+            let mut cmd = Command::new(&windres);
+            cmd.args([
+                "-DEXEHEAD",
+                "-D_WIN32",
+                "-DWIN32_LEAN_AND_MEAN",
+                "-D_WIN32_IE=0x0500",
+                "-DINT_MAX=2147483647",
+            ]);
+            if is_unicode {
+                cmd.arg("-DUNICODE");
+            }
+            cmd.arg("-I")
+                .arg(out_dir)
+                .arg("-I")
+                .arg(resources_dir)
+                .args(["-O", "res", "-o"])
+                .arg(res_path)
+                .arg(resource_rc);
+            let out = cmd
+                .output()
+                .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", windres.display()));
+            (windres, out)
+        }
+    };
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!(
+            "{} failed with status {}:\nstdout:\n{}\nstderr:\n{}",
+            tool_name.display(),
+            output.status,
+            stdout,
+            stderr
+        );
+    }
+
+    assert!(
+        res_path.is_file(),
+        "{} did not produce {}",
+        tool_name.display(),
+        res_path.display()
+    );
+}
+
+fn find_rc_compiler(target_arch: &str) -> Option<RcCompiler> {
+    if let Some((rc_exe, sdk_ver)) = find_rc_exe() {
+        return Some(RcCompiler::WindowsRc(rc_exe, sdk_ver));
+    }
+    for name in ["llvm-rc.exe", "llvm-rc"] {
+        if let Some(p) = find_tool_in_path(name) {
+            return Some(RcCompiler::LlvmRc(p));
+        }
+    }
+    let prefixed = match target_arch {
+        "x86" => "i686-w64-mingw32-windres",
+        "aarch64" => "aarch64-w64-mingw32-windres",
+        _ => "x86_64-w64-mingw32-windres",
+    };
+    for name in [prefixed, "windres.exe", "windres"] {
+        if let Some(p) = find_tool_in_path(name) {
+            return Some(RcCompiler::Windres(p));
+        }
+    }
+    None
 }
 
 fn convert_res_to_coff(res_path: &Path, obj_path: &Path, target_arch: &str) {
@@ -180,6 +313,7 @@ fn convert_res_to_coff(res_path: &Path, obj_path: &Path, target_arch: &str) {
 
     let bfd_target = match target_arch {
         "x86" => "pe-i386",
+        "aarch64" => "pe-aarch64-little",
         _ => "pe-x86-64",
     };
     let out = Command::new("windres")
@@ -233,7 +367,7 @@ fn find_rc_exe() -> Option<(PathBuf, Option<String>)> {
         versions.sort_by(|a, b| compare_dotted_versions(b, a));
 
         for ver in versions {
-            for arch in ["x64", "x86"] {
+            for arch in ["x64", "x86", "arm64"] {
                 let candidate = kits_bin.join(&ver).join(arch).join("rc.exe");
                 if candidate.is_file() {
                     return Some((candidate, Some(ver)));

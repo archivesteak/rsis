@@ -92,19 +92,35 @@ fn lzma_default_8mib_dict_roundtrip_and_wire_header() {
     assert_eq!(opts.dict_size, 1 << 23);
 
     let data = repetitive_bytes(8192);
-    let compressed = compress_raw(&data, &opts).expect("lzma compress");
-    assert!(compressed.len() >= 10);
-    // Exact NSIS 5-byte LZMA header: [0x5D (lc=3,lp=0,pb=2), 8MiB LE32]
-    assert_eq!(compressed[0], 0x5D);
-    assert_eq!(&compressed[1..5], &(1u32 << 23).to_le_bytes());
-    // Byte 5 is the RangeCoder initial zero byte (NO 8-byte uncompressed size field!)
-    assert_eq!(compressed[5], 0x00);
 
-    let (props, dict_size) = lzma::parse_nsis_lzma_header(compressed[..5].try_into().unwrap())
+    // 1. Streaming `LzmaStreamWriter::new` (unknown length) keeps the full 8 MiB dict in wire header.
+    let mut writer = lzma::LzmaStreamWriter::new(Vec::new(), opts.level, opts.dict_size)
+        .expect("lzma stream writer");
+    writer.write_all(&data).expect("lzma stream write");
+    let streamed = writer.finish().expect("lzma stream finish");
+    assert!(streamed.len() >= 10);
+    // Exact NSIS 5-byte LZMA header: [0x5D (lc=3,lp=0,pb=2), 8MiB LE32]
+    assert_eq!(streamed[0], 0x5D);
+    assert_eq!(&streamed[1..5], &(1u32 << 23).to_le_bytes());
+    // Byte 5 is the RangeCoder initial zero byte (NO 8-byte uncompressed size field!)
+    assert_eq!(streamed[5], 0x00);
+
+    let (props, dict_size) = lzma::parse_nsis_lzma_header(streamed[..5].try_into().unwrap())
         .expect("parse header");
     assert_eq!(props, 0x5D);
     assert_eq!(dict_size, 1 << 23);
+    assert_eq!(
+        decompress_raw(&streamed, CompressionMethod::Lzma).expect("lzma stream decompress"),
+        data
+    );
 
+    // 2. One-shot `compress_raw` / `lzma::compress` clamps dict_size to next power of two (8192)
+    //    so small chunks do not allocate full 8 MiB Bt4 tables while preserving power-of-two header.
+    let compressed = compress_raw(&data, &opts).expect("lzma compress");
+    assert!(compressed.len() >= 10);
+    assert_eq!(compressed[0], 0x5D);
+    assert_eq!(&compressed[1..5], &8192u32.to_le_bytes());
+    assert_eq!(compressed[5], 0x00);
     let decompressed = decompress_raw(&compressed, CompressionMethod::Lzma).expect("lzma decompress");
     assert_eq!(decompressed, data);
 }
@@ -513,4 +529,202 @@ fn nsis_decoder_dynamic_dispatch_mut_dyn_read_all_methods() {
         assert_eq!(sr.read_entry().unwrap().as_deref(), Some(data.as_slice()));
         assert_eq!(sr.read_entry().unwrap(), None);
     }
+}
+
+#[test]
+fn lzma_dict_clamping_size_hint_levels_and_decoder_cap() {
+    let opts_8m = CompressOptions::lzma(9, 8 * 1024 * 1024);
+
+    // 1. One-shot clamping across sizes: empty/small -> 4096, 4097 -> 8192, 20000 -> 32768.
+    for (len, expected_dict) in [
+        (0usize, 4096u32),
+        (17, 4096),
+        (4096, 4096),
+        (4097, 8192),
+        (20_000, 32_768),
+    ] {
+        let data = repetitive_bytes(len);
+        let compressed = lzma::compress(&data, opts_8m.level, opts_8m.dict_size).unwrap();
+        let (props, dict) = lzma::parse_nsis_lzma_header(compressed[..5].try_into().unwrap()).unwrap();
+        assert_eq!(props, 0x5D);
+        assert_eq!(dict, expected_dict, "unexpected clamped dict for len={len}");
+        assert!(dict.is_power_of_two());
+        assert_eq!(lzma::decompress(&compressed).unwrap(), data);
+    }
+
+    // Sub-4096 caller dict_size clamps safely to DICT_SIZE_MIN (4096) without panicking.
+    let small_dict_comp = lzma::compress(b"hello world", 7, 1024).unwrap();
+    let (_, small_dict) =
+        lzma::parse_nsis_lzma_header(small_dict_comp[..5].try_into().unwrap()).unwrap();
+    assert_eq!(small_dict, 4096);
+    assert_eq!(lzma::decompress(&small_dict_comp).unwrap(), b"hello world");
+
+    // 2. `LzmaStreamWriter::with_size_hint` clamps solid streams using expected_len hint.
+    let payload = repetitive_bytes(12_000);
+    let mut hinted =
+        lzma::LzmaStreamWriter::with_size_hint(Vec::new(), &opts_8m, Some(payload.len() as u64))
+            .expect("with_size_hint");
+    hinted.write_all(&payload).unwrap();
+    let hinted_bytes = hinted.finish().unwrap();
+    let (_, hinted_dict) =
+        lzma::parse_nsis_lzma_header(hinted_bytes[..5].try_into().unwrap()).unwrap();
+    assert_eq!(hinted_dict, 16_384);
+    assert_eq!(lzma::decompress(&hinted_bytes).unwrap(), payload);
+
+    // SolidStreamWriter::with_size_hint end-to-end check.
+    let mut solid_w = SolidStreamWriter::with_size_hint(Vec::new(), opts_8m, Some(20_000)).unwrap();
+    solid_w.write_header(&payload[..2048]).unwrap();
+    solid_w.write_entry(&payload).unwrap();
+    let solid_bytes = solid_w.finish().unwrap();
+    let (_, solid_dict) =
+        lzma::parse_nsis_lzma_header(solid_bytes[..5].try_into().unwrap()).unwrap();
+    assert_eq!(solid_dict, 32_768);
+    let solid_dec = decompress_nsis_payload(&solid_bytes, CompressionMethod::Lzma, true).unwrap();
+    assert_eq!(solid_dec.header, payload[..2048]);
+    assert_eq!(solid_dec.entries[0].data, payload);
+
+    // 3. Levels 7, 8 (nice_len=128), and 9 (nice_len=273) all roundtrip cleanly.
+    let sample = repetitive_bytes(16_384);
+    for level in [0, 4, 7, 8, 9] {
+        let comp = lzma::compress(&sample, level, 64 * 1024).unwrap();
+        assert_eq!(comp[0], 0x5D);
+        assert_eq!(lzma::decompress(&comp).unwrap(), sample);
+    }
+
+    // 4. Decoder 256 MiB cap: accept exact 256 MiB in header parser, reject > 256 MiB immediately!
+    let mut max_ok_hdr = [0u8; 5];
+    max_ok_hdr[0] = 0x5D;
+    max_ok_hdr[1..5].copy_from_slice(&lzma::MAX_ENCODE_DICT_SIZE.to_le_bytes());
+    assert_eq!(
+        lzma::parse_nsis_lzma_header(max_ok_hdr).unwrap(),
+        (0x5D, lzma::MAX_ENCODE_DICT_SIZE)
+    );
+
+    for bad_dict in [lzma::MAX_ENCODE_DICT_SIZE + 1, 512 * 1024 * 1024, u32::MAX - 16, u32::MAX] {
+        let mut bomb_hdr = [0u8; 5];
+        bomb_hdr[0] = 0x5D;
+        bomb_hdr[1..5].copy_from_slice(&bad_dict.to_le_bytes());
+        assert!(matches!(
+            lzma::parse_nsis_lzma_header(bomb_hdr),
+            Err(CompressError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            lzma::LzmaStreamReader::new(Cursor::new(bomb_hdr)),
+            Err(CompressError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            lzma::decompress(&bomb_hdr),
+            Err(CompressError::InvalidHeader(_))
+        ));
+    }
+}
+
+#[test]
+fn zlib_reader_reset_reuses_state_across_chunks() {
+    use rsis::compress::zlib;
+
+    let chunks: Vec<Vec<u8>> = vec![
+        vec![],
+        b"tiny chunk".to_vec(),
+        // > 64 KiB repetitive data wraps the 32 KiB sliding dictionary multiple times!
+        repetitive_bytes(100_000),
+        prng_bytes(0x51A7_9921, 40_000),
+        repetitive_bytes(32_768),
+        repetitive_bytes(32_769),
+    ];
+    let compressed: Vec<Vec<u8>> = chunks
+        .iter()
+        .map(|c| zlib::compress(c, 9).expect("zlib compress"))
+        .collect();
+
+    let mut reader = zlib::ZlibReader::new(Cursor::new(compressed[0].as_slice()));
+    for (idx, (comp, expected)) in compressed.iter().zip(chunks.iter()).enumerate() {
+        if idx > 0 {
+            reader.reset(Cursor::new(comp.as_slice()));
+        }
+        let mut out = Vec::new();
+        if idx % 2 == 0 {
+            // Exercise small-buffer draining across 32 KiB ring wrap boundaries.
+            let mut small = [0u8; 257];
+            loop {
+                let n = reader.read(&mut small).expect("small zlib read");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&small[..n]);
+            }
+        } else {
+            reader.read_to_end(&mut out).expect("zlib read_to_end");
+        }
+        assert_eq!(&out, expected, "ZlibReader::reset mismatch on chunk {idx}");
+    }
+
+    // Verify recovery via `reset` after encountering corrupted & truncated streams.
+    reader.reset(Cursor::new(&[0xFF, 0xFF, 0xFF, 0xFF][..]));
+    let mut dummy = Vec::new();
+    assert!(reader.read_to_end(&mut dummy).is_err());
+
+    reader.reset(Cursor::new(&[][..]));
+    dummy.clear();
+    let eof_err = reader.read_to_end(&mut dummy).unwrap_err();
+    assert_eq!(eof_err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    reader.reset(Cursor::new(compressed[2].as_slice()));
+    dummy.clear();
+    reader.read_to_end(&mut dummy).expect("recover after error");
+    assert_eq!(dummy, chunks[2]);
+
+    let inner = reader.into_inner();
+    assert_eq!(inner.into_inner(), compressed[2].as_slice());
+}
+
+#[test]
+fn bzip2_reader_reset_and_multiblock_fast_huffman() {
+    // Includes >250 KiB multi-block stream at level 1 (3 blocks) exercising reusable
+    // encoder/decoder buffers and both <=8-bit fast Huffman table and >8-bit fallback!
+    let mut multi = Vec::with_capacity(260_000);
+    multi.extend_from_slice(&prng_bytes(0xAAAA_BBBB_CCCC_DDDD, 120_000));
+    multi.extend_from_slice(&repetitive_bytes(80_000));
+    multi.extend_from_slice(&prng_bytes(0x1111_2222_3333_4444, 60_000));
+
+    let chunks: Vec<(u32, Vec<u8>)> = vec![
+        (9, vec![]),
+        (9, b"single block text".to_vec()),
+        (1, multi),
+        (9, (0u8..=255).cycle().take(25_000).collect()),
+    ];
+    let compressed: Vec<Vec<u8>> = chunks
+        .iter()
+        .map(|(lvl, data)| bzip2::compress(data, *lvl).expect("bzip2 compress"))
+        .collect();
+
+    let mut reader = bzip2::Bzip2Reader::new(Cursor::new(compressed[0].as_slice()));
+    for (idx, (comp, (_, expected))) in compressed.iter().zip(chunks.iter()).enumerate() {
+        if idx > 0 {
+            reader.reset(Cursor::new(comp.as_slice()));
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 311];
+        loop {
+            let n = reader.read(&mut buf).expect("bzip2 read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&out, expected, "Bzip2Reader::reset mismatch on chunk {idx}");
+    }
+
+    // Verify recovery via `reset` after invalid marker error.
+    reader.reset(Cursor::new(&b"BZh91AY&SY"[..]));
+    let mut out = Vec::new();
+    assert!(reader.read_to_end(&mut out).is_err());
+
+    reader.reset(Cursor::new(compressed[2].as_slice()));
+    out.clear();
+    reader.read_to_end(&mut out).expect("bzip2 recover after reset");
+    assert_eq!(out, chunks[2].1);
+
+    let inner = reader.into_inner();
+    assert_eq!(inner.into_inner(), compressed[2].as_slice());
 }

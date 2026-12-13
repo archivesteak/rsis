@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ir::{
     BuiltinVar, FileAttributes, FileTimestamp, FrontendOptions, JumpTarget, LayoutUnit, PageKind,
@@ -12,6 +12,7 @@ use crate::ir::{
 use crate::lang::NSIS_DEFAULT_LANG;
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::{parse_int, parse_intx, parse_nsis_color, LineParser};
+use crate::nsi::preproc::PreprocState;
 use crate::pe::{
     ANY_LANG_ID, RT_ACCELERATOR, RT_BITMAP, RT_CURSOR, RT_DIALOG, RT_FONT, RT_FONTDIR,
     RT_GROUP_CURSOR, RT_GROUP_ICON, RT_HTML, RT_ICON, RT_MANIFEST, RT_MENU, RT_MESSAGETABLE,
@@ -358,27 +359,107 @@ pub(super) fn parse_resource_lang_remove(raw: &str, span: &SourceSpan) -> Result
     })
 }
 
-/// Convert a file's modification time into Windows 64-bit `FILETIME` (`100ns` ticks since 1601-01-01).
+/// Resolve effective `SOURCE_DATE_EPOCH` from explicit frontend override, `FrontendOptions::defines`
+/// (`SOURCE_DATE_EPOCH`), or the `SOURCE_DATE_EPOCH` environment variable.
+pub fn resolve_source_date_epoch(
+    explicit: Option<i64>,
+    options: &FrontendOptions,
+) -> Option<i64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Some((_, val)) = options
+        .defines
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SOURCE_DATE_EPOCH"))
+    {
+        if let Ok(epoch) = val.trim().parse::<i64>() {
+            return Some(epoch);
+        }
+    }
+    PreprocState::parse_source_date_epoch_env()
+}
+
+/// Convert a [`SystemTime`] into a Windows 64-bit `FILETIME` (`100ns` ticks since 1601-01-01),
+/// accurately handling pre-1970 timestamps (`1601..1969`).
 ///
 /// When `fat_round` is `true` (used by `File`, matching `script.cpp:5420`), rounds down to the
 /// nearest 2-second FAT boundary (`ticks -= ticks % 20_000_000`). `GetFileTimeLocal` uses `false`.
-pub(super) fn file_timestamp_from_path(path: &Path, fat_round: bool) -> Option<FileTimestamp> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    let dur = mtime.duration_since(UNIX_EPOCH).ok()?;
+pub fn system_time_to_filetime(time: SystemTime, fat_round: bool) -> FileTimestamp {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-    let mut ticks_100ns = dur
-        .as_secs()
-        .saturating_add(EPOCH_DIFF_SECS)
-        .saturating_mul(10_000_000)
-        .saturating_add((dur.subsec_nanos() / 100) as u64);
+    const EPOCH_DIFF_TICKS: u64 = 116_444_736_000_000_000;
+
+    let mut ticks_100ns = match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => dur
+            .as_secs()
+            .saturating_add(EPOCH_DIFF_SECS)
+            .saturating_mul(10_000_000)
+            .saturating_add((dur.subsec_nanos() / 100) as u64),
+        Err(err) => {
+            let before = err.duration();
+            let before_ticks = before
+                .as_secs()
+                .saturating_mul(10_000_000)
+                .saturating_add((before.subsec_nanos() / 100) as u64);
+            EPOCH_DIFF_TICKS.saturating_sub(before_ticks)
+        }
+    };
     if fat_round {
         ticks_100ns -= ticks_100ns % 20_000_000;
     }
-    Some(FileTimestamp {
+    FileTimestamp {
         low: (ticks_100ns & 0xFFFF_FFFF) as u32,
         high: (ticks_100ns >> 32) as u32,
-    })
+    }
+}
+
+/// Convert a Unix epoch timestamp (seconds since 1970-01-01 UTC) into a Windows `FILETIME`.
+pub fn unix_secs_to_filetime(epoch_secs: i64, fat_round: bool) -> FileTimestamp {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+
+    let mut ticks_100ns = if epoch_secs >= 0 {
+        (epoch_secs as u64)
+            .saturating_add(EPOCH_DIFF_SECS)
+            .saturating_mul(10_000_000)
+    } else {
+        EPOCH_DIFF_SECS
+            .saturating_sub(epoch_secs.unsigned_abs())
+            .saturating_mul(10_000_000)
+    };
+    if fat_round {
+        ticks_100ns -= ticks_100ns % 20_000_000;
+    }
+    FileTimestamp {
+        low: (ticks_100ns & 0xFFFF_FFFF) as u32,
+        high: (ticks_100ns >> 32) as u32,
+    }
+}
+
+#[inline]
+fn filetime_to_u64(ft: FileTimestamp) -> u64 {
+    ((ft.high as u64) << 32) | (ft.low as u64)
+}
+
+/// Convert a file's modification time into Windows 64-bit `FILETIME` (`100ns` ticks since 1601-01-01).
+///
+/// When `source_date_epoch` is `Some(epoch)`, clamps host `mtime` to `<= epoch` for reproducible builds.
+/// When `fat_round` is `true` (used by `File`, matching `script.cpp:5420`), rounds down to the
+/// nearest 2-second FAT boundary (`ticks -= ticks % 20_000_000`). `GetFileTimeLocal` uses `false`.
+pub(super) fn file_timestamp_from_path(
+    path: &Path,
+    fat_round: bool,
+    source_date_epoch: Option<i64>,
+) -> Option<FileTimestamp> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let ft = system_time_to_filetime(mtime, fat_round);
+    if let Some(epoch) = source_date_epoch {
+        let cap = unix_secs_to_filetime(epoch, fat_round);
+        if filetime_to_u64(ft) > filetime_to_u64(cap) {
+            return Some(cap);
+        }
+    }
+    Some(ft)
 }
 
 /// Read host Win32 file attributes (for `File /a` on files and directories).

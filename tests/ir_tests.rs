@@ -16,21 +16,21 @@ use rsis::format::header::{
 use rsis::format::opcode::{Opcode, CS_II_MAX};
 use rsis::format::page::PageWndProc;
 use rsis::format::section::{SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED};
-use rsis::format::strings::INST_BASE_VARS_NUM;
+use rsis::format::strings::{builtin_var_index, INST_BASE_VARS_NUM};
 use rsis::format::ui::BgFont;
 use rsis::ir::{
     colorref_from_nsis_rgb, colorref_rgb, is_shell_constant, AddResourceMode, BrandingImageSpec,
     BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode, CtlColorsIr,
-    DatablockRef, DatablockSource, DelRegAction, DetailsPrintMode, DirVerifyMode, DllCallMode,
-    FileAttributes, FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue,
+    DatablockAsset, DatablockRef, DatablockSource, DelRegAction, DetailsPrintMode, DirVerifyMode,
+    DllCallMode, FileAttributes, FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue,
     FrontendInput, FrontendKind, FrontendOptions, FunctionIr, FunctionRef, GetOsInfoOp,
     ImageControlTarget, ImageId, ImageType, IniWriteAction, InstTypeSetMode, InstallColorsSpec,
     InstallerConfig, InstallerFrontend, InstallerIr, InstallerIrBuilder, IntCmpWidth, IntFmtMode,
     IntOpKind, IrError, IrInstruction, IrJsonFrontend, IrStmt, JumpTarget, LayoutUnit,
-    LicenseBgColor, LicenseData, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PageBuilder,
-    PageIr, PageKind, PluginSpec, ProgramIr, PushPopOp, RegBinaryData, RegRoot, RegView,
-    RegWriteValue, ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr, SectionRef,
-    SectionSetMode, SendMessageParam, ShellVarContext, ShowDetailsMode, ShowWindowCmd,
+    LicenseBgColor, LicenseData, ManifestSpec, MessageBoxFlags, MessageBoxReturn, OverwriteMode,
+    PageBuilder, PageIr, PageKind, PluginSpec, ProgramIr, PushPopOp, RegBinaryData, RegRoot,
+    RegView, RegWriteValue, ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr,
+    SectionRef, SectionSetMode, SendMessageParam, ShellVarContext, ShowDetailsMode, ShowWindowCmd,
     ShowWindowState, SilentInstallMode, SpaceTexts, StringExpr, SupportedOsSpec, TargetArch,
     UiDialogTarget, UserVarDecl, VarRef, VarScope, VariableTable, VersionInfoSpec, WinVerField,
 };
@@ -1943,4 +1943,368 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
         ir.validate(),
         Err(IrError::InvalidPageConfig { .. })
     ));
+}
+
+#[test]
+fn target_arch_arm64_helpers_validation_and_serde() {
+    // 64-bit classification and canonical target / CPU labels
+    assert!(!TargetArch::X86.is_64bit());
+    assert!(TargetArch::X64.is_64bit());
+    assert!(TargetArch::Arm64.is_64bit());
+
+    assert_eq!(TargetArch::X86.nsis_target_name(true), "x86-unicode");
+    assert_eq!(TargetArch::X86.nsis_target_name(false), "x86-ansi");
+    assert_eq!(TargetArch::X64.nsis_target_name(true), "amd64-unicode");
+    assert_eq!(TargetArch::X64.nsis_target_name(false), "amd64-unicode");
+    assert_eq!(TargetArch::Arm64.nsis_target_name(true), "arm64-unicode");
+    assert_eq!(TargetArch::Arm64.nsis_target_name(false), "arm64-unicode");
+
+    assert_eq!(TargetArch::X86.nsis_cpu_name(), "x86");
+    assert_eq!(TargetArch::X64.nsis_cpu_name(), "amd64");
+    assert_eq!(TargetArch::Arm64.nsis_cpu_name(), "arm64");
+
+    // Serde roundtrip matches existing PascalCase convention, plus alias deserialization
+    let json = serde_json::to_string(&TargetArch::Arm64).unwrap();
+    assert_eq!(json, "\"Arm64\"");
+    assert_eq!(
+        serde_json::from_str::<TargetArch>(&json).unwrap(),
+        TargetArch::Arm64
+    );
+    for alias in ["\"arm64\"", "\"arm64-unicode\"", "\"aarch64\""] {
+        assert_eq!(
+            serde_json::from_str::<TargetArch>(alias).unwrap(),
+            TargetArch::Arm64,
+            "alias {alias} should deserialize to TargetArch::Arm64"
+        );
+    }
+
+    // Validation parity with X64: Unicode required, dict_size_mb 1..=256, 64-bit instructions allowed
+    let mut ir = InstallerIr::new("Arm64App", "arm64_setup.exe");
+    ir.config.target_arch = TargetArch::Arm64;
+    ir.config.unicode = false;
+    assert!(matches!(ir.validate(), Err(IrError::AnsiNotSupportedOnArch)));
+
+    ir.config.unicode = true;
+    ir.config.dict_size_mb = 0;
+    assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(0))));
+    ir.config.dict_size_mb = 129;
+    assert!(ir.validate().is_ok());
+    ir.config.dict_size_mb = 256;
+    assert!(ir.validate().is_ok());
+    ir.config.dict_size_mb = 257;
+    assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(257))));
+
+    ir.config.dict_size_mb = 16;
+    let mut sec = SectionIr::new("Main");
+    sec.body.push(IrStmt::Instruction(IrInstruction::IntFmt {
+        output: VarRef::r0(),
+        format: "%I64d".into(),
+        input: "42".into(),
+        mode: IntFmtMode::Int64,
+    }));
+    sec.body.push(IrStmt::Instruction(IrInstruction::IntCmp {
+        lhs: "$R0".into(),
+        rhs: "42".into(),
+        if_equal: JumpTarget::Next,
+        if_less: JumpTarget::Next,
+        if_greater: JumpTarget::Next,
+        unsigned: false,
+        width: IntCmpWidth::Bits64,
+    }));
+    ir.install.sections.push(sec);
+    assert!(ir.validate().is_ok());
+
+    // IrJsonFrontend target_arch_override: Arm64 promotes ANSI IR to Unicode Arm64
+    let mut ansi_x86 = InstallerIr::new("Legacy", "out.exe");
+    ansi_x86.config.unicode = false;
+    let ansi_json = IrJsonFrontend::to_json_pretty(&ansi_x86).unwrap();
+    let loaded = IrJsonFrontend::new()
+        .load_str(
+            &ansi_json,
+            "legacy.ir.json",
+            &FrontendOptions {
+                target_arch_override: Some(TargetArch::Arm64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(loaded.config.target_arch, TargetArch::Arm64);
+    assert!(loaded.config.unicode);
+}
+
+#[test]
+fn config_file_buf_size_and_source_date_epoch_serde_and_validation() {
+    // Defaults are None and omitted from serialized JSON; XPStyle stays off by default
+    let default_cfg = InstallerConfig::default();
+    assert_eq!(default_cfg.file_buf_size_mb, None);
+    assert_eq!(default_cfg.source_date_epoch, None);
+    assert!(!default_cfg.xp_style);
+
+    let default_json = serde_json::to_string(&default_cfg).unwrap();
+    assert!(!default_json.contains("file_buf_size_mb"));
+    assert!(!default_json.contains("source_date_epoch"));
+
+    // Legacy JSON without the new fields deserializes cleanly
+    let legacy_cfg_json = r#"{"out_file":"legacy.exe"}"#;
+    let decoded_legacy: InstallerConfig = serde_json::from_str(legacy_cfg_json).unwrap();
+    assert_eq!(decoded_legacy.file_buf_size_mb, None);
+    assert_eq!(decoded_legacy.source_date_epoch, None);
+    assert!(!decoded_legacy.xp_style);
+
+    // Builder setters + JSON roundtrip
+    let ir = InstallerIrBuilder::new("Repro", "repro.exe")
+        .file_buf_size_mb(64)
+        .source_date_epoch(1_700_000_000)
+        .build_validated()
+        .expect("valid file_buf_size_mb and source_date_epoch");
+    assert_eq!(ir.config.file_buf_size_mb, Some(64));
+    assert_eq!(ir.config.source_date_epoch, Some(1_700_000_000));
+
+    let json = IrJsonFrontend::to_json_pretty(&ir).unwrap();
+    assert!(json.contains("\"file_buf_size_mb\": 64"));
+    assert!(json.contains("\"source_date_epoch\": 1700000000"));
+    let roundtripped = IrJsonFrontend::from_json(&json).unwrap();
+    assert_eq!(roundtripped, ir);
+
+    // file_buf_size_mb == Some(0) is rejected; Some(1) and negative/zero epoch are valid
+    let mut bad = InstallerIr::new("BadBuf", "out.exe");
+    bad.config.file_buf_size_mb = Some(0);
+    assert!(matches!(
+        bad.validate(),
+        Err(IrError::InvalidFileBufSize(0))
+    ));
+
+    bad.config.file_buf_size_mb = Some(1);
+    bad.config.source_date_epoch = Some(0);
+    assert!(bad.validate().is_ok());
+}
+
+#[test]
+fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
+    // Legacy JSON without per-asset compression/uninstaller fields deserializes cleanly
+    let legacy_json = r#"{
+        "source": {"Bytes": [1, 2, 3, 4]},
+        "reserve": true,
+        "no_compress": true
+    }"#;
+    let legacy: DatablockAsset = serde_json::from_str(legacy_json).unwrap();
+    assert!(legacy.reserve);
+    assert!(legacy.no_compress);
+    assert_eq!(legacy.compress_mode, None);
+    assert_eq!(legacy.datablock_optimize, None);
+    assert_eq!(legacy.compress_level, None);
+    assert!(!legacy.for_uninstaller);
+    assert_eq!(
+        legacy.effective_compress_mode(CompressMode::Auto),
+        CompressMode::Off
+    );
+    assert!(legacy.effective_datablock_optimize(true));
+    assert_eq!(legacy.effective_compress_level(9), 9);
+
+    // Default asset omits optional per-asset fields when serialized
+    let basic = DatablockAsset::from_bytes(vec![10, 20]);
+    let basic_json = serde_json::to_string(&basic).unwrap();
+    assert!(!basic_json.contains("compress_mode"));
+    assert!(!basic_json.contains("datablock_optimize"));
+    assert!(!basic_json.contains("compress_level"));
+
+    // Per-asset overrides roundtrip losslessly and resolve effective values
+    let custom = DatablockAsset::from_bytes(b"uninstaller payload".to_vec())
+        .with_reserve(true)
+        .with_compress_mode(CompressMode::Force)
+        .with_datablock_optimize(false)
+        .with_compress_level(5)
+        .with_for_uninstaller(true);
+    assert!(!custom.no_compress);
+    assert_eq!(custom.compress_mode, Some(CompressMode::Force));
+    assert_eq!(custom.datablock_optimize, Some(false));
+    assert_eq!(custom.compress_level, Some(5));
+    assert!(custom.for_uninstaller);
+    assert_eq!(
+        custom.effective_compress_mode(CompressMode::Auto),
+        CompressMode::Force
+    );
+    assert!(!custom.effective_datablock_optimize(true));
+    assert_eq!(custom.effective_compress_level(9), 5);
+
+    let custom_json = serde_json::to_string(&custom).unwrap();
+    let decoded_custom: DatablockAsset = serde_json::from_str(&custom_json).unwrap();
+    assert_eq!(decoded_custom, custom);
+
+    // with_compress_mode(Off) keeps legacy no_compress synchronized
+    let off_asset = DatablockAsset::from_path("data.bin").with_compress_mode(CompressMode::Off);
+    assert!(off_asset.no_compress);
+    assert_eq!(off_asset.compress_mode, Some(CompressMode::Off));
+    assert_eq!(
+        off_asset.effective_compress_mode(CompressMode::Force),
+        CompressMode::Off
+    );
+
+    // Invalid per-asset compress_level (> 9) is rejected by validation
+    let mut ir = InstallerIr::new("AssetVal", "out.exe");
+    ir.add_asset(DatablockAsset::from_bytes(vec![1, 2, 3]).with_compress_level(10));
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::InvalidCompressionLevel(10))
+    ));
+}
+
+#[test]
+fn manifest_spec_segment_heap_and_active_code_page_defaults_and_serde() {
+    // Opt-in defaults: xp_style=false, segment_heap=false, active_code_page=None
+    let default_spec = ManifestSpec::default();
+    assert!(!default_spec.xp_style);
+    assert!(!default_spec.segment_heap);
+    assert_eq!(default_spec.active_code_page, None);
+
+    let default_json = serde_json::to_string(&default_spec).unwrap();
+    assert!(!default_json.contains("active_code_page"));
+
+    // Legacy JSON without segment_heap / active_code_page deserializes cleanly
+    let legacy_json = r#"{"execution_level":"Admin"}"#;
+    let decoded_legacy: ManifestSpec = serde_json::from_str(legacy_json).unwrap();
+    assert!(!decoded_legacy.xp_style);
+    assert!(!decoded_legacy.segment_heap);
+    assert_eq!(decoded_legacy.active_code_page, None);
+    assert_eq!(decoded_legacy.execution_level, ExecutionLevel::Admin);
+
+    // Opt-in values serialize, roundtrip, and still compile through to_builder()
+    let custom = ManifestSpec {
+        segment_heap: true,
+        active_code_page: Some("UTF-8".into()),
+        ..ManifestSpec::default()
+    };
+    assert!(!custom.xp_style);
+    let json = serde_json::to_string(&custom).unwrap();
+    assert!(json.contains("\"segment_heap\":true"));
+    assert!(json.contains("\"active_code_page\":\"UTF-8\""));
+    let decoded: ManifestSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, custom);
+    assert!(decoded.to_builder().is_ok());
+}
+
+#[test]
+fn fast_builtin_and_user_variable_lookup_parity() {
+    // 1. Exhaustive BuiltinVar::from_name parity against format::strings::builtin_var_index
+    for (idx, &var) in BuiltinVar::ALL.iter().enumerate() {
+        let canonical = var.name();
+        let lower = canonical.to_ascii_lowercase();
+        let mixed: String = canonical
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+
+        for probe in [
+            canonical.to_string(),
+            lower.clone(),
+            mixed.clone(),
+            format!("${canonical}"),
+            format!("${lower}"),
+            format!("${mixed}"),
+        ] {
+            let expected = builtin_var_index(probe.strip_prefix('$').unwrap_or(&probe))
+                .and_then(BuiltinVar::from_index);
+            assert_eq!(
+                BuiltinVar::from_name(&probe),
+                expected,
+                "mismatch for probe '{probe}'"
+            );
+            assert_eq!(BuiltinVar::from_name(&probe), Some(var));
+            assert_eq!(var.index(), idx as u16);
+        }
+    }
+
+    for non_builtin in [
+        "",
+        "$",
+        "10",
+        "R10",
+        "R",
+        "TEMP2",
+        "OUTDI",
+        "OUTDIRX",
+        "EXEFILE2",
+        "EXEPAT",
+        "_OUT",
+        "_CLICK2",
+        "LANGUAGES",
+        "PLUGINSDIR2",
+        "HWNDPAREN",
+        "MyUserVar",
+    ] {
+        assert_eq!(
+            BuiltinVar::from_name(non_builtin),
+            None,
+            "unexpected built-in match for '{non_builtin}'"
+        );
+    }
+
+    // 2. VariableTable O(1) lookup: many vars, case-insensitive, >64-byte name, JSON roundtrip, direct mutation fallback
+    let mut vt = VariableTable::new();
+    let long_name = format!("VeryLongUserVariableName_{}", "X".repeat(80));
+    let mut expected_indices = Vec::new();
+    for i in 0..150u16 {
+        let name = format!("MyVar_{i}_CamelCase");
+        let idx = vt.declare(&name, VarScope::Global).unwrap();
+        assert_eq!(idx, INST_BASE_VARS_NUM + i);
+        expected_indices.push((name, idx));
+    }
+    let long_idx = vt.declare(&long_name, VarScope::Section).unwrap();
+    expected_indices.push((long_name.clone(), long_idx));
+
+    // Duplicate detection (case-insensitive)
+    assert!(matches!(
+        vt.declare("myvar_42_camelcase", VarScope::Global),
+        Err(IrError::InvalidVariableDecl { .. })
+    ));
+
+    // Lookup via resolve_name and user_var_index in various cases & with leading '$'
+    for (name, expected_idx) in &expected_indices {
+        assert_eq!(vt.resolve_name(name), Some(*expected_idx));
+        assert_eq!(
+            vt.resolve_name(&name.to_ascii_lowercase()),
+            Some(*expected_idx)
+        );
+        assert_eq!(
+            vt.resolve_name(&format!("${}", name.to_ascii_uppercase())),
+            Some(*expected_idx)
+        );
+        assert_eq!(
+            vt.user_var_index(&name.to_ascii_lowercase()),
+            Some(*expected_idx)
+        );
+    }
+    assert_eq!(vt.resolve_name("$instdir"), Some(BuiltinVar::InstDir.index()));
+    assert_eq!(vt.resolve_name("r9"), Some(BuiltinVar::R9.index()));
+    assert_eq!(vt.resolve_name("NoSuchVar"), None);
+
+    // Serde roundtrip populates O(1) index and preserves equality
+    let vt_json = serde_json::to_string(&vt).unwrap();
+    let vt_reloaded: VariableTable = serde_json::from_str(&vt_json).unwrap();
+    assert_eq!(vt_reloaded, vt);
+    for (name, expected_idx) in &expected_indices {
+        assert_eq!(
+            vt_reloaded.resolve_name(&name.to_ascii_lowercase()),
+            Some(*expected_idx)
+        );
+    }
+    assert_eq!(vt_reloaded.resolve_name("NoSuchVar"), None);
+
+    // Direct push into public `user_vars` still resolves accurately via fallback and rebuild_index
+    let mut vt_mut = vt.clone();
+    let direct_expected = INST_BASE_VARS_NUM + vt_mut.user_vars.len() as u16;
+    vt_mut.user_vars.push(UserVarDecl {
+        name: "DirectPushedVar".into(),
+        scope: VarScope::Global,
+    });
+    assert_eq!(vt_mut.resolve_name("directpushedvar"), Some(direct_expected));
+    vt_mut.rebuild_index();
+    assert_eq!(vt_mut.resolve_name("DIRECTPUSHEDVAR"), Some(direct_expected));
 }

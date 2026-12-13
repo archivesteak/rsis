@@ -291,21 +291,16 @@ pub fn push_u32_dec(out: &mut String, mut n: u32) {
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
 }
 
-/// Appends an uppercase hexadecimal `u16` (no leading zeros, `"0"` for 0) without `core::fmt`.
-pub fn push_u16_hex_upper(out: &mut String, mut n: u16) {
+/// Appends a fixed 16-character uppercase hexadecimal `u64` without `core::fmt`.
+pub fn push_u64_hex_upper_fixed(out: &mut String, val: u64) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut buf = [0u8; 4];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = HEX[(n & 0xF) as usize];
-        n >>= 4;
-        if n == 0 {
-            break;
-        }
+    let mut buf = [0u8; 16];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let shift = (15 - i) * 4;
+        *slot = HEX[((val >> shift) & 0xF) as usize];
     }
-    // SAFETY: buf[i..] contains only ASCII hex digits.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+    // SAFETY: buf contains only ASCII hex digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf) });
 }
 
 /// Exact port of `util.c::iptrtostr` (`%d` on 32-bit, `%Id` on 64-bit) using a stack buffer.
@@ -466,9 +461,103 @@ pub unsafe fn validate_filename_in_place(ptr: *mut TChar) {
     write_tstr(slice, &validated);
 }
 
+/// Validated conversion kind for `IntFmt` / `Int64Fmt` (prevents CWE-134 varargs crashes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SafeIntFmtKind {
+    NoSpec,
+    Int32,
+    Int64Signed,
+    Int64Unsigned,
+}
+
+/// Validates an NSIS `IntFmt` / `Int64Fmt` format string before passing it to Win32 `wsprintf`.
+///
+/// Permits literal text, escaped `%%`, and AT MOST ONE integer conversion specifier matching
+/// `%[flags][width][.prec][h|l|ll|I|I32|I64]?[diuxXoc]`. Rejects pointer/write specifiers
+/// (`%s`, `%S`, `%p`, `%n`), dynamic width/precision (`*`), dangling `%`, and multiple specifiers.
+pub(crate) fn validate_nsis_int_fmt(fmt: &str) -> Option<SafeIntFmtKind> {
+    let b = fmt.as_bytes();
+    let mut i = 0usize;
+    let mut kind: Option<SafeIntFmtKind> = None;
+
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            return None;
+        }
+        if b[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        if kind.is_some() {
+            // Multiple format specifiers would read uninitialized varargs from stack/registers.
+            return None;
+        }
+
+        // Optional flags
+        while i < b.len() && matches!(b[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        // Optional width (digits only; reject '*')
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Optional precision ('.' + digits only; reject '*')
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Optional length modifier
+        let mut is_wide64 = false;
+        if i + 3 <= b.len() && &b[i..i + 3] == b"I64" {
+            is_wide64 = true;
+            i += 3;
+        } else if i + 3 <= b.len() && &b[i..i + 3] == b"I32" {
+            i += 3;
+        } else if i + 2 <= b.len() && &b[i..i + 2] == b"ll" {
+            is_wide64 = true;
+            i += 2;
+        } else if i < b.len() && matches!(b[i], b'l' | b'h' | b'I') {
+            i += 1;
+        }
+
+        if i >= b.len() {
+            return None;
+        }
+        let spec = b[i];
+        i += 1;
+
+        kind = match spec {
+            b'd' | b'i' => Some(if is_wide64 {
+                SafeIntFmtKind::Int64Signed
+            } else {
+                SafeIntFmtKind::Int32
+            }),
+            b'u' | b'x' | b'X' | b'o' => Some(if is_wide64 {
+                SafeIntFmtKind::Int64Unsigned
+            } else {
+                SafeIntFmtKind::Int32
+            }),
+            b'c' if !is_wide64 => Some(SafeIntFmtKind::Int32),
+            _ => return None,
+        };
+    }
+
+    Some(kind.unwrap_or(SafeIntFmtKind::NoSpec))
+}
+
 /// Exact Win32 `wsprintf` formatter for NSIS `EW_INTFMT` (`IntFmt` / `Int64Fmt`),
-/// matching `ref/nsis/Source/exehead/exec.c:766-771` verbatim.
+/// matching `ref/nsis/Source/exehead/exec.c:766-771` with format-string validation (CWE-134).
 pub fn format_nsis_int(fmt: &str, val: isize, is_64bit: bool) -> String {
+    let Some(kind) = validate_nsis_int_fmt(fmt) else {
+        return String::new();
+    };
     let arg: usize = if cfg!(target_pointer_width = "64") && is_64bit {
         val as usize
     } else {
@@ -480,7 +569,27 @@ pub fn format_nsis_int(fmt: &str, val: isize, is_64bit: bool) -> String {
         // `wsprintfW` caps output at 1024 WCHARs + NUL (1025 WCHARs max).
         let mut out = [0u16; NSIS_MAX_STRLEN + 1];
         unsafe {
-            wsprintfW(out.as_mut_ptr(), fmt_w.as_ptr(), arg);
+            match kind {
+                SafeIntFmtKind::Int64Signed => {
+                    let arg64: i64 = if cfg!(target_pointer_width = "64") && is_64bit {
+                        val as i64
+                    } else {
+                        val as i32 as i64
+                    };
+                    wsprintfW(out.as_mut_ptr(), fmt_w.as_ptr(), arg64);
+                }
+                SafeIntFmtKind::Int64Unsigned => {
+                    let arg64: u64 = if cfg!(target_pointer_width = "64") && is_64bit {
+                        val as u64
+                    } else {
+                        (val as u32) as u64
+                    };
+                    wsprintfW(out.as_mut_ptr(), fmt_w.as_ptr(), arg64);
+                }
+                SafeIntFmtKind::NoSpec | SafeIntFmtKind::Int32 => {
+                    wsprintfW(out.as_mut_ptr(), fmt_w.as_ptr(), arg);
+                }
+            }
         }
         out[NSIS_MAX_STRLEN - 1] = 0;
         from_wide(&out)
@@ -491,7 +600,27 @@ pub fn format_nsis_int(fmt: &str, val: isize, is_64bit: bool) -> String {
         // `wsprintfA` caps output at 1024 CHARs + NUL (1025 bytes max).
         let mut out = [0u8; NSIS_MAX_STRLEN + 1];
         unsafe {
-            wsprintfA(out.as_mut_ptr(), fmt_a.as_ptr(), arg);
+            match kind {
+                SafeIntFmtKind::Int64Signed => {
+                    let arg64: i64 = if cfg!(target_pointer_width = "64") && is_64bit {
+                        val as i64
+                    } else {
+                        val as i32 as i64
+                    };
+                    wsprintfA(out.as_mut_ptr(), fmt_a.as_ptr(), arg64);
+                }
+                SafeIntFmtKind::Int64Unsigned => {
+                    let arg64: u64 = if cfg!(target_pointer_width = "64") && is_64bit {
+                        val as u64
+                    } else {
+                        (val as u32) as u64
+                    };
+                    wsprintfA(out.as_mut_ptr(), fmt_a.as_ptr(), arg64);
+                }
+                SafeIntFmtKind::NoSpec | SafeIntFmtKind::Int32 => {
+                    wsprintfA(out.as_mut_ptr(), fmt_a.as_ptr(), arg);
+                }
+            }
         }
         out[NSIS_MAX_STRLEN - 1] = 0;
         acp_bytes_to_str(&out)

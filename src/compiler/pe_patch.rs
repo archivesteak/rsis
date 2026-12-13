@@ -13,8 +13,8 @@ use crate::ir::{
 use crate::lang::ResolvedLangTables;
 use crate::pe::{
     apply_font_to_dialogs, copy_ui_dialogs_with_options, BitmapEditor, BrandingPosition,
-    DialogTemplate, IconEditor, IconGroup, LongPathAware, PeError, ResourceEditor, ResourceId,
-    ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, ES_CENTER, ES_RIGHT, IDB_BITMAP1,
+    DialogTemplate, IconEditor, IconGroup, LongPathAware, PeError, PeFile, ResourceEditor,
+    ResourceId, ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, ES_CENTER, ES_RIGHT, IDB_BITMAP1,
     IDC_BRANDIMAGE, IDC_DIR, IDC_PROGRESS, IDC_VERSTR, IDD_DIR, IDD_INST, IDD_INSTFILES,
     IDD_LICENSE, IDD_LICENSE_FSCB, IDD_LICENSE_FSRB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY,
     IDI_ICON2, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA,
@@ -530,17 +530,32 @@ pub(crate) fn patch_stub_pe(
             (default_dc | config.pe_dll_characteristics_add)
                 & !config.pe_dll_characteristics_remove,
         )
-    } else if config.pe_dll_characteristics_add != 0 || config.pe_dll_characteristics_remove != 0 {
-        let existing = editor.headers().optional_header.dll_characteristics;
-        Some(
-            (existing | config.pe_dll_characteristics_add)
-                & !config.pe_dll_characteristics_remove,
-        )
     } else {
-        None
+        // Hardened baseline for non-`.ndata` stubs (e.g., Rust exehead stubs):
+        // always enable TS-aware + DEP/NX, enable ASLR (+ High-Entropy VA on 64-bit) when base
+        // relocations are present, preserve existing flags such as GUARD_CF, and never set NO_SEH
+        // on PE32 images that declare SafeSEH handlers.
+        let existing = editor.headers().optional_header.dll_characteristics;
+        let mut base = existing
+            | IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
+            | IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+        if editor.headers().has_base_relocations() {
+            base |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+            if is_64bit {
+                base |= IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA;
+            }
+        }
+        if PeFile::parse(stub_bytes).is_ok_and(|pe| pe.has_safe_seh_handlers()) {
+            base &= !IMAGE_DLLCHARACTERISTICS_NO_SEH;
+        }
+        Some((base | config.pe_dll_characteristics_add) & !config.pe_dll_characteristics_remove)
     };
 
     editor.set_pe_header_metadata(Some((6, 0)), config.pe_subsys_version, dll_characteristics);
+
+    if let Some(ts) = config.source_date_epoch {
+        editor.set_time_date_stamp(ts.clamp(0, u32::MAX as i64) as u32);
+    }
 
     // 13. Rebuild `.rsrc`, recalculate PE checksum, and pad to 512-byte overlay alignment
     let mut pe_bytes_padded = editor.save()?;

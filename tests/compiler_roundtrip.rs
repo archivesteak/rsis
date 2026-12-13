@@ -5,10 +5,14 @@
 //! compiled with `rsis::compiler::compile_ir` / `compile_ir_to_bytes`, and fully parsed back and
 //! verified with `rsis_format`, `rsis_compress`, and `rsis_pe`.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use rsis::compiler::{compile_ir, compile_ir_to_bytes, CompileError, CompileOptions};
-use rsis::compress::{decompress_nsis_payload, CompressionMethod};
+use rsis::compiler::{
+    compile_ir, compile_ir_to_bytes, compile_ir_to_writer, CompileError, CompileOptions,
+    FinalizeHook, HookExitCmp, PackHdrHook,
+};
+use rsis::compress::{decompress_nsis_payload, parse_chunk_header, CompressionMethod};
 use rsis::format::header::{
     BlockKind, CallbackKind, CommonHeader, BLOCKS_NUM, CH_FLAGS_AUTO_CLOSE,
     CH_FLAGS_DETAILS_SHOWDETAILS, COMMON_HEADER_SIZE, COMMON_HEADER_SIZE_64, FH_FLAGS_FORCE_CRC,
@@ -41,7 +45,10 @@ use rsis::pe::{
     ResourceDirectoryEntry, ResourceEditor, ResourceId, ResourceNode, ATOM_CLASS_EDIT,
     ATOM_CLASS_STATIC, DS_SETFONT, ES_LEFT, ES_RIGHT, IDC_BRANDIMAGE, IDC_DIR, IDC_VERSTR, IDD_DIR,
     IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY,
-    IDI_ICON2, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
+    IDI_ICON2, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_GUARD_CF,
+    IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA, IMAGE_DLLCHARACTERISTICS_NO_SEH,
+    IMAGE_DLLCHARACTERISTICS_NX_COMPAT, IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE,
+    IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
     IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
     NSIS_DEFAULT_LANG, NSIS_VARS_SECTION, RT_DIALOG, RT_MANIFEST, RT_MANIFEST_ID, RT_RCDATA,
@@ -359,16 +366,29 @@ fn parse_header_blocks(header_bytes: &[u8], unicode: bool, is_64bit: bool) -> Pa
         );
     }
 
-    // CtlColors
+    // CtlColors (upstream `build.cpp:2364-2365` emits `blocks[NB_CTLCOLORS].num == 0`)
     let ccb = header.block(BlockKind::CtlColors);
+    assert_eq!(
+        ccb.num, 0,
+        "NB_CTLCOLORS.num must be 0 matching upstream makensis"
+    );
     let cc_stride = if is_64bit {
         CTLCOLORS_SIZE_64
     } else {
         CTLCOLORS_SIZE_32
     };
-    let mut ctl_colors = Vec::with_capacity(ccb.num as usize);
-    for i in 0..ccb.num as usize {
-        let off = ccb.offset as usize + i * cc_stride;
+    let cc_off = ccb.offset as usize;
+    let cc_end = if header.has_bg_gradient() {
+        header.block(BlockKind::BgFont).offset as usize
+    } else {
+        header_bytes.len()
+    };
+    assert!(cc_end >= cc_off);
+    assert_eq!((cc_end - cc_off) % cc_stride, 0);
+    let cc_count = (cc_end - cc_off) / cc_stride;
+    let mut ctl_colors = Vec::with_capacity(cc_count);
+    for i in 0..cc_count {
+        let off = cc_off + i * cc_stride;
         let cc = if is_64bit {
             CtlColors::from_le_bytes_64(&header_bytes[off..]).expect("parse CtlColors64")
         } else {
@@ -1788,7 +1808,15 @@ fn prepare_inst_types_always_sets_custom_and_handles_section_group_and_hidden() 
     let parsed = parse_header_blocks(&pl.header, true, false);
 
     // sections: [0]=GroupStart, [1]=Core (mask 0b01), [2]=Extras (mask 0b10), [3]=GroupEnd, [4]=Hidden, [5]=RO
-    assert_eq!(parsed.sections[3].install_types, u32::MAX, "SF_SECGRPEND normalized to u32::MAX");
+    // Upstream `build.cpp:1280-1333` & `PrepareInstTypes`: SF_SECGRPEND stores `name = "\x1F"`,
+    // `install_types = 0`, and has `SF_SELECTED` cleared when `install_types[0] != 0`.
+    assert_eq!(parsed.sections[3].install_types, 0, "SF_SECGRPEND keeps install_types = 0");
+    assert_eq!(parsed.sections[3].flags, SF_SECGRPEND, "SF_SECGRPEND clears SF_SELECTED under InstType");
+    assert!(parsed.sections[3].name_ptr > 0, "SF_SECGRPEND emits non-empty \\x1F name");
+    assert_eq!(
+        parsed.strings.get_tokens(parsed.sections[3].name_ptr as u32).unwrap(),
+        vec![NsisToken::Literal("\x1F".into())]
+    );
     assert_eq!(parsed.sections[4].install_types, u32::MAX, "hidden section normalized to u32::MAX");
     assert_eq!(parsed.sections[5].install_types, u32::MAX, "SF_RO section normalized to u32::MAX");
 
@@ -2619,5 +2647,868 @@ fn process_pages_default_synthesis_from_catalog_and_global_lfs_and_uninst_subcap
 
     // Silence unused import warning if PageKind isn't otherwise named directly
     let _ = PageKind::License;
+}
+
+/// Build a customizable synthetic PE32 / PE32+ stub without `.ndata` to test PE hardening
+/// (`DllCharacteristics` baseline, SafeSEH preservation, base relocations, `TimeDateStamp`).
+fn build_synthetic_pe_stub_custom(
+    is_64bit: bool,
+    initial_dc: u16,
+    with_base_relocs: bool,
+    with_safe_seh: bool,
+) -> Vec<u8> {
+    const FILE_ALIGN: u32 = 0x200;
+    const SEC_ALIGN: u32 = 0x1000;
+    const HEADERS_RAW_SIZE: u32 = 0x200;
+    const TEXT_RVA: u32 = 0x1000;
+    const TEXT_RAW_PTR: u32 = 0x200;
+    const TEXT_RAW_SIZE: u32 = 0x200;
+    const RSRC_RVA: u32 = 0x2000;
+    const RSRC_RAW_PTR: u32 = 0x400;
+
+    let mut root = ResourceDirectory::new();
+    let mut name_dir = ResourceDirectory::new();
+    let mut lang_dir = ResourceDirectory::new();
+    lang_dir.insert_entry(ResourceDirectoryEntry {
+        id: ResourceId::Id(NSIS_DEFAULT_LANG),
+        node: ResourceNode::Data(ResourceDataEntry::new(b"RSIS_HARDENING_STUB".to_vec())),
+    });
+    name_dir.insert_entry(ResourceDirectoryEntry {
+        id: ResourceId::Id(1),
+        node: ResourceNode::Directory(lang_dir),
+    });
+    root.insert_entry(ResourceDirectoryEntry {
+        id: ResourceId::Id(RT_RCDATA),
+        node: ResourceNode::Directory(name_dir),
+    });
+
+    let rsrc_bytes = serialize_rsrc_section(&root, RSRC_RVA);
+    let rsrc_vs = rsrc_bytes.len() as u32;
+    let rsrc_raw_size = rsrc_vs.div_ceil(FILE_ALIGN) * FILE_ALIGN;
+    let rsrc_va_size = rsrc_vs.div_ceil(SEC_ALIGN) * SEC_ALIGN;
+    let size_of_image = RSRC_RVA + rsrc_va_size;
+
+    let mut pe = vec![0u8; (RSRC_RAW_PTR + rsrc_raw_size) as usize];
+
+    pe[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+    let pe_off: u32 = 0x80;
+    pe[60..64].copy_from_slice(&pe_off.to_le_bytes());
+
+    let mut pos = pe_off as usize;
+    let put_u16 = |buf: &mut [u8], p: &mut usize, v: u16| {
+        buf[*p..*p + 2].copy_from_slice(&v.to_le_bytes());
+        *p += 2;
+    };
+    let put_u32 = |buf: &mut [u8], p: &mut usize, v: u32| {
+        buf[*p..*p + 4].copy_from_slice(&v.to_le_bytes());
+        *p += 4;
+    };
+    let put_u64 = |buf: &mut [u8], p: &mut usize, v: u64| {
+        buf[*p..*p + 8].copy_from_slice(&v.to_le_bytes());
+        *p += 8;
+    };
+
+    put_u32(&mut pe, &mut pos, IMAGE_NT_SIGNATURE);
+    let opt_hdr_size: u16 = if is_64bit { 240 } else { 224 };
+    put_u16(
+        &mut pe,
+        &mut pos,
+        if is_64bit {
+            IMAGE_FILE_MACHINE_AMD64
+        } else {
+            IMAGE_FILE_MACHINE_I386
+        },
+    );
+    put_u16(&mut pe, &mut pos, 2);
+    put_u32(&mut pe, &mut pos, 0x1122_3344); // Initial TimeDateStamp
+    put_u32(&mut pe, &mut pos, 0);
+    put_u32(&mut pe, &mut pos, 0);
+    put_u16(&mut pe, &mut pos, opt_hdr_size);
+    put_u16(&mut pe, &mut pos, if is_64bit { 0x0022 } else { 0x0102 });
+
+    let opt_start = pos;
+    put_u16(
+        &mut pe,
+        &mut pos,
+        if is_64bit {
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        } else {
+            IMAGE_NT_OPTIONAL_HDR32_MAGIC
+        },
+    );
+    pe[pos] = 14;
+    pe[pos + 1] = 0;
+    pos += 2;
+    put_u32(&mut pe, &mut pos, TEXT_RAW_SIZE);
+    put_u32(&mut pe, &mut pos, rsrc_raw_size);
+    put_u32(&mut pe, &mut pos, 0);
+    put_u32(&mut pe, &mut pos, TEXT_RVA);
+    put_u32(&mut pe, &mut pos, TEXT_RVA);
+    if is_64bit {
+        put_u64(&mut pe, &mut pos, 0x0000_0001_4000_0000);
+    } else {
+        put_u32(&mut pe, &mut pos, RSRC_RVA);
+        put_u32(&mut pe, &mut pos, 0x0040_0000);
+    }
+    put_u32(&mut pe, &mut pos, SEC_ALIGN);
+    put_u32(&mut pe, &mut pos, FILE_ALIGN);
+    put_u16(&mut pe, &mut pos, 6);
+    put_u16(&mut pe, &mut pos, 0);
+    put_u16(&mut pe, &mut pos, 0);
+    put_u16(&mut pe, &mut pos, 0);
+    put_u16(&mut pe, &mut pos, 5); // SubsystemVersion 5.01 / 5.02 preserved when unset
+    put_u16(&mut pe, &mut pos, if is_64bit { 2 } else { 1 });
+    put_u32(&mut pe, &mut pos, 0);
+    put_u32(&mut pe, &mut pos, size_of_image);
+    put_u32(&mut pe, &mut pos, HEADERS_RAW_SIZE);
+    let checksum_pos = pos;
+    put_u32(&mut pe, &mut pos, 0);
+    put_u16(&mut pe, &mut pos, 2);
+    put_u16(&mut pe, &mut pos, initial_dc);
+    if is_64bit {
+        put_u64(&mut pe, &mut pos, 0x10_0000);
+        put_u64(&mut pe, &mut pos, 0x1000);
+        put_u64(&mut pe, &mut pos, 0x10_0000);
+        put_u64(&mut pe, &mut pos, 0x1000);
+    } else {
+        put_u32(&mut pe, &mut pos, 0x10_0000);
+        put_u32(&mut pe, &mut pos, 0x1000);
+        put_u32(&mut pe, &mut pos, 0x10_0000);
+        put_u32(&mut pe, &mut pos, 0x1000);
+    }
+    put_u32(&mut pe, &mut pos, 0);
+    put_u32(&mut pe, &mut pos, 16);
+
+    for dd_idx in 0..16 {
+        match dd_idx {
+            2 => {
+                put_u32(&mut pe, &mut pos, RSRC_RVA);
+                put_u32(&mut pe, &mut pos, rsrc_vs);
+            }
+            5 if with_base_relocs => {
+                put_u32(&mut pe, &mut pos, TEXT_RVA + 8);
+                put_u32(&mut pe, &mut pos, 8);
+            }
+            10 if !is_64bit && with_safe_seh => {
+                put_u32(&mut pe, &mut pos, TEXT_RVA + 16);
+                put_u32(&mut pe, &mut pos, 72);
+            }
+            _ => {
+                put_u32(&mut pe, &mut pos, 0);
+                put_u32(&mut pe, &mut pos, 0);
+            }
+        }
+    }
+    assert_eq!(pos - opt_start, opt_hdr_size as usize);
+
+    // .text
+    pe[pos..pos + 5].copy_from_slice(b".text");
+    pos += 8;
+    put_u32(&mut pe, &mut pos, 0x100);
+    put_u32(&mut pe, &mut pos, TEXT_RVA);
+    put_u32(&mut pe, &mut pos, TEXT_RAW_SIZE);
+    put_u32(&mut pe, &mut pos, TEXT_RAW_PTR);
+    pos += 12;
+    put_u32(
+        &mut pe,
+        &mut pos,
+        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+    );
+
+    // .rsrc
+    pe[pos..pos + 5].copy_from_slice(b".rsrc");
+    pos += 8;
+    put_u32(&mut pe, &mut pos, rsrc_vs);
+    put_u32(&mut pe, &mut pos, RSRC_RVA);
+    put_u32(&mut pe, &mut pos, rsrc_raw_size);
+    put_u32(&mut pe, &mut pos, RSRC_RAW_PTR);
+    pos += 12;
+    put_u32(
+        &mut pe,
+        &mut pos,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    );
+
+    pe[TEXT_RAW_PTR as usize] = 0xC3;
+    if with_base_relocs {
+        let reloc_off = (TEXT_RAW_PTR + 8) as usize;
+        pe[reloc_off..reloc_off + 4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+        pe[reloc_off + 4..reloc_off + 8].copy_from_slice(&8u32.to_le_bytes());
+    }
+    if !is_64bit && with_safe_seh {
+        let lc_off = (TEXT_RAW_PTR + 16) as usize;
+        pe[lc_off..lc_off + 4].copy_from_slice(&72u32.to_le_bytes()); // Size
+        pe[lc_off + 0x40..lc_off + 0x44].copy_from_slice(&0x0040_1000u32.to_le_bytes()); // SEHandlerTable
+        pe[lc_off + 0x44..lc_off + 0x48].copy_from_slice(&2u32.to_le_bytes()); // SEHandlerCount
+    }
+    pe[RSRC_RAW_PTR as usize..RSRC_RAW_PTR as usize + rsrc_bytes.len()]
+        .copy_from_slice(&rsrc_bytes);
+
+    let csum = calculate_pe_checksum_auto(&pe).expect("synthetic PE checksum");
+    pe[checksum_pos..checksum_pos + 4].copy_from_slice(&csum.to_le_bytes());
+    PeFile::parse(&pe).expect("custom synthetic PE must parse");
+    pe
+}
+
+#[test]
+fn uninstaller_only_assets_excluded_from_installer_datablock_and_udata_not_recompressed() {
+    let stub = build_synthetic_pe_stub(false);
+
+    let inst_payload = b"INSTALLER_ONLY_FILE_DATA_1234567890".repeat(16);
+    let uninst_only_payload = b"UNINSTALLER_ONLY_PLUGIN_OR_HELPER_PAYLOAD_XYZ".repeat(40);
+    let uninst_reserved_payload = b"UNINSTALLER_RESERVED_ONLY_BLOB_NEVER_IN_INSTALLER".repeat(20);
+    let inst_reserved_payload = b"INSTALLER_RESERVED_PLUGIN_BLOB_FIRST".to_vec();
+
+    let mut b = InstallerIrBuilder::new("Uninst Filter", "filter.exe")
+        .compression(CompressionMethod::Zlib)
+        .solid(false)
+        .compress_mode(CompressMode::Force);
+
+    let a_inst = b.add_asset_bytes(inst_payload.clone());
+    let a_uninst_only = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(uninst_only_payload.clone())
+            .with_for_uninstaller(true),
+    );
+    let _a_uninst_reserved = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(uninst_reserved_payload.clone())
+            .with_reserve(true)
+            .with_for_uninstaller(true),
+    );
+    let _a_inst_reserved = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(inst_reserved_payload.clone())
+            .with_reserve(true)
+            .with_for_uninstaller(false),
+    );
+
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.set_out_path("$INSTDIR")
+                    .extract_file("app.bin", a_inst, OverwriteMode::On)
+                    .write_uninstaller("uninst.exe");
+            });
+        });
+    });
+    b.uninstall(|u| {
+        u.section("Uninstall", |s| {
+            s.body(|cb| {
+                cb.set_out_path("$TEMP")
+                    .extract_file("helper.dll", a_uninst_only, OverwriteMode::On);
+            });
+        });
+    });
+
+    let ir = b.build_validated().unwrap();
+    let (exe, report) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let raw_payload = ov.payload(&exe);
+    let pl = decompress_nsis_payload(raw_payload, CompressionMethod::Zlib, false).unwrap();
+
+    // Installer datablock entries:
+    // [0] inst_reserved_payload (`reserve && !for_uninstaller`)
+    // [1] inst_payload (referenced by ir.install)
+    // [2] unicon_data (4-byte zero terminator)
+    // [3] udata (embedded uninstaller overlay)
+    // Neither `uninst_only_payload` nor `uninst_reserved_payload` may appear as dead entries!
+    assert_eq!(pl.entries.len(), 4);
+    assert_eq!(report.datablock_unique_chunks, 4);
+    assert_eq!(pl.entries[0].data, inst_reserved_payload);
+    assert_eq!(pl.entries[1].data, inst_payload);
+    assert!(!pl.entries.iter().any(|e| e.data == uninst_only_payload));
+    assert!(!pl.entries.iter().any(|e| e.data == uninst_reserved_payload));
+
+    // Verify `udata` (entry [3]) was stored UNCOMPRESSED (`ChunkHeader::compressed == false`)
+    // in non-solid mode even though global `compress_mode == CompressMode::Force`!
+    let header_chunk_hdr = parse_chunk_header(raw_payload).unwrap();
+    let db_start = header_chunk_hdr.total_len();
+    let udata_off = pl.entries[3].offset as usize;
+    let udata_chunk_hdr = parse_chunk_header(&raw_payload[db_start + udata_off..]).unwrap();
+    assert!(
+        !udata_chunk_hdr.compressed,
+        "already-compressed non-solid udata must be stored with ChunkCompressPolicy::Off"
+    );
+
+    // Reconstruct standalone uninstaller and verify it contains BOTH `uninst_reserved_payload`
+    // (at offset 0) and `uninst_only_payload`!
+    let mut u_exe = exe[..ov.overlay_offset].to_vec();
+    IconEditor::apply_uninstaller_icon_patch(&mut u_exe, &pl.entries[2].data).unwrap();
+    u_exe.extend_from_slice(&pl.entries[3].data);
+    let u_ov = parse_installer_overlay(&u_exe).unwrap();
+    let u_pl =
+        decompress_nsis_payload(u_ov.payload(&u_exe), CompressionMethod::Zlib, false).unwrap();
+    assert_eq!(u_pl.entries.len(), 2);
+    assert_eq!(u_pl.entries[0].offset, 0);
+    assert_eq!(u_pl.entries[0].data, uninst_reserved_payload);
+    assert_eq!(u_pl.entries[1].data, uninst_only_payload);
+}
+
+#[test]
+fn per_asset_compress_mode_level_optimize_legacy_no_compress_and_cross_policy_dedup() {
+    let stub = build_synthetic_pe_stub(false);
+
+    let compressible = b"RSIS_COMPRESSIBLE_PATTERN_ABCDEFGHIJKLMNOPQRSTUVWXYZ_".repeat(120);
+    // High-entropy incompressible 256-byte blob (xorshift64)
+    let mut incompressible = Vec::with_capacity(256);
+    let mut x = 0xCAFE_BABE_DEAD_BEEFu64;
+    for _ in 0..256 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        incompressible.push((x >> 56) as u8);
+    }
+
+    // Global config has `compress_mode = Off`, `compress_level = 9`, `datablock_optimize = true`,
+    // `compression = Zlib`. Per-asset overrides MUST be honored without clobbering globals!
+    let mut b = InstallerIrBuilder::new("Per-Asset Overrides", "per_asset.exe")
+        .compression(CompressionMethod::Zlib)
+        .solid(false)
+        .compress_mode(CompressMode::Off)
+        .compress_level(9)
+        .datablock_optimize(true);
+
+    // 0: Inherits global `Off` -> stored uncompressed
+    let a_inherit_off = b.add_asset(rsis::ir::DatablockAsset::from_bytes(compressible.clone()));
+    // 1: Explicit `Auto` + level 9 -> compressed with Zlib (despite global `Off`!)
+    let a_auto_l9 = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(compressible.clone())
+            .with_compress_mode(CompressMode::Auto)
+            .with_compress_level(9),
+    );
+    // 2: Explicit `Force` + level 9 (same bytes) -> cross-policy dedup against `a_auto_l9`!
+    let a_force_l9 = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(compressible.clone())
+            .with_compress_mode(CompressMode::Force)
+            .with_compress_level(9),
+    );
+    // 3: Explicit `Auto` + level 0 (store-only deflate) + `datablock_optimize = false` -> distinct chunk!
+    let a_force_l1_nodedup = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(compressible.clone())
+            .with_compress_mode(CompressMode::Force)
+            .with_compress_level(1)
+            .with_datablock_optimize(false),
+    );
+    // 4: Same `Auto` + level 9 bytes with `datablock_optimize = false` -> NOT deduplicated!
+    let a_auto_l9_nodedup = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(compressible.clone())
+            .with_compress_mode(CompressMode::Auto)
+            .with_compress_level(9)
+            .with_datablock_optimize(false),
+    );
+    // 5: Legacy `no_compress: true` with `compress_mode: None` (incompressible bytes)
+    let mut legacy_no_comp = rsis::ir::DatablockAsset::from_bytes(incompressible.clone());
+    legacy_no_comp.no_compress = true;
+    legacy_no_comp.compress_mode = None;
+    let a_legacy_off = b.add_asset(legacy_no_comp);
+    // 6: Same incompressible bytes with `Auto` -> falls back to raw -> cross-policy dedup against #5!
+    let a_incomp_auto = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(incompressible.clone())
+            .with_compress_mode(CompressMode::Auto),
+    );
+    // 7: Same incompressible bytes with `Force` -> stored compressed (bit 31 set), distinct from #5!
+    let a_incomp_force = b.add_asset(
+        rsis::ir::DatablockAsset::from_bytes(incompressible.clone())
+            .with_compress_mode(CompressMode::Force),
+    );
+
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.set_out_path("$INSTDIR")
+                    .extract_file("f0.bin", a_inherit_off, OverwriteMode::On)
+                    .extract_file("f1.bin", a_auto_l9, OverwriteMode::On)
+                    .extract_file("f2.bin", a_force_l9, OverwriteMode::On)
+                    .extract_file("f3.bin", a_force_l1_nodedup, OverwriteMode::On)
+                    .extract_file("f4.bin", a_auto_l9_nodedup, OverwriteMode::On)
+                    .extract_file("f5.bin", a_legacy_off, OverwriteMode::On)
+                    .extract_file("f6.bin", a_incomp_auto, OverwriteMode::On)
+                    .extract_file("f7.bin", a_incomp_force, OverwriteMode::On);
+            });
+        });
+    });
+
+    let ir = b.build_validated().unwrap();
+    let (exe, report) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let raw_payload = ov.payload(&exe);
+    let header_hdr = parse_chunk_header(raw_payload).unwrap();
+    assert!(
+        !header_hdr.compressed,
+        "global compress_mode=Off must keep header chunk uncompressed"
+    );
+    let db_start = header_hdr.total_len();
+
+    let pl = decompress_nsis_payload(raw_payload, CompressionMethod::Zlib, false).unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+    let offs: Vec<u32> = parsed
+        .entries
+        .iter()
+        .filter(|e| e.which == Opcode::ExtractFile)
+        .map(|e| e.offsets[2] as u32)
+        .collect();
+    assert_eq!(offs.len(), 8);
+
+    let chunk_hdr_at = |off: u32| parse_chunk_header(&raw_payload[db_start + off as usize..]).unwrap();
+
+    // f0: inherited Off -> uncompressed
+    assert!(!chunk_hdr_at(offs[0]).compressed);
+    // f1: per-asset Auto+level9 -> compressed!
+    assert!(chunk_hdr_at(offs[1]).compressed);
+    assert!(chunk_hdr_at(offs[1]).len < compressible.len() as u32);
+    // f2: per-asset Force+level9 -> deduplicated against f1!
+    assert_eq!(offs[2], offs[1], "Auto and Force producing identical compressed bytes must deduplicate");
+    // f3: per-asset Force+level1 -> compressed, distinct offset from f1
+    assert!(chunk_hdr_at(offs[3]).compressed);
+    assert_ne!(offs[3], offs[1]);
+    // f4: per-asset Auto+level9 with datablock_optimize=false -> NOT deduplicated!
+    assert_ne!(offs[4], offs[1], "per-asset datablock_optimize=false must not deduplicate");
+    // f5: legacy no_compress=true -> uncompressed
+    assert!(!chunk_hdr_at(offs[5]).compressed);
+    // f6: incompressible Auto -> fell back to raw -> cross-policy dedup with f5!
+    assert_eq!(offs[6], offs[5], "Off and incompressible Auto fallback must cross-policy deduplicate");
+    // f7: incompressible Force -> compressed bit set, distinct from f5!
+    assert!(chunk_hdr_at(offs[7]).compressed);
+    assert_ne!(offs[7], offs[5]);
+
+    assert_eq!(report.datablock_deduplicated_assets, 2);
+    assert_eq!(report.datablock_unique_chunks, 6);
+
+    // Every single extracted asset round-trips to its exact original bytes!
+    for &off in &offs[0..5] {
+        assert_eq!(pl.entry_at(off).unwrap(), compressible.as_slice());
+    }
+    for &off in &offs[5..8] {
+        assert_eq!(pl.entry_at(off).unwrap(), incompressible.as_slice());
+    }
+}
+
+#[test]
+fn parallel_vs_sequential_determinism_and_streaming_writer_parity() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // Build an installer with 24 assets (mix of reserved, duplicates, distinct sizes, and
+    // per-asset levels/policies) so parallel hashing + parallel compression are heavily exercised.
+    for (method, solid) in [
+        (CompressionMethod::Zlib, false),
+        (CompressionMethod::Zlib, true),
+        (CompressionMethod::Lzma, false),
+        (CompressionMethod::Lzma, true),
+    ] {
+        let mut b = InstallerIrBuilder::new("Parallel & Stream", "par_stream.exe")
+            .compression(method)
+            .solid(solid)
+            .file_buf_size_mb(2);
+
+        let mut refs = Vec::new();
+        for i in 0u32..24 {
+            let body = if i % 4 == 0 {
+                // Deliberate duplicates across indices (same size & content)
+                format!("DUPLICATE_BUCKET_{}_", i / 8).repeat(90).into_bytes()
+            } else if i % 4 == 1 {
+                // Same size as another asset, different content (size collision, hash differs)
+                let mut v = vec![b'A' + (i as u8 % 20); 1024];
+                v[0] = i as u8;
+                v
+            } else {
+                // Unique sizes (size-prefiltered, skips raw SHA-256!)
+                format!("UNIQUE_ASSET_{i}_").repeat(30 + i as usize * 3).into_bytes()
+            };
+            let mut asset = rsis::ir::DatablockAsset::from_bytes(body);
+            if i == 5 || i == 17 {
+                asset = asset.with_reserve(true);
+            }
+            if i == 3 {
+                asset = asset.with_compress_mode(CompressMode::Off);
+            }
+            refs.push(b.add_asset(asset));
+        }
+
+        b.install(|p| {
+            p.section("Main", |s| {
+                s.body(|cb| {
+                    cb.set_out_path("$INSTDIR");
+                    for (i, &r) in refs.iter().enumerate() {
+                        cb.extract_file(format!("file_{i}.dat"), r, OverwriteMode::On);
+                    }
+                });
+            });
+        });
+
+        let ir = b.build_validated().unwrap();
+
+        // 1. Sequential (`max_threads = 1`) vs parallel (`max_threads = 4`) MUST be byte-identical!
+        let (seq_bytes, seq_report) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .with_max_threads(1)
+                .write_output(false),
+        )
+        .unwrap();
+
+        let (par_bytes, par_report) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .with_max_threads(4)
+                .write_output(false),
+        )
+        .unwrap();
+
+        assert_eq!(
+            seq_bytes, par_bytes,
+            "parallel and sequential builds MUST be byte-for-byte identical ({method:?}, solid={solid})"
+        );
+        assert_eq!(seq_report, par_report);
+
+        // 2. Streaming `compile_ir_to_writer` (both from offset 0 and from a Cursor/File) MUST
+        //    match `compile_ir_to_bytes` byte-for-byte!
+        let mut cursor = Cursor::new(Vec::new());
+        let stream_report = compile_ir_to_writer(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .write_output(false),
+            &mut cursor,
+        )
+        .unwrap();
+        let stream_bytes = cursor.into_inner();
+        assert_eq!(stream_bytes, par_bytes);
+        assert_eq!(stream_report, par_report);
+
+        // 3. Streaming `compile_ir` to a real disk `BufWriter<File>` honoring `file_buf_size_mb`!
+        let tmp = tempfile::tempdir().unwrap();
+        let out_file = tmp.path().join("streamed.exe");
+        let file_report = compile_ir(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .with_out_path(&out_file)
+                .write_output(true),
+        )
+        .unwrap();
+        assert!(file_report.wrote_file);
+        let disk_bytes = std::fs::read(&out_file).unwrap();
+        assert_eq!(disk_bytes, par_bytes);
+
+        // 4. Verify overlay, CRC32, and decompressed payload
+        let ov = parse_installer_overlay(&disk_bytes).unwrap();
+        assert_eq!(ov.crc32, file_report.crc32);
+        let pl = decompress_nsis_payload(ov.payload(&disk_bytes), method, solid).unwrap();
+        assert_eq!(pl.entries.len(), file_report.datablock_unique_chunks);
+    }
+}
+
+#[test]
+fn pe_hardening_baseline_on_no_ndata_stubs_and_source_date_epoch() {
+    let compile_stub = |stub: Vec<u8>,
+                        arch: TargetArch,
+                        epoch: Option<i64>,
+                        dc_add: u16,
+                        dc_remove: u16|
+     -> PeFile {
+        let mut b = InstallerIrBuilder::new("PE Hardening", "hardened.exe").target_arch(arch);
+        if let Some(ts) = epoch {
+            b = b.source_date_epoch(ts);
+        }
+        if dc_add != 0 || dc_remove != 0 {
+            b = b.pe_dll_characteristics(dc_add, dc_remove);
+        }
+        b.install(|p| {
+            p.section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+        });
+        let ir = b.build_validated().unwrap();
+        let (exe, rep) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub)
+                .write_output(false),
+        )
+        .unwrap();
+        assert!(!rep.resized_ndata);
+        let pe = PeFile::parse(&exe[..rep.overlay_offset]).unwrap();
+        assert!(pe.verify_checksum(), "patched PE checksum must verify");
+        pe
+    };
+
+    // 1. x86 stub WITH SafeSEH handlers + NO relocs + existing GUARD_CF + stale NO_SEH
+    let x86_safeseh = build_synthetic_pe_stub_custom(
+        false,
+        IMAGE_DLLCHARACTERISTICS_GUARD_CF | IMAGE_DLLCHARACTERISTICS_NO_SEH,
+        false,
+        true,
+    );
+    assert!(PeFile::parse(&x86_safeseh).unwrap().has_safe_seh_handlers());
+    let pe1 = compile_stub(x86_safeseh, TargetArch::X86, Some(1_700_000_000), 0, 0);
+    let dc1 = pe1.headers().optional_header.dll_characteristics;
+    assert_ne!(dc1 & IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE, 0);
+    assert_ne!(dc1 & IMAGE_DLLCHARACTERISTICS_NX_COMPAT, 0);
+    assert_ne!(dc1 & IMAGE_DLLCHARACTERISTICS_GUARD_CF, 0, "existing GUARD_CF must be preserved");
+    assert_eq!(dc1 & IMAGE_DLLCHARACTERISTICS_NO_SEH, 0, "SafeSEH stub must NEVER have NO_SEH set");
+    assert_eq!(dc1 & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, 0, "stub without relocs must not enable DYNAMIC_BASE");
+    assert_eq!(dc1 & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA, 0);
+    assert_eq!(pe1.headers().file_header.time_date_stamp, 1_700_000_000);
+    // Subsystem 5.01 preserved when `pe_subsys_version` is unset
+    assert_eq!(pe1.headers().optional_header.major_subsystem_version, 5);
+    assert_eq!(pe1.headers().optional_header.minor_subsystem_version, 1);
+
+    // 2. x86 stub WITH SafeSEH + WITH base relocations -> DYNAMIC_BASE enabled, no HEVA, no NO_SEH
+    let x86_reloc_safeseh = build_synthetic_pe_stub_custom(false, 0, true, true);
+    let pe2 = compile_stub(x86_reloc_safeseh, TargetArch::X86, None, 0, 0);
+    let dc2 = pe2.headers().optional_header.dll_characteristics;
+    assert_eq!(
+        dc2,
+        IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
+            | IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            | IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+    );
+    assert_eq!(pe2.headers().file_header.time_date_stamp, 0x1122_3344);
+
+    // 3. x64 stub WITH base relocations + GUARD_CF -> enables TSA | NX | DYNAMIC_BASE | HEVA | GUARD_CF
+    let x64_reloc = build_synthetic_pe_stub_custom(true, IMAGE_DLLCHARACTERISTICS_GUARD_CF, true, false);
+    let pe3 = compile_stub(x64_reloc, TargetArch::X64, Some(0), 0, 0);
+    let dc3 = pe3.headers().optional_header.dll_characteristics;
+    assert_eq!(
+        dc3,
+        IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
+            | IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+            | IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
+            | IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA
+            | IMAGE_DLLCHARACTERISTICS_GUARD_CF
+    );
+    assert_eq!(pe3.headers().file_header.time_date_stamp, 0);
+    assert_eq!(pe3.headers().optional_header.major_subsystem_version, 5);
+    assert_eq!(pe3.headers().optional_header.minor_subsystem_version, 2);
+
+    // 4. `pe_dll_characteristics_remove` & negative/oversized `source_date_epoch` clamping
+    let x64_reloc2 = build_synthetic_pe_stub_custom(true, 0, true, false);
+    let pe4 = compile_stub(
+        x64_reloc2,
+        TargetArch::X64,
+        Some(i64::from(u32::MAX) + 500),
+        0,
+        IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA,
+    );
+    let dc4 = pe4.headers().optional_header.dll_characteristics;
+    assert_eq!(dc4 & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA, 0);
+    assert_ne!(dc4 & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, 0);
+    assert_eq!(pe4.headers().file_header.time_date_stamp, u32::MAX);
+}
+
+#[test]
+fn hooks_packhdr_uninstfinalize_and_finalize_execution() {
+    let stub = build_synthetic_pe_stub(false);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Deliberately include a space in the directory name to verify Windows `sane_system` quoting!
+    let work_dir = tmp.path().join("hook dir");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let out_exe = work_dir.join("signed setup.exe");
+
+    let mut b = InstallerIrBuilder::new("Hooks Test", "hooks.exe")
+        .compression(CompressionMethod::Zlib)
+        .solid(false);
+    let asset = b.add_asset_bytes(b"payload for hooks test".to_vec());
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.set_out_path("$INSTDIR")
+                    .extract_file("data.txt", asset, OverwriteMode::On)
+                    .write_uninstaller("uninst.exe");
+            });
+        });
+    });
+    b.uninstall(|u| {
+        u.section("Uninstall", |s| {
+            s.body(|cb| {
+                cb.delete_file("$INSTDIR\\data.txt", false);
+            });
+        });
+    });
+    let ir = b.build_validated().unwrap();
+
+    // Baseline without hooks to measure original overlay offset
+    let (_, base_rep) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+
+    #[cfg(windows)]
+    let (pack_cmd, uninst_cmd, fin_cmd, exit3_cmd, exit7_cmd) = (
+        "echo PACKHDR_MARKER_17>>\"%1\"",
+        "echo UNINST_SIGNED_TAG>>\"%1\"",
+        "echo FINAL_SIGNED_TAG>>\"%1\"",
+        "exit /b 3",
+        "exit /b 7",
+    );
+    #[cfg(not(windows))]
+    let (pack_cmd, uninst_cmd, fin_cmd, exit3_cmd, exit7_cmd) = (
+        "printf 'PACKHDR_MARKER_17\\n' >> \"%1\"",
+        "printf 'UNINST_SIGNED_TAG\\n' >> \"%1\"",
+        "printf 'FINAL_SIGNED_TAG\\n' >> \"%1\"",
+        "exit 3",
+        "exit 7",
+    );
+
+    // 1. Full pipeline with `!packhdr`, `!uninstfinalize`, and `!finalize`
+    let opts = CompileOptions::new()
+        .with_stub_bytes(stub.clone())
+        .with_out_path(&out_exe)
+        .with_hook_cwd(&work_dir)
+        .with_pack_hdr(PackHdrHook::from_command(pack_cmd))
+        .with_uninst_finalize([FinalizeHook::require_zero(uninst_cmd)])
+        .with_finalize([
+            FinalizeHook::new(fin_cmd, HookExitCmp::Equal, 0),
+            FinalizeHook::new(exit3_cmd, HookExitCmp::Less, 5),
+            FinalizeHook::new(exit3_cmd, HookExitCmp::Greater, 1),
+            FinalizeHook::new(exit3_cmd, HookExitCmp::NotEqual, 0),
+            FinalizeHook::ignore_exit(exit7_cmd),
+        ])
+        .write_output(true);
+
+    let report = compile_ir(&ir, &opts).expect("compile with all 3 hooks must succeed");
+    assert!(report.wrote_file);
+    assert_eq!(report.overlay_offset % 512, 0);
+    assert_eq!(
+        report.overlay_offset,
+        base_rep.overlay_offset + 512,
+        "!packhdr appending non-512-aligned bytes must re-pad stub to next 512-byte boundary"
+    );
+
+    let disk_bytes = std::fs::read(&out_exe).unwrap();
+    assert_eq!(report.total_size, disk_bytes.len());
+
+    // Verify `!packhdr` marker sits at `base_rep.overlay_offset` inside the packed stub PE
+    assert!(
+        disk_bytes[base_rep.overlay_offset..report.overlay_offset]
+            .windows(b"PACKHDR_MARKER_17".len())
+            .any(|w| w == b"PACKHDR_MARKER_17"),
+        "!packhdr mutation must be present in emitted stub prefix"
+    );
+
+    // Verify `!finalize` appended trailing marker AFTER file handle was closed
+    let fin_tail_pos = disk_bytes
+        .windows(b"FINAL_SIGNED_TAG".len())
+        .rposition(|w| w == b"FINAL_SIGNED_TAG")
+        .expect("!finalize must have appended marker to output exe");
+    assert!(fin_tail_pos >= report.overlay_offset + report.payload_size);
+
+    // Parse installer overlay (ignoring the trailing `!finalize` bytes just like Authenticode)
+    let signed_prefix_end = fin_tail_pos;
+    let ov = parse_installer_overlay(&disk_bytes[..signed_prefix_end])
+        .expect("installer overlay + CRC32 must still verify after !packhdr");
+    assert_eq!(ov.overlay_offset, report.overlay_offset);
+    let pl = decompress_nsis_payload(ov.payload(&disk_bytes[..signed_prefix_end]), CompressionMethod::Zlib, false)
+        .unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+
+    // Verify `!uninstfinalize` switched EW_WRITEUNINSTALLER to standalone mode (`offsets[2] == 0`)
+    let wu = parsed
+        .entries
+        .iter()
+        .find(|e| e.which == Opcode::WriteUninstaller)
+        .unwrap();
+    assert_eq!(
+        wu.offsets[2], 0,
+        "!uninstfinalize must set EW_WRITEUNINSTALLER offsets[2] = 0 for standalone uninstaller"
+    );
+    let standalone_uninst = pl.entry_at(wu.offsets[1] as u32).unwrap();
+    assert_eq!(&standalone_uninst[0..2], b"MZ");
+    let uninst_tag_pos = standalone_uninst
+        .windows(b"UNINST_SIGNED_TAG".len())
+        .rposition(|w| w == b"UNINST_SIGNED_TAG")
+        .expect("!uninstfinalize marker must be embedded in standalone uninstaller");
+    // Strip the simulated trailing signature and verify the uninstaller's NSIS overlay + CRC32!
+    let u_ov = parse_installer_overlay(&standalone_uninst[..uninst_tag_pos])
+        .expect("standalone uninstaller overlay + CRC32 must verify");
+    assert!(u_ov.first_header.is_uninstall());
+    assert_eq!(u_ov.overlay_offset, report.overlay_offset);
+
+    // 2. `!packhdr` explicit 2-arg NSIS syntax (`!packhdr temp_file cmd`) + non-zero exit warning
+    let pack_tmp = work_dir.join("explicit_hdr.tmp");
+    let pack_tmp_str = pack_tmp.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let explicit_cmd = format!("echo EXPLICIT_PACK>>\"{pack_tmp_str}\" & exit /b 2");
+    #[cfg(not(windows))]
+    let explicit_cmd = format!("printf 'EXPLICIT_PACK\\n' >> \"{pack_tmp_str}\"; exit 2");
+
+    let (_, warn_rep) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .with_hook_cwd(&work_dir)
+            .with_pack_hdr(PackHdrHook::new(&pack_tmp_str, explicit_cmd))
+            .write_output(false),
+    )
+    .expect("non-zero !packhdr exit should warn and continue like NSIS");
+    assert!(
+        warn_rep.warnings.iter().any(|w| w.contains("Packer returned 2")),
+        "expected DW_PACKHDR_RETNONZERO warning, got: {:?}",
+        warn_rep.warnings
+    );
+    assert!(!pack_tmp.exists(), "!packhdr temporary file must be cleaned up");
+
+    // 3. Failing `!uninstfinalize` exit-code check returns CompileError::HookFailed
+    let err_uninst = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .with_uninst_finalize([FinalizeHook::new(exit7_cmd, HookExitCmp::Equal, 0)])
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_uninst,
+            CompileError::HookFailed {
+                kind: "UninstFinalize",
+                exit_code: Some(7),
+                ..
+            }
+        ),
+        "expected UninstFinalize HookFailed(7), got: {err_uninst:?}"
+    );
+
+    // 4. Failing `!finalize` exit-code check returns CompileError::HookFailed
+    let fail_exe = work_dir.join("fail_finalize.exe");
+    let err_fin = compile_ir(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .with_out_path(&fail_exe)
+            .with_finalize([FinalizeHook::new(exit7_cmd, HookExitCmp::Less, 7)])
+            .write_output(true),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_fin,
+            CompileError::HookFailed {
+                kind: "Finalize",
+                exit_code: Some(7),
+                ..
+            }
+        ),
+        "expected Finalize HookFailed(7), got: {err_fin:?}"
+    );
 }
 

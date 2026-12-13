@@ -4,10 +4,12 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::nsi::error::{NsiError, Result, SourceSpan};
+use crate::nsi::error::{CallFrame, NsiError, Result, SourceSpan};
 use crate::nsi::lexer::{split_physical_lines, CharsetSpec, LineParser};
 use crate::nsi::plugins::PluginTarget;
-use crate::nsi::preproc::{MacroDef, MAX_INCLUDE_DEPTH, MAX_MACRO_DEPTH};
+use crate::nsi::preproc::{
+    resolve_path_ci_fallback, MacroDef, MAX_INCLUDE_DEPTH, MAX_MACRO_DEPTH,
+};
 use crate::nsi::tokens::TokenId;
 
 use super::NsiCompiler;
@@ -164,7 +166,7 @@ impl NsiCompiler {
         } else {
             (self.current_plugin_target(), line.get_str(1))
         };
-        let resolved = self.pp.resolve_path(dir_arg);
+        let resolved = resolve_path_ci_fallback(&self.pp.resolve_path(dir_arg));
         self.plugins.add_plugin_dir(Some(target), resolved);
         Ok(())
     }
@@ -218,6 +220,11 @@ impl NsiCompiler {
                     ));
                 }
                 self.pp.include_depth += 1;
+                self.pp.call_stack.push(CallFrame::new(
+                    span.file.clone(),
+                    span.line,
+                    Some(format!("!include /memfile \"{target}\"")),
+                ));
                 // M2: `/memfile` sets `__FILE__` to `"<memory>"` (matching `scriptpp.cpp`)
                 let saved = self.pp.push_file_predefines(Path::new("<memory>"), false);
                 let lines: Vec<String> = split_physical_lines(&content)
@@ -226,6 +233,7 @@ impl NsiCompiler {
                     .collect();
                 let res = self.process_line_stream(&lines, "<memory>", false);
                 self.pp.pop_file_predefines(saved);
+                self.pp.call_stack.pop();
                 self.pp.include_depth -= 1;
                 return res;
             }
@@ -255,7 +263,14 @@ impl NsiCompiler {
         }
 
         for path in files {
-            self.include_file_path(&path, charset)?;
+            self.pp.call_stack.push(CallFrame::new(
+                span.file.clone(),
+                span.line,
+                Some(format!("!include \"{target}\"")),
+            ));
+            let res = self.include_file_path(&path, charset);
+            self.pp.call_stack.pop();
+            res?;
         }
         Ok(())
     }
@@ -387,21 +402,29 @@ impl NsiCompiler {
         let old_macro = self.pp.current_macro.replace(macro_def.name.clone());
         self.pp.defines.set("__MACRO__", macro_def.name.clone());
         self.pp.macro_depth += 1;
+        self.pp.call_stack.push(CallFrame::new(
+            span.file.clone(),
+            span.line,
+            Some(format!("!insertmacro {}", macro_def.name)),
+        ));
 
         let macro_source_name = format!("macro:{}", macro_def.name);
         let res = self.process_line_stream(&macro_def.lines, &macro_source_name, true);
 
+        self.pp.call_stack.pop();
         self.pp.macro_depth -= 1;
         self.inside_comment = old_inside_comment;
-        self.pp.defines.remove("__MACRO__");
         self.pp.current_macro = old_macro;
         if let Some(ref prev_macro) = self.pp.current_macro {
             self.pp.defines.set("__MACRO__", prev_macro.clone());
+        } else {
+            self.pp.defines.remove("__MACRO__");
         }
         for (param_name, prev) in saved_params {
-            self.pp.defines.remove(&param_name);
             if let Some(val) = prev {
                 self.pp.defines.set(param_name, val);
+            } else {
+                self.pp.defines.remove(&param_name);
             }
         }
 

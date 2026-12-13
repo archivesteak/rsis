@@ -78,6 +78,15 @@ pub enum CompileError {
     /// Unsupported or invalid resource/UI configuration discovered during PE patching or codegen.
     #[error("invalid build configuration: {0}")]
     InvalidConfig(String),
+
+    /// An external build hook (`!packhdr`, `!uninstfinalize`, or `!finalize`) failed.
+    #[error("{kind} hook command failed (exit={exit_code:?}): {detail} (command: {command})")]
+    HookFailed {
+        kind: &'static str,
+        command: String,
+        exit_code: Option<i32>,
+        detail: String,
+    },
 }
 
 impl CompileError {

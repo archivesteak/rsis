@@ -53,21 +53,35 @@ pub enum TargetArch {
     X86,
     /// 64-bit x86-64 / AMD64 (`amd64-unicode`; always Unicode).
     X64,
+    /// 64-bit ARM64 / AArch64 (`arm64-unicode`; always Unicode).
+    #[serde(alias = "arm64", alias = "arm64-unicode", alias = "aarch64")]
+    Arm64,
 }
 
 impl TargetArch {
     /// Returns `true` if this target uses 64-bit pointer/header layouts (`CommonHeader` = 332 B).
     #[inline]
     pub const fn is_64bit(self) -> bool {
-        matches!(self, Self::X64)
+        matches!(self, Self::X64 | Self::Arm64)
     }
 
-    /// Canonical NSIS target suffix (`"x86-unicode"`, `"x86-ansi"`, `"amd64-unicode"`).
+    /// Canonical NSIS target suffix (`"x86-unicode"`, `"x86-ansi"`, `"amd64-unicode"`, `"arm64-unicode"`).
     pub const fn nsis_target_name(self, unicode: bool) -> &'static str {
         match (self, unicode) {
             (Self::X86, true) => "x86-unicode",
             (Self::X86, false) => "x86-ansi",
             (Self::X64, _) => "amd64-unicode",
+            (Self::Arm64, _) => "arm64-unicode",
+        }
+    }
+
+    /// Canonical NSIS CPU identifier (`NSIS_CPU`: `"x86"`, `"amd64"`, or `"arm64"`).
+    #[inline]
+    pub const fn nsis_cpu_name(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X64 => "amd64",
+            Self::Arm64 => "arm64",
         }
     }
 }
@@ -300,7 +314,7 @@ pub struct InstallerConfig {
     /// Generate a Unicode (UTF-16LE) installer (`Unicode true`; defaults to `true`).
     #[serde(default = "default_true")]
     pub unicode: bool,
-    /// Target CPU architecture (`X86` or `X64`).
+    /// Target CPU architecture (`X86`, `X64`, or `Arm64`).
     #[serde(default)]
     pub target_arch: TargetArch,
 
@@ -325,6 +339,12 @@ pub struct InstallerConfig {
     /// CRC32 verification mode (`CRCCheck`).
     #[serde(default)]
     pub crc_check: CrcCheckMode,
+    /// Maximum file I/O buffer size in MiB used during compilation (`FileBufSize`, default `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_buf_size_mb: Option<u32>,
+    /// Optional reproducible-build Unix timestamp override (`SOURCE_DATE_EPOCH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_date_epoch: Option<i64>,
 
     /// Silent installer mode (`SilentInstall`).
     #[serde(default)]
@@ -492,6 +512,8 @@ impl Default for InstallerConfig {
             dict_size_mb: default_dict_size_mb(),
             datablock_optimize: true,
             crc_check: CrcCheckMode::On,
+            file_buf_size_mb: None,
+            source_date_epoch: None,
             silent_install: SilentInstallMode::Normal,
             silent_uninstall: SilentUninstallMode::Normal,
             auto_close: false,

@@ -12,8 +12,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 indexmap = { version = "2", features = ["serde"] }
 encoding_rs = "0.8"
-flate2 = "1"
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 crc32fast = "1"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
@@ -102,7 +102,7 @@ tempfile.workspace = true
 windows-sys.workspace = true
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = "thin"
 strip = "symbols"
 

@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use rsis::pe::binary::{align_up_u32, read_u32_at, BinaryWriter};
+use rsis::pe::binary::{
+    align_up_u32, read_u16_at, read_u32_at, write_u16_at, write_u32_at, BinaryWriter,
+};
 use rsis::pe::{
     apply_font_to_dialogs, calculate_pe_checksum_auto, copy_ui_dialogs, generate_unicons_offsets,
     BitmapEditor, BrandingPosition, DialogItemTemplate, DialogStringOrId, DialogTemplate,
@@ -12,15 +14,18 @@ use rsis::pe::{
     BS_CHECKBOX, BS_LEFT, BS_LEFTTEXT, BS_RIGHT, DEFAULT_NSIS_VERSION, DS_SETFONT, DS_SHELLFONT,
     ES_RIGHT, GUID_WIN_10, GUID_WIN_7, GUID_WIN_8, GUID_WIN_8_1, GUID_WIN_VISTA, ICO_TYPE_ICON,
     IDB_BITMAP1, IDC_BRANDIMAGE, IDC_DIR, IDC_EDIT1, IDC_TREE1, IDD_DIR, IDD_INST, IDD_INSTFILES,
-    IDD_LICENSE, IDD_SELCOM, IDI_ICON2, IMAGE_DIRECTORY_ENTRY_BASERELOC,
-    IMAGE_DIRECTORY_ENTRY_DEBUG, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_RESOURCE,
-    IMAGE_DOS_SIGNATURE, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-    IMAGE_NT_SIGNATURE, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
-    IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ,
-    NSIS_DEFAULT_LANG, NSIS_VARS_SECTION, RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_ICON,
-    RT_MANIFEST, RT_MANIFEST_ID, RT_RCDATA, RT_VERSION, SS_LEFT, SS_RIGHT, VS_FFI_SIGNATURE,
-    VS_VERSION_INFO_ID, WS_CHILD, WS_EX_LAYOUTRTL, WS_EX_LEFTSCROLLBAR, WS_EX_RIGHT,
-    WS_EX_RTLREADING, WS_VISIBLE,
+    IDD_LICENSE, IDD_SELCOM, IDI_ICON2, IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS,
+    IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DEBUG, IMAGE_DIRECTORY_ENTRY_EXPORT,
+    IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, IMAGE_DIRECTORY_ENTRY_RESOURCE,
+    IMAGE_DLLCHARACTERISTICS_APPCONTAINER, IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT,
+    IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, IMAGE_DLLCHARACTERISTICS_GUARD_CF,
+    IMAGE_DOS_SIGNATURE, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
+    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ, MAX_RSRC_NODES, NSIS_DEFAULT_LANG,
+    NSIS_VARS_SECTION, RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_ICON, RT_MANIFEST, RT_MANIFEST_ID,
+    RT_RCDATA, RT_VERSION, SS_LEFT, SS_RIGHT, VS_FFI_SIGNATURE, VS_VERSION_INFO_ID, WS_CHILD,
+    WS_EX_LAYOUTRTL, WS_EX_LEFTSCROLLBAR, WS_EX_RIGHT, WS_EX_RTLREADING, WS_VISIBLE,
 };
 
 const STUB_ZLIB_UNICODE: &str = r"D:\NSIS\Stubs\zlib-x86-unicode";
@@ -1333,4 +1338,476 @@ fn dialog_template_pixels_to_dlg_units_conversion() {
     // Unset font_size (0) defaults cleanly to 8pt
     dlg.font_size = 0;
     assert_eq!(dlg.pixels_to_dlg_units(150, 130), (100, 80));
+}
+
+/// Helper to build a synthetic PE32 (x86) image with customizable sections and DataDirectories.
+fn build_synthetic_pe32(
+    sections: &[SyntheticSection],
+    data_dirs: &[(usize, u32, u32)],
+    total_size: usize,
+) -> Vec<u8> {
+    let mut img = vec![0u8; total_size];
+
+    // DOS header
+    img[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+    let pe_off: usize = 0x80;
+    img[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+
+    // NT signature + COFF FileHeader
+    img[pe_off..pe_off + 4].copy_from_slice(&IMAGE_NT_SIGNATURE.to_le_bytes());
+    let fh = pe_off + 4;
+    img[fh..fh + 2].copy_from_slice(&IMAGE_FILE_MACHINE_I386.to_le_bytes());
+    img[fh + 2..fh + 4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+    img[fh + 16..fh + 18].copy_from_slice(&224u16.to_le_bytes()); // PE32 optional header + 16 DDs
+    img[fh + 18..fh + 20].copy_from_slice(&0x0102u16.to_le_bytes());
+
+    // PE32 OptionalHeader (starts at fh + 20, size 224)
+    let oh = fh + 20;
+    img[oh..oh + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR32_MAGIC.to_le_bytes());
+    img[oh + 16..oh + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    img[oh + 20..oh + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
+    img[oh + 24..oh + 28].copy_from_slice(&0x2000u32.to_le_bytes()); // BaseOfData
+    img[oh + 28..oh + 32].copy_from_slice(&0x0040_0000u32.to_le_bytes()); // ImageBase
+    img[oh + 32..oh + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    img[oh + 36..oh + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    let max_end = sections
+        .iter()
+        .map(|s| align_up_u32(s.virtual_address + s.virtual_size.max(s.raw_size), 0x1000))
+        .max()
+        .unwrap_or(0x2000);
+    img[oh + 56..oh + 60].copy_from_slice(&max_end.to_le_bytes()); // SizeOfImage
+    img[oh + 60..oh + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+    img[oh + 92..oh + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    // DataDirectories start at oh + 96 for PE32
+    let dd_off = oh + 96;
+    for &(idx, va, sz) in data_dirs {
+        let o = dd_off + idx * 8;
+        img[o..o + 4].copy_from_slice(&va.to_le_bytes());
+        img[o + 4..o + 8].copy_from_slice(&sz.to_le_bytes());
+    }
+
+    // Section headers at oh + 224
+    let sh = oh + 224;
+    for (idx, sec) in sections.iter().enumerate() {
+        let o = sh + idx * 40;
+        img[o..o + 8].copy_from_slice(sec.name);
+        img[o + 8..o + 12].copy_from_slice(&sec.virtual_size.to_le_bytes());
+        img[o + 12..o + 16].copy_from_slice(&sec.virtual_address.to_le_bytes());
+        img[o + 16..o + 20].copy_from_slice(&sec.raw_size.to_le_bytes());
+        img[o + 20..o + 24].copy_from_slice(&sec.raw_ptr.to_le_bytes());
+        img[o + 36..o + 40].copy_from_slice(&sec.characteristics.to_le_bytes());
+    }
+
+    img
+}
+
+#[test]
+fn manifest_xml_escaping_and_opt_in_settings() {
+    // 1. Verify defaults remain strictly unchanged
+    let default_builder = ManifestBuilder::default();
+    assert!(!default_builder.xp_style);
+    assert!(!default_builder.segment_heap);
+    assert_eq!(default_builder.active_code_page, None);
+
+    let default_xml = default_builder.generate();
+    let expected_legacy_default = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">",
+        "<assemblyIdentity version=\"1.0.0.0\" processorArchitecture=\"*\" name=\"Nullsoft.NSIS.exehead\" type=\"win32\"/>",
+        "<description>Nullsoft Install System v3.12</description>",
+        "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>",
+        "<requestedExecutionLevel level=\"requireAdministrator\" uiAccess=\"false\"/>",
+        "</requestedPrivileges></security></trustInfo>",
+        "<compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application>",
+        "<supportedOS Id=\"{35138b9a-5d96-4fbd-8e2d-a2440225f93a}\"/>",
+        "<supportedOS Id=\"{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}\"/>",
+        "<supportedOS Id=\"{1f676c76-80e1-4239-95bb-83d0f6d0da78}\"/>",
+        "<supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>",
+        "</application></compatibility></assembly>",
+    );
+    assert_eq!(default_xml, expected_legacy_default);
+    assert!(!default_xml.contains("heapType"));
+    assert!(!default_xml.contains("SegmentHeap"));
+    assert!(!default_xml.contains("activeCodePage"));
+
+    // 2. Verify XML escaping across nsis_version, max_version_tested, dpi_awareness, active_code_page
+    let mut escaped = ManifestBuilder::new();
+    escaped
+        .nsis_version("v3.12 <alpha> & \"beta\" 'gamma'")
+        .max_version_tested("10.0\"/><evil & 'x'")
+        .dpi_awareness("PerMonitorV2 & <Custom> \"dpi\" '1'")
+        .active_code_page("UTF-8 & <bad> \"cp\" '1'");
+    let escaped_xml = escaped.generate();
+    assert!(escaped_xml.contains(
+        "<description>Nullsoft Install System v3.12 &lt;alpha&gt; &amp; &quot;beta&quot; &apos;gamma&apos;</description>"
+    ));
+    assert!(escaped_xml.contains(
+        "<maxVersionTested Id=\"10.0&quot;/&gt;&lt;evil &amp; &apos;x&apos;\"/>"
+    ));
+    assert!(escaped_xml.contains(
+        "<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2 &amp; &lt;Custom&gt; &quot;dpi&quot; &apos;1&apos;</dpiAwareness>"
+    ));
+    assert!(escaped_xml.contains(
+        "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8 &amp; &lt;bad&gt; &quot;cp&quot; &apos;1&apos;</activeCodePage>"
+    ));
+
+    // 3. Opt-in segment_heap and active_code_page alongside other windowsSettings
+    let mut opt_in = ManifestBuilder::new();
+    opt_in
+        .dpi_aware(DpiAware::PerMonitor)
+        .dpi_awareness("PerMonitorV2")
+        .long_path_aware(LongPathAware::True)
+        .gdi_scaling(true)
+        .disable_window_filtering(true)
+        .active_code_page("UTF-8")
+        .segment_heap(true);
+    let opt_in_xml = opt_in.generate();
+    assert!(opt_in_xml.contains(
+        "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>"
+    ));
+    assert!(opt_in_xml.contains(
+        "<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>"
+    ));
+
+    // 4. Early-return guard when ExecutionLevel::None must NOT suppress segment_heap or active_code_page
+    let mut only_seg = ManifestBuilder::new();
+    only_seg
+        .request_execution_level(ExecutionLevel::None)
+        .segment_heap(true);
+    let only_seg_xml = only_seg.generate();
+    assert!(only_seg_xml.contains(
+        "<heapType xmlns=\"http://schemas.microsoft.com/SMI/2020/WindowsSettings\">SegmentHeap</heapType>"
+    ));
+    assert!(!only_seg_xml.contains("activeCodePage"));
+
+    let mut only_cp = ManifestBuilder::new();
+    only_cp
+        .request_execution_level(ExecutionLevel::None)
+        .active_code_page("UTF-8");
+    let only_cp_xml = only_cp.generate();
+    assert!(only_cp_xml.contains(
+        "<activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>"
+    ));
+    assert!(!only_cp_xml.contains("heapType"));
+
+    // Clearing active_code_page with empty string restores empty manifest under ExecutionLevel::None
+    only_cp.active_code_page("");
+    assert_eq!(only_cp.active_code_page, None);
+    assert_eq!(only_cp.generate(), "");
+
+    // Direct assignment of Some("") should also be ignored cleanly
+    only_cp.active_code_page = Some(String::new());
+    assert_eq!(only_cp.generate(), "");
+}
+
+#[test]
+fn pe_hardening_constants_timestamp_relocs_and_safe_seh() {
+    // 1. Hardening constants & re-exports
+    assert_eq!(IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY, 0x0080u16);
+    assert_eq!(IMAGE_DLLCHARACTERISTICS_APPCONTAINER, 0x1000u16);
+    assert_eq!(IMAGE_DLLCHARACTERISTICS_GUARD_CF, 0x4000u16);
+    assert_eq!(IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, 20u32);
+    assert_eq!(IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT, 0x0001u32);
+
+    // 2. PeHeaders::has_base_relocations
+    let with_reloc = build_synthetic_pe32(
+        &[SyntheticSection {
+            name: b".reloc\0\0",
+            virtual_size: 0x40,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x1000, 0x40)],
+        0x600,
+    );
+    assert!(PeFile::parse(&with_reloc)
+        .unwrap()
+        .headers()
+        .has_base_relocations());
+
+    let no_reloc = build_synthetic_pe32(
+        &[SyntheticSection {
+            name: b".text\0\0\0",
+            virtual_size: 0x40,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ,
+        }],
+        &[],
+        0x600,
+    );
+    assert!(!PeFile::parse(&no_reloc)
+        .unwrap()
+        .headers()
+        .has_base_relocations());
+
+    let zero_va_reloc = build_synthetic_pe32(
+        &[SyntheticSection {
+            name: b".text\0\0\0",
+            virtual_size: 0x40,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_BASERELOC, 0, 0x40)],
+        0x600,
+    );
+    assert!(!PeFile::parse(&zero_va_reloc)
+        .unwrap()
+        .headers()
+        .has_base_relocations());
+
+    // 3. PeFile::has_safe_seh_handlers (PE32 valid, MSVC dd.size=0x40, short Size, zero handlers, truncated, PE32+)
+    let make_pe32_load_config =
+        |dd_size: u32, struct_size: u32, handler_table: u32, handler_count: u32| -> PeFile {
+            let mut img = build_synthetic_pe32(
+                &[SyntheticSection {
+                    name: b".rdata\0\0",
+                    virtual_size: 0x100,
+                    virtual_address: 0x1000,
+                    raw_size: 0x200,
+                    raw_ptr: 0x400,
+                    characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                }],
+                &[(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x1000, dd_size)],
+                0x600,
+            );
+            let lc_off = 0x400;
+            img[lc_off..lc_off + 4].copy_from_slice(&struct_size.to_le_bytes());
+            img[lc_off + 0x40..lc_off + 0x44].copy_from_slice(&handler_table.to_le_bytes());
+            img[lc_off + 0x44..lc_off + 0x48].copy_from_slice(&handler_count.to_le_bytes());
+            PeFile::from_vec(img).unwrap()
+        };
+
+    // Valid SafeSEH with dd.size == 72 and with classic MSVC x86 dd.size == 0x40
+    assert!(make_pe32_load_config(72, 72, 0x0040_1080, 2).has_safe_seh_handlers());
+    assert!(make_pe32_load_config(0x40, 0xA4, 0x0040_1080, 1).has_safe_seh_handlers());
+    // Invalid / absent cases
+    assert!(!make_pe32_load_config(72, 64, 0x0040_1080, 2).has_safe_seh_handlers());
+    assert!(!make_pe32_load_config(72, 72, 0, 2).has_safe_seh_handlers());
+    assert!(!make_pe32_load_config(72, 72, 0x0040_1080, 0).has_safe_seh_handlers());
+    assert!(!make_pe32_load_config(0, 72, 0x0040_1080, 2).has_safe_seh_handlers());
+    assert!(!PeFile::parse(&no_reloc).unwrap().has_safe_seh_handlers());
+
+    // Truncated LoadConfig near EOF (only 48 bytes available at RVA 0x11D0)
+    let mut trunc_lc = build_synthetic_pe32(
+        &[SyntheticSection {
+            name: b".rdata\0\0",
+            virtual_size: 0x200,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x11D0, 72)],
+        0x600,
+    );
+    trunc_lc[0x5D0..0x5D4].copy_from_slice(&72u32.to_le_bytes());
+    assert!(!PeFile::from_vec(trunc_lc).unwrap().has_safe_seh_handlers());
+
+    // PE32+ always returns false even with LoadConfig populated
+    let mut pe64_lc = build_synthetic_pe32_plus(
+        &[SyntheticSection {
+            name: b".rdata\0\0",
+            virtual_size: 0x100,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x1000, 112)],
+        0,
+        0x600,
+    );
+    pe64_lc[0x400..0x404].copy_from_slice(&112u32.to_le_bytes());
+    pe64_lc[0x440..0x444].copy_from_slice(&0x1080u32.to_le_bytes());
+    pe64_lc[0x444..0x448].copy_from_slice(&3u32.to_le_bytes());
+    assert!(!PeFile::from_vec(pe64_lc).unwrap().has_safe_seh_handlers());
+
+    // 4. PeFile::set_time_date_stamp (checksum == 0 stays 0; non-zero checksum gets recomputed)
+    let mut pe = PeFile::parse(&with_reloc).unwrap();
+    let payload_before = pe.data()[0x400..0x600].to_vec();
+    assert_eq!(pe.headers().optional_header.checksum, 0);
+    pe.set_time_date_stamp(0x6543_2100);
+    assert_eq!(pe.headers().file_header.time_date_stamp, 0x6543_2100);
+    assert_eq!(pe.headers().optional_header.checksum, 0);
+    assert_eq!(&pe.data()[0x400..0x600], payload_before.as_slice());
+    let reparsed_zero = PeFile::parse(pe.data()).unwrap();
+    assert_eq!(reparsed_zero.headers().file_header.time_date_stamp, 0x6543_2100);
+
+    pe.update_checksum().unwrap();
+    assert!(pe.verify_checksum());
+    assert_ne!(pe.headers().optional_header.checksum, 0);
+    pe.set_time_date_stamp(0x1122_3344);
+    assert_eq!(pe.headers().file_header.time_date_stamp, 0x1122_3344);
+    assert!(pe.verify_checksum(), "non-zero checksum must stay valid after set_time_date_stamp");
+    let reparsed_csum = PeFile::parse(pe.data()).unwrap();
+    assert_eq!(reparsed_csum.headers().file_header.time_date_stamp, 0x1122_3344);
+    assert!(reparsed_csum.verify_checksum());
+
+    // 5. ResourceEditor::set_time_date_stamp persists cleanly through save()
+    let stub_bytes = fs::read(STUB_ZLIB_UNICODE).expect("read stub");
+    let mut editor = ResourceEditor::from_pe_bytes(&stub_bytes).expect("open stub");
+    editor.set_time_date_stamp(0x5A5A_1234);
+    let saved = editor.save().expect("save stub with custom timestamp");
+    assert_pe_invariants(&saved);
+    let saved_pe = PeFile::parse(&saved).expect("reparse saved stub");
+    assert_eq!(saved_pe.headers().file_header.time_date_stamp, 0x5A5A_1234);
+}
+
+#[test]
+fn pe_parser_hardening_exports_rsrc_dag_binary_and_version_info() {
+    // 1. Malformed export directory with NumberOfNames = u32::MAX returns Err cleanly without OOM
+    let mut bad_exp = build_synthetic_pe32_plus(
+        &[SyntheticSection {
+            name: b".edata\0\0",
+            virtual_size: 0x100,
+            virtual_address: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_EXPORT, 0x1000, 0x100)],
+        0,
+        0x600,
+    );
+    let mut ed = BinaryWriter::new();
+    ed.write_u32(0); // Characteristics
+    ed.write_u32(0); // TimeDateStamp
+    ed.write_u16(0); // MajorVersion
+    ed.write_u16(0); // MinorVersion
+    ed.write_u32(0); // Name RVA
+    ed.write_u32(1); // Base
+    ed.write_u32(u32::MAX); // NumberOfFunctions
+    ed.write_u32(u32::MAX); // NumberOfNames (OOM bait!)
+    ed.write_u32(0x1040); // AddressOfFunctions
+    ed.write_u32(0x1050); // AddressOfNames
+    ed.write_u32(0x1060); // AddressOfNameOrdinals
+    bad_exp[0x400..0x400 + ed.len()].copy_from_slice(ed.as_slice());
+
+    let exp_err = DllExportReader::read(&bad_exp).unwrap_err();
+    assert!(
+        matches!(exp_err, PeError::InvalidExportDirectory(_)),
+        "expected InvalidExportDirectory, got: {exp_err}"
+    );
+
+    // 2. Resource directory DAG zip-bomb (depth = 5 <= 16, fan-out 16^5 = 1,048,576 > MAX_RSRC_NODES)
+    assert_eq!(MAX_RSRC_NODES, 65_536);
+    let mut rsrc_dag = BinaryWriter::new();
+    let fanout: u16 = 16;
+    let dir_stride: u32 = 16 + (fanout as u32) * 8; // 144 bytes per directory
+    let levels: u32 = 5;
+    let leaf_entry_off: u32 = levels * dir_stride; // 720
+    let leaf_payload_off: u32 = leaf_entry_off + 16; // 736
+    let rsrc_va: u32 = 0x1000;
+
+    for lvl in 0..levels {
+        // IMAGE_RESOURCE_DIRECTORY (16 bytes)
+        rsrc_dag.write_u32(0); // Characteristics
+        rsrc_dag.write_u32(0); // TimeDateStamp
+        rsrc_dag.write_u16(0); // MajorVersion
+        rsrc_dag.write_u16(0); // MinorVersion
+        rsrc_dag.write_u16(0); // NumberOfNamedEntries
+        rsrc_dag.write_u16(fanout); // NumberOfIdEntries
+
+        let target_offset = if lvl + 1 < levels {
+            0x8000_0000 | ((lvl + 1) * dir_stride)
+        } else {
+            leaf_entry_off
+        };
+        for id in 1..=fanout {
+            rsrc_dag.write_u32(id as u32);
+            rsrc_dag.write_u32(target_offset);
+        }
+    }
+    assert_eq!(rsrc_dag.len() as u32, leaf_entry_off);
+    // Single IMAGE_RESOURCE_DATA_ENTRY (16 bytes)
+    rsrc_dag.write_u32(rsrc_va + leaf_payload_off);
+    rsrc_dag.write_u32(4); // Size
+    rsrc_dag.write_u32(0); // CodePage
+    rsrc_dag.write_u32(0); // Reserved
+    rsrc_dag.write_bytes(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    let rsrc_raw_size = align_up_u32(rsrc_dag.len() as u32, 0x200);
+    let mut dag_pe = build_synthetic_pe32_plus(
+        &[SyntheticSection {
+            name: b".rsrc\0\0\0",
+            virtual_size: rsrc_dag.len() as u32,
+            virtual_address: rsrc_va,
+            raw_size: rsrc_raw_size,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_RESOURCE, rsrc_va, rsrc_dag.len() as u32)],
+        0,
+        0x400 + rsrc_raw_size as usize,
+    );
+    dag_pe[0x400..0x400 + rsrc_dag.len()].copy_from_slice(rsrc_dag.as_slice());
+
+    let dag_err = ResourceEditor::from_pe_bytes(&dag_pe).unwrap_err();
+    assert!(
+        matches!(dag_err, PeError::InvalidResourceSection(ref msg) if msg.contains("budget")),
+        "expected resource node budget error, got: {dag_err}"
+    );
+
+    // 3. binary.rs checked_add guards against usize overflow instead of panicking or wrapping
+    let mut small = [0u8; 8];
+    assert!(matches!(
+        read_u16_at(&small, usize::MAX, "overflow u16"),
+        Err(PeError::InvalidOffset { .. })
+    ));
+    assert!(matches!(
+        read_u16_at(&small, usize::MAX - 1, "overflow u16"),
+        Err(PeError::InvalidOffset { .. })
+    ));
+    assert!(matches!(
+        read_u32_at(&small, usize::MAX - 3, "overflow u32"),
+        Err(PeError::InvalidOffset { .. })
+    ));
+    assert!(matches!(
+        write_u16_at(&mut small, usize::MAX, 1, "overflow write u16"),
+        Err(PeError::InvalidOffset { .. })
+    ));
+    assert!(matches!(
+        write_u32_at(&mut small, usize::MAX - 2, 1, "overflow write u32"),
+        Err(PeError::InvalidOffset { .. })
+    ));
+
+    // 4. version_info.rs rejects u16 block-length overflows cleanly instead of truncating
+    // Case A: single entry byte size exceeds u16::MAX (33,000 UTF-16 chars => > 66,000 bytes)
+    let mut vi_entry_overflow = VersionInfoBuilder::new();
+    vi_entry_overflow
+        .add_version_key_default("FileDescription", "A".repeat(33_000))
+        .unwrap();
+    assert!(matches!(
+        vi_entry_overflow.export_table(0),
+        Err(PeError::InvalidResourceSection(_))
+    ));
+
+    // Case B: single entry wValueLength exceeds u16::MAX (66,000 UTF-16 chars)
+    let mut vi_val_overflow = VersionInfoBuilder::new();
+    vi_val_overflow
+        .add_version_key_default("FileDescription", "B".repeat(66_000))
+        .unwrap();
+    assert!(matches!(
+        vi_val_overflow.export_table(0),
+        Err(PeError::InvalidResourceSection(_))
+    ));
+
+    // Case C: individual entries fit in u16, but combined StringTable exceeds u16::MAX
+    let mut vi_table_overflow = VersionInfoBuilder::new();
+    for i in 0..8 {
+        vi_table_overflow
+            .add_version_key_default(format!("Key{i}"), "X".repeat(5_000))
+            .unwrap();
+    }
+    assert!(matches!(
+        vi_table_overflow.export_table(0),
+        Err(PeError::InvalidResourceSection(_))
+    ));
 }

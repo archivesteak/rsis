@@ -153,6 +153,10 @@ pub struct ManifestSpec {
     pub gdi_scaling: bool,
     #[serde(default)]
     pub disable_window_filtering: bool,
+    #[serde(default)]
+    pub segment_heap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_code_page: Option<String>,
     #[serde(default = "default_manifest_nsis_version")]
     pub nsis_version: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,6 +179,8 @@ impl Default for ManifestSpec {
             max_version_tested: None,
             gdi_scaling: false,
             disable_window_filtering: false,
+            segment_heap: false,
+            active_code_page: None,
             nsis_version: default_manifest_nsis_version(),
             custom_appends: Vec::new(),
         }
@@ -199,6 +205,10 @@ impl ManifestSpec {
         }
         if let Some(mvt) = &self.max_version_tested {
             builder.max_version_tested(mvt);
+        }
+        builder.segment_heap(self.segment_heap);
+        if let Some(cp) = &self.active_code_page {
+            builder.active_code_page(cp);
         }
         match &self.supported_os {
             SupportedOsSpec::Default => {

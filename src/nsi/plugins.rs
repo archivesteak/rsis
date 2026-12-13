@@ -11,9 +11,10 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::ir::{DatablockRef, TargetArch};
 use crate::nsi::ascii_ci::{AsciiCi, AsciiCiRef};
-use crate::pe::{DllExportReader, PeFormat};
+use crate::nsi::preproc::resolve_path_ci_fallback;
+use crate::pe::{DllExportReader, Machine, PeFormat};
 
-/// Target ABI slice for NSIS plugins (`x86-ansi`, `x86-unicode`, `amd64-unicode`).
+/// Target ABI slice for NSIS plugins (`x86-ansi`, `x86-unicode`, `amd64-unicode`, `arm64-unicode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PluginTarget {
     pub arch: TargetArch,
@@ -21,12 +22,24 @@ pub struct PluginTarget {
 }
 
 impl PluginTarget {
+    /// 32-bit x86 ANSI target (`x86-ansi`).
+    pub const X86_ANSI: Self = Self::new(TargetArch::X86, false);
+    /// 32-bit x86 Unicode target (`x86-unicode`).
+    pub const X86_UNICODE: Self = Self::new(TargetArch::X86, true);
+    /// 64-bit AMD64 Unicode target (`amd64-unicode`).
+    pub const AMD64_UNICODE: Self = Self::new(TargetArch::X64, true);
+    /// 64-bit ARM64 Unicode target (`arm64-unicode`).
+    pub const ARM64_UNICODE: Self = Self::new(TargetArch::Arm64, true);
+    /// Convenience alias for [`Self::ARM64_UNICODE`] (`arm64-unicode`).
+    #[allow(non_upper_case_globals)]
+    pub const Arm64Unicode: Self = Self::ARM64_UNICODE;
+
     /// Construct a `PluginTarget`.
     pub const fn new(arch: TargetArch, unicode: bool) -> Self {
         Self { arch, unicode }
     }
 
-    /// Canonical NSIS target directory name (`"x86-unicode"`, `"x86-ansi"`, `"amd64-unicode"`).
+    /// Canonical NSIS target directory name (`"x86-unicode"`, `"x86-ansi"`, `"amd64-unicode"`, `"arm64-unicode"`).
     pub const fn dir_name(self) -> &'static str {
         self.arch.nsis_target_name(self.unicode)
     }
@@ -36,15 +49,20 @@ impl PluginTarget {
         self.arch.is_64bit()
     }
 
-    /// Parse an NSIS target specifier (with or without leading `/`, e.g. `/x86-unicode`, `x86-ansi`, `amd64-unicode`).
+    /// Parse an NSIS target specifier (with or without leading `/`, e.g. `/x86-unicode`, `x86-ansi`,
+    /// `amd64-unicode`, `arm64-unicode`).
     pub fn parse_nsis(raw: &str) -> Option<Self> {
         let s = raw.trim().strip_prefix('/').unwrap_or(raw.trim());
         if s.eq_ignore_ascii_case("x86-ansi") {
-            Some(Self::new(TargetArch::X86, false))
+            Some(Self::X86_ANSI)
         } else if s.eq_ignore_ascii_case("x86-unicode") {
-            Some(Self::new(TargetArch::X86, true))
+            Some(Self::X86_UNICODE)
         } else if s.eq_ignore_ascii_case("amd64-unicode") || s.eq_ignore_ascii_case("x64-unicode") {
-            Some(Self::new(TargetArch::X64, true))
+            Some(Self::AMD64_UNICODE)
+        } else if s.eq_ignore_ascii_case("arm64-unicode")
+            || s.eq_ignore_ascii_case("aarch64-unicode")
+        {
+            Some(Self::ARM64_UNICODE)
         } else {
             None
         }
@@ -127,7 +145,8 @@ impl PluginRegistry {
             .collect();
         for target in active_targets {
             if let Some(table) = self.tables.get_mut(&target) {
-                scan_plugin_dir_into(table, &dir, target.is_64bit());
+                let resolved_dir = resolve_path_ci_fallback(&dir);
+                scan_plugin_dir_into(table, &resolved_dir, target.arch);
             }
         }
     }
@@ -137,14 +156,18 @@ impl PluginRegistry {
     pub fn plugin_dirs_for(&self, target: PluginTarget) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         if let Some(ref nsis_dir) = self.nsis_dir {
-            let default_dir = nsis_dir.join("Plugins").join(target.dir_name());
+            let default_dir =
+                resolve_path_ci_fallback(&nsis_dir.join("Plugins").join(target.dir_name()));
             if default_dir.is_dir() {
                 dirs.push(default_dir);
             }
         }
         for (filter, dir) in &self.extra_dirs {
-            if filter.is_none_or(|f| f == target) && dir.is_dir() {
-                dirs.push(dir.clone());
+            if filter.is_none_or(|f| f == target) {
+                let resolved = resolve_path_ci_fallback(dir);
+                if resolved.is_dir() {
+                    dirs.push(resolved);
+                }
             }
         }
         dirs
@@ -167,7 +190,7 @@ impl PluginRegistry {
         };
 
         for dir in self.plugin_dirs_for(target) {
-            scan_plugin_dir_into(&mut table, &dir, target.is_64bit());
+            scan_plugin_dir_into(&mut table, &dir, target.arch);
         }
 
         self.tables.insert(target, table);
@@ -280,12 +303,13 @@ fn strip_dll_ext(filename: &str) -> &str {
     }
 }
 
-fn scan_plugin_dir_into(table: &mut TargetPluginTable, dir: &Path, pe64: bool) {
+fn scan_plugin_dir_into(table: &mut TargetPluginTable, dir: &Path, arch: TargetArch) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
 
-    // Match NSIS alphabetical directory scan order so `plugin.dll` precedes `pluginW.dll`.
+    // Match NSIS alphabetical directory scan order so `plugin.dll` precedes `pluginW.dll`,
+    // with case-sensitive tie-breaking for deterministic ordering on Linux/macOS.
     let mut dll_files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -297,28 +321,29 @@ fn scan_plugin_dir_into(table: &mut TargetPluginTable, dir: &Path, pe64: bool) {
         })
         .collect();
     dll_files.sort_by(|a, b| {
-        let an = a
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let bn = b
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        an.cmp(&bn)
+        let a_raw = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let b_raw = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        a_raw
+            .to_ascii_lowercase()
+            .cmp(&b_raw.to_ascii_lowercase())
+            .then_with(|| a_raw.cmp(b_raw))
     });
+
+    let (expected_format, expected_machine) = match arch {
+        TargetArch::X86 => (PeFormat::Pe32, Machine::I386),
+        TargetArch::X64 => (PeFormat::Pe32Plus, Machine::Amd64),
+        TargetArch::Arm64 => (PeFormat::Pe32Plus, Machine::Arm64),
+    };
 
     for path in dll_files {
         let Ok(info) = DllExportReader::read_file(&path) else {
             continue;
         };
-        let format_matches = match info.format {
-            PeFormat::Pe32 => !pe64,
-            PeFormat::Pe32Plus => pe64,
-        };
-        if !format_matches || !info.is_dll || info.exports.is_empty() {
+        if info.format != expected_format
+            || info.machine != expected_machine
+            || !info.is_dll
+            || info.exports.is_empty()
+        {
             continue;
         }
 

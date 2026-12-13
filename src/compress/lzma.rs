@@ -12,11 +12,13 @@ use std::io::{self, Read};
 #[cfg(feature = "encode")]
 use std::io::Write;
 
+use lzma_rust2::LzmaReader;
 #[cfg(feature = "encode")]
 use lzma_rust2::{LzmaOptions, LzmaWriter, DICT_SIZE_MIN};
-use lzma_rust2::{LzmaReader, DICT_SIZE_MAX};
 
 use super::error::{map_read_error, CompressError, Result};
+#[cfg(feature = "encode")]
+use super::CompressOptions;
 
 /// Size of the NSIS LZMA properties header (`1 byte props + 4 bytes LE dict_size`).
 pub const NSIS_LZMA_HEADER_LEN: usize = 5;
@@ -24,14 +26,18 @@ pub const NSIS_LZMA_HEADER_LEN: usize = 5;
 /// Maximum valid LZMA properties byte (`pb=4, lp=4, lc=8` -> `(4 * 5 + 4) * 9 + 8 = 224`).
 pub const MAX_LZMA_PROPS: u8 = 224;
 
-/// Maximum dictionary size allowed for encoding (256 MiB).
-#[cfg(feature = "encode")]
+/// Maximum dictionary size allowed for encoding and decoding (256 MiB).
 pub const MAX_ENCODE_DICT_SIZE: u32 = 256 * 1024 * 1024;
 
 /// Compress `data` using NSIS LZMA1 wire framing (5-byte header + raw LZMA1 with end marker).
+///
+/// Clamps the effective dictionary size to `(data.len() as u32).next_power_of_two()` within
+/// `[DICT_SIZE_MIN, dict_size.min(MAX_ENCODE_DICT_SIZE)]` so small/medium non-solid chunks avoid
+/// allocating oversized Bt4 match-finder tables while preserving power-of-two header sizes.
 #[cfg(feature = "encode")]
 pub fn compress(data: &[u8], level: u32, dict_size: u32) -> Result<Vec<u8>> {
-    let mut writer = LzmaStreamWriter::new(Vec::new(), level, dict_size)?;
+    let mut writer =
+        LzmaStreamWriter::new_inner(Vec::new(), level, dict_size, Some(data.len() as u64))?;
     writer.write_all(data)?;
     writer.finish()
 }
@@ -45,20 +51,54 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decode and validate the 5-byte NSIS LZMA header (`[props, dict_size_le32]`).
+///
+/// Rejects invalid properties bytes (`> 224`) and dictionary sizes outside
+/// `1..=MAX_ENCODE_DICT_SIZE` (`256 MiB`) to defend against OOM/zip-bomb headers.
 pub fn parse_nsis_lzma_header(header: [u8; NSIS_LZMA_HEADER_LEN]) -> Result<(u8, u32)> {
     let props = header[0];
     let dict_size = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
     if props > MAX_LZMA_PROPS {
+        #[cfg(feature = "encode")]
         return Err(CompressError::InvalidHeader(format!(
             "invalid LZMA properties byte: {props} (max {MAX_LZMA_PROPS})"
         )));
+        #[cfg(not(feature = "encode"))]
+        return Err(CompressError::InvalidHeader("invalid LZMA properties byte"));
     }
-    if dict_size == 0 || dict_size > DICT_SIZE_MAX {
+    if dict_size == 0 || dict_size > MAX_ENCODE_DICT_SIZE {
+        #[cfg(feature = "encode")]
         return Err(CompressError::InvalidHeader(format!(
-            "invalid LZMA dictionary size: {dict_size}"
+            "invalid LZMA dictionary size: {dict_size} (max {MAX_ENCODE_DICT_SIZE})"
         )));
+        #[cfg(not(feature = "encode"))]
+        return Err(CompressError::InvalidHeader("invalid LZMA dictionary size"));
     }
     Ok((props, dict_size))
+}
+
+#[cfg(feature = "encode")]
+fn compute_effective_dict(dict_size: u32, expected_len: Option<u64>) -> Result<u32> {
+    if dict_size == 0 {
+        return Err(CompressError::InvalidParameter(
+            "LZMA dictionary size must be non-zero".to_string(),
+        ));
+    }
+    if dict_size > MAX_ENCODE_DICT_SIZE {
+        return Err(CompressError::InvalidParameter(format!(
+            "LZMA dictionary size {dict_size} exceeds encoder maximum {MAX_ENCODE_DICT_SIZE}"
+        )));
+    }
+
+    let max_dict = dict_size.clamp(DICT_SIZE_MIN, MAX_ENCODE_DICT_SIZE);
+    let effective_dict = match expected_len {
+        Some(len) if len < max_dict as u64 => {
+            // `len < max_dict <= MAX_ENCODE_DICT_SIZE (256 MiB < 2^31)`,
+            // so `(len as u32).next_power_of_two()` cannot overflow.
+            (len as u32).next_power_of_two().clamp(DICT_SIZE_MIN, max_dict)
+        }
+        _ => max_dict,
+    };
+    Ok(effective_dict)
 }
 
 /// Streaming NSIS LZMA1 writer matching `CLZMA` (`WriteCoderProperties` + raw stream with end marker).
@@ -70,26 +110,42 @@ pub struct LzmaStreamWriter<W: Write> {
 #[cfg(feature = "encode")]
 impl<W: Write> LzmaStreamWriter<W> {
     /// Create a new NSIS LZMA1 writer and emit the 5-byte `[props, dict_size_le32]` header.
-    pub fn new(mut writer: W, level: u32, dict_size: u32) -> Result<Self> {
-        if dict_size == 0 {
-            return Err(CompressError::InvalidParameter(
-                "LZMA dictionary size must be non-zero".to_string(),
-            ));
-        }
-        if dict_size > MAX_ENCODE_DICT_SIZE {
-            return Err(CompressError::InvalidParameter(format!(
-                "LZMA dictionary size {dict_size} exceeds encoder maximum {MAX_ENCODE_DICT_SIZE}"
-            )));
-        }
+    pub fn new(writer: W, level: u32, dict_size: u32) -> Result<Self> {
+        Self::new_inner(writer, level, dict_size, None)
+    }
 
-        let effective_dict = dict_size.max(DICT_SIZE_MIN);
+    /// Create a new NSIS LZMA1 writer with an optional expected uncompressed length hint so solid
+    /// streams can clamp the dictionary to a power-of-two size covering `expected_len` without
+    /// allocating oversized encoder tables.
+    pub fn with_size_hint(
+        writer: W,
+        options: &CompressOptions,
+        expected_len: Option<u64>,
+    ) -> Result<Self> {
+        Self::new_inner(writer, options.level, options.dict_size, expected_len)
+    }
 
-        let mut opts = LzmaOptions::with_preset(level.min(9));
+    fn new_inner(
+        mut writer: W,
+        level: u32,
+        dict_size: u32,
+        expected_len: Option<u64>,
+    ) -> Result<Self> {
+        let effective_dict = compute_effective_dict(dict_size, expected_len)?;
+
+        let clamped_level = level.min(9);
+        let mut opts = LzmaOptions::with_preset(clamped_level);
         // Always keep NSIS's canonical lc=3, lp=0, pb=2 (props = 0x5D) for full exehead compatibility.
         opts.lc = LzmaOptions::LC_DEFAULT;
         opts.lp = LzmaOptions::LP_DEFAULT;
         opts.pb = LzmaOptions::PB_DEFAULT;
         opts.dict_size = effective_dict;
+        // Tune LZMA levels 8-9 beyond lzma-rust2's flat nice_len=64 preset (<= 7 uses preset).
+        if clamped_level >= 9 {
+            opts.nice_len = LzmaOptions::NICE_LEN_MAX;
+        } else if clamped_level == 8 {
+            opts.nice_len = 128;
+        }
 
         // Write exact 5-byte NSIS LZMA header: [props, dict_size_le32].
         let mut header = [0u8; NSIS_LZMA_HEADER_LEN];

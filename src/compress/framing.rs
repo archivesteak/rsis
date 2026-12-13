@@ -112,6 +112,16 @@ pub enum NsisEncoder<W: Write> {
 impl<W: Write> NsisEncoder<W> {
     /// Create a new streaming NSIS encoder for `options`.
     pub fn new(writer: W, options: &CompressOptions) -> Result<Self> {
+        Self::with_size_hint(writer, options, None)
+    }
+
+    /// Create a new streaming NSIS encoder for `options` with an optional expected uncompressed
+    /// length hint (used by LZMA to clamp dictionary allocation in solid mode).
+    pub fn with_size_hint(
+        writer: W,
+        options: &CompressOptions,
+        expected_len: Option<u64>,
+    ) -> Result<Self> {
         match options.method {
             CompressionMethod::None => Ok(Self::None(writer)),
             #[cfg(feature = "codec-zlib")]
@@ -126,10 +136,10 @@ impl<W: Write> NsisEncoder<W> {
             #[cfg(not(feature = "codec-bzip2"))]
             CompressionMethod::Bzip2 => Err(CompressError::UnsupportedMethod(options.method)),
             #[cfg(feature = "codec-lzma")]
-            CompressionMethod::Lzma => Ok(Self::Lzma(Box::new(LzmaStreamWriter::new(
+            CompressionMethod::Lzma => Ok(Self::Lzma(Box::new(LzmaStreamWriter::with_size_hint(
                 writer,
-                options.level,
-                options.dict_size,
+                options,
+                expected_len,
             )?))),
             #[cfg(not(feature = "codec-lzma"))]
             CompressionMethod::Lzma => Err(CompressError::UnsupportedMethod(options.method)),
@@ -359,7 +369,7 @@ pub fn decompress_chunk_with_consumed(
     let header = parse_chunk_header(chunk)?;
     let total_u64 = 4u64
         .checked_add(header.len as u64)
-        .ok_or_else(|| CompressError::SizeOverflow("chunk length overflow".into()))?;
+        .ok_or_else(|| CompressError::size_overflow("chunk length overflow"))?;
     let total = check_nsis_u31_offset(total_u64, "framed chunk total length")? as usize;
     if chunk.len() < total {
         return Err(CompressError::UnexpectedEof);
@@ -368,9 +378,8 @@ pub fn decompress_chunk_with_consumed(
     let payload = &chunk[4..total];
     let decoded = if header.compressed {
         if method == CompressionMethod::None {
-            return Err(CompressError::InvalidData(
-                "encountered compressed NSIS chunk while CompressionMethod::None was specified"
-                    .into(),
+            return Err(CompressError::invalid_data(
+                "encountered compressed NSIS chunk while CompressionMethod::None was specified",
             ));
         }
         let decoded = decompress_raw(payload, method)?;
@@ -513,11 +522,11 @@ impl<R: Read> NonSolidReader<R> {
         let payload_len = header.len as usize;
         let chunk_total = 4u64
             .checked_add(header.len as u64)
-            .ok_or_else(|| CompressError::SizeOverflow("chunk length overflow".into()))?;
+            .ok_or_else(|| CompressError::size_overflow("chunk length overflow"))?;
         let base = explicit_offset.unwrap_or(self.bytes_read);
         let end_pos = base
             .checked_add(chunk_total)
-            .ok_or_else(|| CompressError::SizeOverflow("non-solid payload offset overflow".into()))?;
+            .ok_or_else(|| CompressError::size_overflow("non-solid payload offset overflow"))?;
         check_nsis_u31_offset(end_pos, "non-solid payload length")?;
 
         let mut payload = vec![0u8; payload_len];
@@ -528,9 +537,8 @@ impl<R: Read> NonSolidReader<R> {
 
         let decoded = if header.compressed {
             if self.method == CompressionMethod::None {
-                return Err(CompressError::InvalidData(
-                    "encountered compressed NSIS chunk while CompressionMethod::None was specified"
-                        .into(),
+                return Err(CompressError::invalid_data(
+                    "encountered compressed NSIS chunk while CompressionMethod::None was specified",
                 ));
             }
             let decoded = decompress_raw(&payload, self.method)?;
@@ -584,7 +592,17 @@ pub struct SolidStreamWriter<W: Write> {
 impl<W: Write> SolidStreamWriter<W> {
     /// Create a new solid stream writer using `options`.
     pub fn new(writer: W, options: CompressOptions) -> Result<Self> {
-        let encoder = NsisEncoder::new(writer, &options)?;
+        Self::with_size_hint(writer, options, None)
+    }
+
+    /// Create a new solid stream writer using `options` and an optional expected uncompressed
+    /// stream length hint (used by LZMA to clamp dictionary allocation).
+    pub fn with_size_hint(
+        writer: W,
+        options: CompressOptions,
+        expected_len: Option<u64>,
+    ) -> Result<Self> {
+        let encoder = NsisEncoder::with_size_hint(writer, &options, expected_len)?;
         Ok(Self {
             encoder,
             uncompressed_written: 0,
@@ -702,17 +720,22 @@ impl<R: Read> SolidStreamReader<R> {
             None => return Ok(None),
         };
         if (raw_len & COMPRESSED_FLAG) != 0 {
+            #[cfg(feature = "encode")]
             return Err(CompressError::InvalidData(format!(
                 "invalid length prefix 0x{raw_len:08X} inside solid stream (bit 31 must be clear)"
             )));
+            #[cfg(not(feature = "encode"))]
+            return Err(CompressError::InvalidData(
+                "invalid length prefix inside solid stream",
+            ));
         }
         let entry_total = 4u64
             .checked_add(raw_len as u64)
-            .ok_or_else(|| CompressError::SizeOverflow("solid entry size overflow".into()))?;
+            .ok_or_else(|| CompressError::size_overflow("solid entry size overflow"))?;
         let next_pos = self
             .uncompressed_read
             .checked_add(entry_total)
-            .ok_or_else(|| CompressError::SizeOverflow("solid stream offset overflow".into()))?;
+            .ok_or_else(|| CompressError::size_overflow("solid stream offset overflow"))?;
         check_nsis_u31_offset(next_pos, "solid stream uncompressed length")?;
 
         let len = raw_len as usize;
@@ -732,7 +755,7 @@ impl<R: Read> SolidStreamReader<R> {
         let next_pos = self
             .uncompressed_read
             .checked_add(n as u64)
-            .ok_or_else(|| CompressError::SizeOverflow("solid stream offset overflow".into()))?;
+            .ok_or_else(|| CompressError::size_overflow("solid stream offset overflow"))?;
         check_nsis_u31_offset(next_pos, "solid stream uncompressed length")?;
         self.uncompressed_read = next_pos;
         Ok(out)
@@ -879,21 +902,31 @@ pub fn compress_nsis_payload(
 }
 
 #[inline]
-fn check_nsis_u31_len(len: usize, label: &str) -> Result<u32> {
+fn check_nsis_u31_len(len: usize, _label: &str) -> Result<u32> {
     if len > CHUNK_SIZE_MASK as usize {
+        #[cfg(feature = "encode")]
         return Err(CompressError::SizeOverflow(format!(
-            "{label} ({len} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
+            "{_label} ({len} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
         )));
+        #[cfg(not(feature = "encode"))]
+        return Err(CompressError::SizeOverflow(
+            "NSIS 31-bit length limit exceeded",
+        ));
     }
     Ok(len as u32)
 }
 
 #[inline]
-fn check_nsis_u31_offset(offset: u64, label: &str) -> Result<u32> {
+fn check_nsis_u31_offset(offset: u64, _label: &str) -> Result<u32> {
     if offset > CHUNK_SIZE_MASK as u64 {
+        #[cfg(feature = "encode")]
         return Err(CompressError::SizeOverflow(format!(
-            "{label} ({offset} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
+            "{_label} ({offset} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
         )));
+        #[cfg(not(feature = "encode"))]
+        return Err(CompressError::SizeOverflow(
+            "NSIS 31-bit offset limit exceeded",
+        ));
     }
     Ok(offset as u32)
 }

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::compiler::{compile_ir, CompileOptions, CompileReport};
+use crate::compiler::{CompileOptions, CompileReport};
 use crate::format::{
     COMMON_HEADER_SIZE, ENTRY_SIZE, FIRST_HEADER_SIZE, PAGE_SIZE, SECTION_SIZE_UNICODE,
 };
@@ -18,8 +18,9 @@ use crate::ir::{FrontendOptions, TargetArch};
 use crate::nsi::lexer::decode_bytes;
 use crate::nsi::{CharsetSpec, CompileResult, NsiFrontend, PreprocState, SourceSpan};
 
+use crate::cli::build_cmd::{compile_with_warning_gate, resolve_hook_cwd};
 use crate::cli::cmdhelp;
-use crate::cli::error::{CliError, Result};
+use crate::cli::error::{format_cli_error, format_nsi_warning, CliError, Result};
 use crate::cli::paths::{canonicalize_clean, resolve_nsis_dir, resolve_output_path, resolve_stub_dir};
 
 /// Canonical NSIS compatibility version string matching `makensis /VERSION`.
@@ -30,6 +31,7 @@ const MODERN_TOKENS: &[&str] = &[
     "build",
     "dump-ir",
     "inspect",
+    "diff",
     "build-stubs",
     "help",
     "-h",
@@ -581,7 +583,7 @@ fn run_makensis_with_sink(
         }
         Ok(None) => 0,
         Err(err) => {
-            sink.error(&format!("Error: {err}\n"));
+            sink.error(&format!("Error: {}\n", format_cli_error(&err)));
             sink.error("Error - aborting creation process\n");
             1
         }
@@ -634,14 +636,17 @@ fn execute_makensis_build(
         sink.info(&format!("{echo}\n"));
     }
 
-    let mut warning_count = compile_res.warnings.len();
+    let warning_count = compile_res.warnings.len();
     for w in &compile_res.warnings {
-        sink.warn(&format!("{w}\n"));
+        sink.warn(&format!("{}\n", format_nsi_warning(w)));
     }
 
     if warn_as_error && warning_count > 0 {
-        return Err(CliError::WarningsAsErrors(warning_count));
+        return Err(CliError::warnings_as_errors(warning_count, "/WX"));
     }
+
+    let mut compile_opts = CompileOptions::new();
+    compile_res.apply_hooks_to(&mut compile_opts);
 
     let ir = compile_res.ir;
     let target_suffix = ir.config.target_arch.nsis_target_name(ir.config.unicode);
@@ -671,27 +676,20 @@ fn execute_makensis_build(
         nsis_dir.as_deref(),
     );
 
-    let mut compile_opts = CompileOptions::new().with_out_path(out_path);
+    compile_opts = compile_opts.with_out_path(out_path);
     if let Some(ref sd) = stub_dir {
         compile_opts = compile_opts.with_stub_dir(sd);
     }
     if let Some(ref nd) = nsis_dir {
         compile_opts = compile_opts.with_nsis_dir(nd);
     }
+    if let Some(hook_cwd) = resolve_hook_cwd(last_cd_script, effective_no_cd, nsis_dir.as_deref()) {
+        compile_opts = compile_opts.with_hook_cwd(hook_cwd);
+    }
 
-    let report = compile_ir(&ir, &compile_opts)?;
-
-    for lw in &report.lang_warnings {
-        warning_count += 1;
-        sink.warn(&format!("warning: {lw}\n"));
-    }
-    for cw in &report.warnings {
-        warning_count += 1;
-        sink.warn(&format!("warning: {cw}\n"));
-    }
-    if warn_as_error && warning_count > 0 {
-        return Err(CliError::WarningsAsErrors(warning_count));
-    }
+    let report = compile_with_warning_gate(&ir, &compile_opts, warn_as_error, "/WX", |msg| {
+        sink.warn(&format!("{msg}\n"));
+    })?;
 
     sink.info(&format!(
         "\nOutput: \"{}\"\n",
@@ -1005,7 +1003,7 @@ pub fn format_hdrinfo(nsis_dir: Option<PathBuf>, extra_defines: &[(String, Strin
 const MAKENSIS_USAGE: &str = "\
 Usage:
   rsis [ option | script.nsi | - ] [...]
-  rsis <build | dump-ir | inspect | build-stubs> [args...]
+  rsis <build | dump-ir | inspect | diff | build-stubs> [args...]
 
 Options (makensis-compatible mode):
   /CMDHELP [item] prints out help for 'item', or lists all commands

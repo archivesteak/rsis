@@ -6,7 +6,6 @@ use crate::format::header::{CallbackKind, NSIS_MAX_INST_TYPES};
 use crate::format::opcode::CS_II_MAX;
 use crate::format::section::{SF_SECGRP, SF_SECGRPEND};
 
-use crate::ir::config::TargetArch;
 use crate::ir::error::IrError;
 use crate::ir::instruction::{
     CallTarget, DatablockRef, FunctionRef, InstTypeSetMode, IntCmpWidth, IntFmtMode, IrInstruction,
@@ -20,7 +19,7 @@ impl InstallerIr {
     /// Validate this IR for structural and semantic correctness, returning the first error found.
     ///
     /// Checks:
-    /// - Target architecture / Unicode compatibility (`X64` requires Unicode), compression limits, non-empty `out_file`
+    /// - Target architecture / Unicode compatibility (`X64` / `Arm64` require Unicode), compression limits, non-empty `out_file`
     /// - Language catalog compatibility with ANSI mode (when `unicode = false`)
     /// - PE version info & manifest specs, and `LicenseData::LangString` references
     /// - Variable table uniqueness, built-in collision checks, and `MAX_CODED` limit
@@ -44,6 +43,7 @@ impl InstallerIr {
         self.validate_config(&mut errors);
         self.validate_resources(&mut errors);
         self.validate_variables(&mut errors);
+        self.validate_datablock(&mut errors);
         self.validate_plugins(&mut errors);
         self.validate_program(&self.install, false, &mut errors);
         if let Some(ref uninst) = self.uninstall {
@@ -56,18 +56,22 @@ impl InstallerIr {
         if self.config.out_file.as_os_str().is_empty() {
             errors.push(IrError::EmptyOutFile);
         }
-        if self.config.target_arch == TargetArch::X64 && !self.config.unicode {
+        if self.config.target_arch.is_64bit() && !self.config.unicode {
             errors.push(IrError::AnsiNotSupportedOnArch);
         }
         if self.config.compress_level > 9 {
             errors.push(IrError::InvalidCompressionLevel(self.config.compress_level));
         }
-        let max_dict_mb = match self.config.target_arch {
-            TargetArch::X86 => 128,
-            TargetArch::X64 => 256,
+        let max_dict_mb = if self.config.target_arch.is_64bit() {
+            256
+        } else {
+            128
         };
         if self.config.dict_size_mb == 0 || self.config.dict_size_mb > max_dict_mb {
             errors.push(IrError::InvalidDictSize(self.config.dict_size_mb));
+        }
+        if let Some(0) = self.config.file_buf_size_mb {
+            errors.push(IrError::InvalidFileBufSize(0));
         }
         if !self.config.unicode {
             if let Err(err) = self.languages.validate_for_ansi() {
@@ -119,6 +123,16 @@ impl InstallerIr {
                     name: decl.name.clone(),
                     reason: "duplicate user variable declaration".into(),
                 });
+            }
+        }
+    }
+
+    fn validate_datablock(&self, errors: &mut Vec<IrError>) {
+        for asset in &self.datablock {
+            if let Some(level) = asset.compress_level {
+                if level > 9 {
+                    errors.push(IrError::InvalidCompressionLevel(level));
+                }
             }
         }
     }

@@ -30,15 +30,13 @@ mod tests;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use rsis::format::{CallbackKind, DEL_DIR, FH_FLAGS_SILENT, NSIS_MAX_STRLEN};
-use windows_sys::Win32::Foundation::{CloseHandle, LUID};
+use rsis::format::{CallbackKind, FH_FLAGS_SILENT, NSIS_MAX_STRLEN};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    CopyFileW, DeleteFileW, GetFileAttributesW, GetTempPathW, FILE_ATTRIBUTE_REPARSE_POINT,
-};
+use windows_sys::Win32::Storage::FileSystem::{CopyFileW, DeleteFileW, RemoveDirectoryW};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX,
 };
@@ -53,10 +51,6 @@ use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, OpenProcessToken,
 };
-use windows_sys::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES,
-    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX,
-};
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONSTOP, MB_OK};
 
@@ -67,14 +61,15 @@ use crate::resource_ids::{MSG_ERROR_WRITING_TEMP, MSG_UNINST_INIT_ERROR};
 use crate::state::{ActiveStateGuard, StubState};
 use crate::string_eval::get_nsis_string;
 use crate::tchar::{
-    add_trailing_slash, from_wide, from_wide_ptr, push_u16_hex_upper, to_wide, trim_slash_to_end,
-    validate_filename_str, validpathspec,
+    add_trailing_slash, from_wide, from_wide_ptr, push_u64_hex_upper_fixed, to_wide,
+    trim_slash_to_end, validate_filename_str, validpathspec,
 };
 use crate::ui::ui_doinstall;
 use crate::win32_util::{
     create_normal_directory, create_restricted_directory, file_exists, get_system_proc,
-    init_os_info, is_valid_instpath, move_file_on_reboot, my_create_process, my_delete,
-    my_get_temp_file_name, my_message_box, preload_security_dlls, user_is_admin_grp_member,
+    get_temp_path_secure, harden_dll_search_order, init_os_info, is_valid_instpath,
+    move_file_on_reboot, my_create_process_with_app, my_get_temp_file_name, my_message_box,
+    preload_security_dlls, random_u64, user_is_admin_grp_member,
 };
 
 /// Validates and initializes a candidate temp directory (matching `ValidateTempDir` in `Main.c`).
@@ -88,12 +83,10 @@ fn validate_temp_dir(dir: &mut String) -> Option<String> {
     my_get_temp_file_name(dir)
 }
 
-/// Discovers a writable temp directory (`%TEMP%` -> `%WINDIR%\Temp` -> Low IL `%TEMP%\Low`).
+/// Discovers a writable temp directory (`GetTempPath2W`/`%TEMP%` -> `%WINDIR%\Temp` -> Low IL `%TEMP%\Low`).
 fn resolve_temp_dir() -> Option<String> {
     let mut buf = [0u16; NSIS_MAX_STRLEN];
-    unsafe {
-        GetTempPathW(buf.len() as u32, buf.as_mut_ptr());
-    }
+    get_temp_path_secure(&mut buf);
     let mut temp = from_wide(&buf);
     if let Some(probe_file) = validate_temp_dir(&mut temp) {
         let w = to_wide(&probe_file);
@@ -123,9 +116,7 @@ fn resolve_temp_dir() -> Option<String> {
         return None;
     }
     let mut low_buf = [0u16; NSIS_MAX_STRLEN];
-    unsafe {
-        GetTempPathW((NSIS_MAX_STRLEN - 4) as u32, low_buf.as_mut_ptr());
-    }
+    get_temp_path_secure(&mut low_buf[..NSIS_MAX_STRLEN - 4]);
     let mut low_temp = from_wide(&low_buf);
     low_temp.push_str("Low");
     let k_temp = to_wide("TEMP");
@@ -181,62 +172,57 @@ fn handle_uninstaller_bootstrap(state: &StubState) -> Result<bool, &'static str>
 
     let exe_path = state.exe_path();
     let exe_path_w = to_wide(&exe_path);
+    let mut av_retries = 0u32;
 
-    for tries in 1u16..=u16::MAX {
-        let mut retry = 0u32;
-        loop {
-            let mut sub_temp = String::with_capacity(base_temp.len() + 14);
-            sub_temp.push_str(&base_temp);
-            sub_temp.push_str("~nsu");
-            push_u16_hex_upper(&mut sub_temp, tries);
-            sub_temp.push_str(".tmp");
+    for _ in 0..1024u32 {
+        let mut sub_temp = String::with_capacity(base_temp.len() + 25);
+        sub_temp.push_str(&base_temp);
+        sub_temp.push_str("~nsu");
+        push_u64_hex_upper_fixed(&mut sub_temp, random_u64());
+        sub_temp.push_str(".tmp");
 
-            state.set_temp_dir_var(&sub_temp);
-            let unexe = get_nsis_string(state, str_uninstchild);
-            let unexe_w = to_wide(&unexe);
+        let ec = if admin {
+            create_restricted_directory(&sub_temp)
+        } else {
+            create_normal_directory(&sub_temp)
+        };
 
-            let ec = if admin {
-                create_restricted_directory(&sub_temp)
-            } else {
-                create_normal_directory(&sub_temp)
-            };
-
-            if ec != 0 {
-                // Safe cleanup of stale previous uninstaller (Bug #1296)
-                let attr = unsafe { GetFileAttributesW(unexe_w.as_ptr()) };
-                if (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-                    && unsafe { DeleteFileW(unexe_w.as_ptr()) } != 0
-                {
-                    my_delete(state, &sub_temp, DEL_DIR);
-                    if retry == 0 {
-                        retry += 1;
-                        continue;
-                    }
-                }
-                break; // Try next ~nsuX.tmp number
-            }
-
-            let sub_w = to_wide(&sub_temp);
-            unsafe {
-                SetCurrentDirectoryW(sub_w.as_ptr());
-            }
-            move_file_on_reboot(&sub_temp, None, state);
-
-            if unsafe { CopyFileW(exe_path_w.as_ptr(), unexe_w.as_ptr(), 1) } != 0 {
-                move_file_on_reboot(&unexe, None, state);
-                let unexecmd = get_nsis_string(state, str_uninstcmd);
-                if let Some(h_proc) = my_create_process(&unexecmd) {
-                    unsafe {
-                        CloseHandle(h_proc);
-                    }
-                    return Ok(false);
-                } else if retry == 0 && file_exists(&unexe).is_none() {
-                    retry += 1;
-                    continue;
-                }
+        if ec != 0 {
+            if ec == ERROR_ALREADY_EXISTS {
+                // Retry with a fresh CSPRNG name; NEVER delete pre-existing paths (TOCTOU CVE).
+                continue;
             }
             return Err(MSG_UNINST_INIT_ERROR);
         }
+
+        state.set_temp_dir_var(&sub_temp);
+        let unexe = get_nsis_string(state, str_uninstchild);
+        let unexe_w = to_wide(&unexe);
+        let sub_w = to_wide(&sub_temp);
+
+        if unsafe { CopyFileW(exe_path_w.as_ptr(), unexe_w.as_ptr(), 1) } != 0 {
+            unsafe {
+                SetCurrentDirectoryW(sub_w.as_ptr());
+            }
+            // Queue child EXE deletion BEFORE parent directory removal so reboot cleanup succeeds.
+            move_file_on_reboot(&unexe, None, state);
+            move_file_on_reboot(&sub_temp, None, state);
+            let unexecmd = get_nsis_string(state, str_uninstcmd);
+            if let Some(h_proc) = my_create_process_with_app(Some(&unexe), &unexecmd) {
+                unsafe {
+                    CloseHandle(h_proc);
+                }
+                return Ok(false);
+            } else if av_retries == 0 && file_exists(&unexe).is_none() {
+                av_retries += 1;
+                continue;
+            }
+        } else {
+            unsafe {
+                RemoveDirectoryW(sub_w.as_ptr());
+            }
+        }
+        return Err(MSG_UNINST_INIT_ERROR);
     }
 
     Err(MSG_UNINST_INIT_ERROR)
@@ -305,39 +291,30 @@ fn run_stub() -> u32 {
         SetErrorMode(SEM_NOOPENFILEERRORBOX | SEM_FAILCRITICALERRORS);
     }
 
+    // Harden DLL search order BEFORE init_os_info() or any dynamic DLL loads.
+    let dll_dirs_hardened = harden_dll_search_order();
     let os_info = init_os_info();
-    preload_security_dlls(&os_info);
-
-    // Initialize Common Controls (TreeView, ListView, ProgressBar, Standard classes)
-    unsafe {
-        let icc = INITCOMMONCONTROLSEX {
-            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TREEVIEW_CLASSES
-                | ICC_LISTVIEW_CLASSES
-                | ICC_PROGRESS_CLASS
-                | ICC_STANDARD_CLASSES,
-        };
-        InitCommonControlsEx(&icc);
+    if !dll_dirs_hardened {
+        preload_security_dlls();
     }
 
-    let ole_hr = unsafe { OleInitialize(null()) };
-
-    // Bug #1008632 workaround: warm up special folder IDLs via SHGetFileInfo
-    unsafe {
-        let empty = [0u16; 1];
-        let mut shfi: SHFILEINFOW = zeroed();
-        SHGetFileInfoW(
-            empty.as_ptr(),
-            0,
-            &mut shfi,
-            size_of::<SHFILEINFOW>() as u32,
-            0,
-        );
+    // Bug #1008632 workaround: warm up special folder IDLs via SHGetFileInfo on pre-Vista only.
+    if os_info.wv_maj < 6 {
+        unsafe {
+            let empty = [0u16; 1];
+            let mut shfi: SHFILEINFOW = zeroed();
+            SHGetFileInfoW(
+                empty.as_ptr(),
+                0,
+                &mut shfi,
+                size_of::<SHFILEINFOW>() as u32,
+                0,
+            );
+        }
     }
 
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let mut state = StubState::new(hinstance, os_info);
-    state.set_ole_hr(ole_hr);
 
     // Parse raw Windows command line
     let raw_cmdline = unsafe {
@@ -408,6 +385,7 @@ fn run_stub() -> u32 {
     let state = state;
     let _guard = ActiveStateGuard::install(&state);
 
+    let mut ole_initialized = false;
     if fatal_err.is_none() {
         let should_run_ui = if state.is_uninstaller {
             match handle_uninstaller_bootstrap(&state) {
@@ -422,14 +400,21 @@ fn run_stub() -> u32 {
         };
 
         if should_run_ui {
+            // Defer OleInitialize until after uninstaller self-copy bootstrapper exits.
+            let ole_hr = unsafe { OleInitialize(null()) };
+            state.set_ole_hr(ole_hr);
+            ole_initialized = ole_hr >= 0;
+
             state.with_exec_flags(|ef| ef.errlvl = -1);
             ret = ui_doinstall(&state);
         }
     }
 
     state.cleanup();
-    unsafe {
-        OleUninitialize();
+    if ole_initialized {
+        unsafe {
+            OleUninitialize();
+        }
     }
 
     if let Some(err_msg) = fatal_err {

@@ -8,7 +8,7 @@ use crate::ir::{
 };
 use crate::nsi::error::{NsiError, Result, SourceSpan};
 use crate::nsi::lexer::{parse_hex_bytes, LineParser};
-use crate::nsi::preproc::read_pe_version_info;
+use crate::nsi::preproc::{read_pe_version_info, resolve_path_ci_fallback};
 use crate::nsi::tokens::TokenId;
 
 use super::super::parse_helpers::{
@@ -708,12 +708,13 @@ impl NsiCompiler {
     }
 
     fn handle_get_file_time_local(&mut self, line: &LineParser, span: &SourceSpan) -> Result<()> {
-        let path = self.pp.resolve_path(line.get_str(1));
+        let path = resolve_path_ci_fallback(&self.pp.resolve_path(line.get_str(1)));
         // M1: Unrounded host `FILETIME` on `GetFileTimeLocal` (`fat_round = false`).
-        let ts = file_timestamp_from_path(&path, false).ok_or_else(|| NsiError::FileNotFound {
-            span: span.clone(),
-            path: line.get_str(1).to_string(),
-        })?;
+        let ts = file_timestamp_from_path(&path, false, self.ir.config.source_date_epoch)
+            .ok_or_else(|| NsiError::FileNotFound {
+                span: span.clone(),
+                path: line.get_str(1).to_string(),
+            })?;
         let high_var = self.parse_writable_var(line, 2, span, "GetFileTimeLocal")?;
         let low_var = self.parse_writable_var(line, 3, span, "GetFileTimeLocal")?;
         self.emit_assign_u32_pair(high_var, ts.high, low_var, ts.low);
@@ -738,7 +739,7 @@ impl NsiCompiler {
                 "expected [/ProductVersion] localfile high_out low_out",
             ));
         }
-        let path = self.pp.resolve_path(line.get_str(idx));
+        let path = resolve_path_ci_fallback(&self.pp.resolve_path(line.get_str(idx)));
         let bytes = fs::read(&path).map_err(|_| NsiError::FileNotFound {
             span: span.clone(),
             path: line.get_str(idx).to_string(),

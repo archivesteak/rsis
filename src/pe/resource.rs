@@ -51,6 +51,8 @@ pub const IDD_LICENSE_FSCB: u16 = 109;
 pub const IDD_VERIFY: u16 = 111;
 
 const MAX_RESOURCE_TREE_DEPTH: usize = 16;
+/// Global visited-node budget across `.rsrc` directory scanning to block exponential DAG zip-bombs.
+pub const MAX_RSRC_NODES: usize = 65_536;
 const IMAGE_DEBUG_DIRECTORY_SIZE: usize = 28;
 
 /// Identifies a resource directory entry by either a numeric 16-bit ID or a UTF-16 string name.
@@ -338,7 +340,8 @@ impl ResourceEditor {
             .rva_to_file_offset(rsrc_dd.virtual_address)
             .ok_or(PeError::NoResourceSection)?;
 
-        let root = scan_directory(&pe_data, &headers, rsrc_root_offset, 0, 0)?;
+        let mut visited_nodes = 0usize;
+        let root = scan_directory(&pe_data, &headers, rsrc_root_offset, 0, 0, &mut visited_nodes)?;
 
         Ok(Self {
             pe_data,
@@ -663,6 +666,13 @@ impl ResourceEditor {
         Ok(())
     }
 
+    /// Sets `FileHeader.TimeDateStamp` in the editor's PE headers so subsequent
+    /// [`ResourceEditor::save`] calls emit the specified COFF timestamp.
+    #[inline]
+    pub fn set_time_date_stamp(&mut self, ts: u32) {
+        self.headers.file_header.time_date_stamp = ts;
+    }
+
     /// Updates optional PE header metadata fields (matching NSIS `CEXEBuild::UpdatePEHeader`).
     pub fn set_pe_header_metadata(
         &mut self,
@@ -878,11 +888,18 @@ fn scan_directory(
     rsrc_root_offset: usize,
     dir_rel_offset: usize,
     depth: usize,
+    visited_nodes: &mut usize,
 ) -> Result<ResourceDirectory> {
     if depth > MAX_RESOURCE_TREE_DEPTH {
         return Err(PeError::InvalidResourceSection(
             "resource directory nesting exceeds maximum depth".into(),
         ));
+    }
+    *visited_nodes = visited_nodes.saturating_add(1);
+    if *visited_nodes > MAX_RSRC_NODES {
+        return Err(PeError::InvalidResourceSection(format!(
+            "resource directory tree exceeds maximum node budget ({MAX_RSRC_NODES})"
+        )));
     }
 
     let dir_abs = rsrc_root_offset
@@ -901,12 +918,13 @@ fn scan_directory(
     let num_id = reader.read_u16("IMAGE_RESOURCE_DIRECTORY.NumberOfIdEntries")? as usize;
     let total_entries = num_named + num_id;
 
+    let max_entries_in_buf = reader.remaining() / 8;
     let mut dir = ResourceDirectory {
         characteristics,
         time_date_stamp,
         major_version,
         minor_version,
-        entries: Vec::with_capacity(total_entries),
+        entries: Vec::with_capacity(total_entries.min(max_entries_in_buf).min(MAX_RSRC_NODES)),
     };
 
     for _ in 0..total_entries {
@@ -931,9 +949,22 @@ fn scan_directory(
 
         let node = if (raw_offset & 0x8000_0000) != 0 {
             let sub_rel = (raw_offset & 0x7FFF_FFFF) as usize;
-            let sub_dir = scan_directory(pe_data, headers, rsrc_root_offset, sub_rel, depth + 1)?;
+            let sub_dir = scan_directory(
+                pe_data,
+                headers,
+                rsrc_root_offset,
+                sub_rel,
+                depth + 1,
+                visited_nodes,
+            )?;
             ResourceNode::Directory(sub_dir)
         } else {
+            *visited_nodes = visited_nodes.saturating_add(1);
+            if *visited_nodes > MAX_RSRC_NODES {
+                return Err(PeError::InvalidResourceSection(format!(
+                    "resource directory tree exceeds maximum node budget ({MAX_RSRC_NODES})"
+                )));
+            }
             let data_entry_rel = raw_offset as usize;
             let data_entry_abs =
                 rsrc_root_offset

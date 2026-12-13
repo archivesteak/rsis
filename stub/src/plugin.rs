@@ -8,11 +8,48 @@
 //!   standard C on x64).
 //! - Plug-in exported entry functions and `NsisPluginCallback` use `extern "C"` (`__cdecl`).
 
+use std::ptr::null_mut;
+
 use rsis::format::{ExecFlags, NSIS_MAX_STRLEN};
-use windows_sys::Win32::Foundation::{FreeLibrary, GlobalFree, HGLOBAL, HMODULE, HWND};
+use windows_sys::Win32::Foundation::{
+    FreeLibrary, GetLastError, GlobalFree, ERROR_INVALID_PARAMETER, HGLOBAL, HMODULE, HWND,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LOAD_LIBRARY_SEARCH_USER_DIRS, LOAD_WITH_ALTERED_SEARCH_PATH,
+};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GPTR};
 
-use crate::tchar::{read_tstr_ptr, write_tstr_raw, TChar};
+use crate::tchar::{read_tstr_ptr, skip_root_index, to_wide, write_tstr_raw, TChar};
+
+/// Safely loads a plug-in or registration DLL with search-order hardening.
+///
+/// For absolute paths (`X:\...`, `\\host\share\...`, or `\\?\...`), prefers
+/// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS`,
+/// falling back to `LOAD_WITH_ALTERED_SEARCH_PATH` only on `ERROR_INVALID_PARAMETER`
+/// (pre-KB2533623 Windows) or relative paths.
+pub fn load_dll_safe(dll_path: &str) -> HMODULE {
+    let dll_w = to_wide(dll_path);
+    let is_abs = skip_root_index(dll_path).is_some() || dll_path.starts_with(r"\\?\");
+    unsafe {
+        if is_abs {
+            let h = LoadLibraryExW(
+                dll_w.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32
+                    | LOAD_LIBRARY_SEARCH_USER_DIRS,
+            );
+            if !h.is_null() {
+                return h;
+            }
+            if GetLastError() != ERROR_INVALID_PARAMETER {
+                return null_mut();
+            }
+        }
+        LoadLibraryExW(dll_w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+    }
+}
 
 /// Plug-in callback notification messages (`enum NSPIM` in `api.h`).
 pub const NSPIM_UNLOAD: i32 = 0;
