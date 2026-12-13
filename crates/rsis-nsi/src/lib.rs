@@ -1,1 +1,127 @@
-//! Legacy .nsi / .nsh frontend lowering to rsis-ir.
+//! Safe, idiomatic Rust NSIS (`.nsi` / `.nsh`) frontend compiling into [`rsis_ir::InstallerIr`].
+//!
+//! Faithfully implements NSIS v3.12 lexing (`LineParser`), full preprocessing (`!define`,
+//! `!if`/`!ifdef`/`!else`/`!endif`, `!macro`/`!insertmacro`, `!include`, `!searchparse`,
+//! `!searchreplace`, `!appendmemfile`, built-in predefines, `nsisconf.nsh`), PE plugin export
+//! scanning (`rsis_pe::DllExportReader`), localization (`rsis_lang::NlfFileSource`), and all
+//! NSIS attributes, pages, sections, functions, and script instructions.
+
+#![forbid(unsafe_code)]
+
+pub mod compiler;
+pub mod error;
+pub mod lexer;
+pub mod plugins;
+pub mod preproc;
+pub mod tokens;
+
+use std::path::{Path, PathBuf};
+
+use rsis_ir::{FrontendKind, FrontendOptions, InstallerFrontend, InstallerIr, IrError};
+
+pub use crate::compiler::{CompileResult, NsiCompiler};
+pub use crate::error::{NsiError, NsiWarning, Result, SourceSpan};
+pub use crate::lexer::{CharsetSpec, LineParseError, LineParser};
+pub use crate::plugins::{PluginCommandInfo, PluginRegistry, PluginTarget};
+pub use crate::preproc::{DefineMap, ExitCodeCmp, MacroDef, PackHdrSpec, PostBuildCmd, PreprocState};
+pub use crate::tokens::{lookup_token, Placement, TokenId, TokenSpec};
+
+/// NSIS `.nsi` / `.nsh` frontend implementing [`rsis_ir::InstallerFrontend`].
+///
+/// Contains zero global mutable state; every compilation runs in an isolated [`NsiCompiler`] instance.
+#[derive(Debug, Clone, Default)]
+pub struct NsiFrontend {
+    nsis_dir: Option<PathBuf>,
+    no_config: bool,
+}
+
+impl NsiFrontend {
+    /// Create a new `NsiFrontend` (resolving `NSISDIR` from `FrontendOptions::defines` or `NSISDIR` env var).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create a new `NsiFrontend` pinned to an explicit `${NSISDIR}` installation root
+    /// (used for `Include/`, `Plugins/<target>/`, `Contrib/`, and `nsisconf.nsh`).
+    pub fn with_nsis_dir(nsis_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            nsis_dir: Some(nsis_dir.into()),
+            no_config: false,
+        }
+    }
+
+    /// Disable automatic loading of `${NSISDIR}/nsisconf.nsh` (equivalent to `makensis /NOCONFIG`).
+    pub fn no_config(mut self, disable: bool) -> Self {
+        self.no_config = disable;
+        self
+    }
+
+    /// Return the explicitly configured `${NSISDIR}`, if any.
+    pub fn nsis_dir(&self) -> Option<&Path> {
+        self.nsis_dir.as_deref()
+    }
+
+    fn effective_nsis_dir(&self, options: &FrontendOptions) -> Option<PathBuf> {
+        if let Some(ref d) = self.nsis_dir {
+            return Some(d.clone());
+        }
+        if let Some((_, val)) = options
+            .defines
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("NSISDIR"))
+        {
+            if !val.is_empty() {
+                return Some(PathBuf::from(val));
+            }
+        }
+        std::env::var_os("NSISDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Compile an `.nsi` file on disk and return full diagnostics (`warnings`, `echo_messages`, etc.).
+    pub fn compile_file_detailed(
+        &self,
+        source: &Path,
+        options: &FrontendOptions,
+    ) -> Result<CompileResult> {
+        let nsis_dir = self.effective_nsis_dir(options);
+        NsiCompiler::compile_file(source, nsis_dir, self.no_config, options)
+    }
+
+    /// Compile an in-memory `.nsi` script and return full diagnostics.
+    pub fn compile_str_detailed(
+        &self,
+        content: &str,
+        virtual_name: &str,
+        options: &FrontendOptions,
+    ) -> Result<CompileResult> {
+        let nsis_dir = self.effective_nsis_dir(options);
+        NsiCompiler::compile_str(content, virtual_name, nsis_dir, self.no_config, options)
+    }
+}
+
+impl InstallerFrontend for NsiFrontend {
+    fn kind(&self) -> FrontendKind {
+        FrontendKind::Nsi
+    }
+
+    fn load(
+        &self,
+        source: &Path,
+        options: &FrontendOptions,
+    ) -> std::result::Result<InstallerIr, IrError> {
+        let res = self.compile_file_detailed(source, options)?;
+        Ok(res.ir)
+    }
+
+    fn load_str(
+        &self,
+        content: &str,
+        virtual_name: &str,
+        options: &FrontendOptions,
+    ) -> std::result::Result<InstallerIr, IrError> {
+        let res = self.compile_str_detailed(content, virtual_name, options)?;
+        Ok(res.ir)
+    }
+}
