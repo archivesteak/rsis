@@ -23,7 +23,7 @@ use rsis_format::page::{
     PF_LICENSE_FORCE_SELECTION, PF_LICENSE_NO_FORCE_SELECTION, PF_NEXT_ENABLE, PF_NO_NEXT_FOCUS,
     PF_PAGE_EX, PWP_COMPLETED, PWP_CUSTOM, PWP_INSTFILES, PWP_LICENSE,
 };
-use rsis_format::section::{Section, SF_SECGRP, SF_SECGRPEND};
+use rsis_format::section::{Section, SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED};
 use rsis_format::strings::INST_INSTDIR;
 use rsis_format::ui::{BgFont, CtlColors, CTLCOLORS_SIZE_32, CTLCOLORS_SIZE_64};
 use rsis_ir::{
@@ -850,6 +850,22 @@ pub(crate) fn compile_program(
         } else if (header.flags & CH_FLAGS_NO_CUSTOM) == 0 {
             header.install_types[NSIS_MAX_INST_TYPES] =
                 planner.define_inner_lang_string(NlfStringId::CompCustom)?;
+        }
+    }
+
+    // Set insttype list for RO sections that didn't use SectionIn (`build.cpp:2294-2302`).
+    for sec in &mut sections {
+        if (sec.flags & SF_RO) != 0 && sec.install_types == 0 {
+            sec.install_types = u32::MAX;
+        }
+    }
+
+    // Set selection to first InstType unless `/o` was explicitly used (`build.cpp:2305-2320`).
+    if header.install_types[0] != 0 && sections.iter().all(|s| (s.flags & SF_SELECTED) != 0) {
+        for sec in &mut sections {
+            if (sec.install_types & 1) == 0 {
+                sec.flags &= !SF_SELECTED;
+            }
         }
     }
 

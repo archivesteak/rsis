@@ -8,8 +8,8 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
-tempfile.workspace = true
 walkdir.workspace = true
+sha2.workspace = true
 windows-sys.workspace = true
 rsis-format.workspace = true
 rsis-compress.workspace = true
@@ -18,3 +18,6 @@ rsis-lang.workspace = true
 rsis-ir.workspace = true
 rsis-nsi.workspace = true
 rsis-compiler.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
