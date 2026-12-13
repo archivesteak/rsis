@@ -1,13 +1,15 @@
 # RSIS — Rustsoft Scriptable Install System
 
+> **The modern Windows installer choice conforming to the classic installer aesthetic — while improving everything underneath and making it faster, safer, and easier to build.**
+
 **RSIS** (*Rustsoft Scriptable Install System*) is a clean-room Rust reimplementation of [NSIS](https://nsis.sourceforge.io/) (Nullsoft Scriptable Install System), covering both the installer compiler/toolchain (`rsis`) and the native Windows installer/uninstaller runtime (`stub`).
 
 ### What It Aims to Do
 
-- **Drop-in NSIS v3.12 compatibility**: Compile existing `.nsi` scripts using a `makensis`-compatible CLI, keeping Classic UI and Modern UI 2 dialogs, `.nlf` language files, compression formats (`zlib`, `bzip2`, `lzma`, solid/non-solid), and existing NSIS plug-in DLLs working without rewriting your installer scripts.
-- **Safer, stronger Windows installers by default**: Keep the entire compiler/CLI free of `unsafe` Rust (`#![forbid(unsafe_code)]`) while hardening the compiled Windows stubs against classic installer pitfalls (DLL search-order hijacking, temp-dir race/planting, NTFS junction traversal, unguarded format strings, plus Control Flow Guard, ASLR, and DEP).
-- **Faster, reproducible builds**: Speed up compilation and packing with modern Rust encoders, streaming assembly, and parallel non-solid compression, and produce deterministic outputs via `--reproducible` and `SOURCE_DATE_EPOCH`.
-- **Clean automation beyond legacy `.nsi` syntax**: Build installers directly from structured JSON IR (`InstallerIr`) and JSON language catalogs, or disassemble, inspect, and diff any NSIS/RSIS executable from the command line.
+- **Keep the classic look & drop-in NSIS v3.12 compatibility**: Render the familiar native Win32 Classic UI and Modern UI 2 experience pixel-for-pixel while compiling existing `.nsi` scripts, `.nlf` language files, compression formats (`zlib`, `bzip2`, `lzma`, solid/non-solid), and NSIS plug-in DLLs with zero script rewrites.
+- **Modernize safety & security under the hood**: Keep the entire compiler/CLI free of `unsafe` Rust (`#![forbid(unsafe_code)]`) while hardening compiled stubs against classic Windows installer vulnerabilities (DLL search-order hijacking, temp-dir planting, NTFS junction traversal, unguarded format strings, plus Control Flow Guard, ASLR, and DEP).
+- **Make builds faster & reproducible**: Accelerate packing with modern Rust codecs, streaming assembly, and parallel non-solid compression, and generate byte-deterministic installers via `--reproducible` and `SOURCE_DATE_EPOCH`.
+- **Make tooling easier & more modern**: Offer both a clean subcommand CLI (`build`, `dump-ir`, `inspect`, `diff`, `build-stubs`) and a `makensis`-compatible interface, plus frontend-agnostic JSON IR and JSON language catalogs so CI pipelines don't have to generate raw `.nsi` strings by hand.
 
 ---
 
