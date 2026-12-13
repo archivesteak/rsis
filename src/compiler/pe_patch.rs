@@ -7,19 +7,21 @@
 use crate::format::header::NSIS_MAX_STRLEN;
 use crate::format::overlay::OVERLAY_ALIGNMENT;
 use crate::ir::{
-    CrcCheckMode, InstallerIr, ResourcePatch, ResourcePatchData, ResourcePatchId, UiDialogTarget,
+    AddResourceMode, BrandingTrimMode, CrcCheckMode, InstallerIr, LayoutUnit, ResourcePatch,
+    ResourcePatchData, ResourcePatchId, UiDialogTarget,
 };
 use crate::lang::ResolvedLangTables;
 use crate::pe::{
-    apply_font_to_dialogs, copy_ui_dialogs_with_options, BitmapEditor, DialogTemplate, IconEditor,
-    IconGroup, PeError, ResourceEditor, ResourceId, ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ES_RIGHT,
-    IDB_BITMAP1, IDC_BRANDIMAGE, IDC_DIR, IDC_PROGRESS, IDD_DIR, IDD_INST, IDD_INSTFILES,
+    apply_font_to_dialogs, copy_ui_dialogs_with_options, BitmapEditor, BrandingPosition,
+    DialogTemplate, IconEditor, IconGroup, LongPathAware, PeError, ResourceEditor, ResourceId,
+    ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, ES_CENTER, ES_RIGHT, IDB_BITMAP1,
+    IDC_BRANDIMAGE, IDC_DIR, IDC_PROGRESS, IDC_VERSTR, IDD_DIR, IDD_INST, IDD_INSTFILES,
     IDD_LICENSE, IDD_LICENSE_FSCB, IDD_LICENSE_FSRB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY,
     IDI_ICON2, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA,
     IMAGE_DLLCHARACTERISTICS_NO_SEH, IMAGE_DLLCHARACTERISTICS_NX_COMPAT,
     IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE, NSIS_DEFAULT_LANG, NSIS_VARS_SECTION,
-    RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_VERSION, VS_VERSION_INFO_ID, WS_EX_LEFTSCROLLBAR,
-    WS_EX_RIGHT, WS_EX_RTLREADING,
+    RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_MANIFEST, RT_MANIFEST_ID, RT_VERSION,
+    VS_VERSION_INFO_ID, WS_EX_LEFTSCROLLBAR, WS_EX_RTLREADING,
 };
 
 use crate::compiler::codegen::UsedDialogs;
@@ -55,6 +57,8 @@ pub(crate) struct PePatchResult {
     pub inst_icon: Option<IconGroup>,
     /// Uninstaller icon group reserved alongside `inst_icon`, if an uninstaller is being built.
     pub uninst_icon: Option<IconGroup>,
+    /// Non-fatal warnings emitted during PE/dialog patching (e.g., `BrandingText /TRIM*` expansion).
+    pub warnings: Vec<String>,
 }
 
 /// Apply all IR PE resource customizations, dialog transforms, metadata updates, and optional
@@ -74,6 +78,7 @@ pub(crate) fn patch_stub_pe(
 
     let mut editor = ResourceEditor::from_pe_bytes(stub_bytes)?;
     let mut branding_image_id: Option<u16> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     // 1. UI dialog replacements (`ChangeUI all` / `ChangeUI dlg_id`)
     if let Some(ref ui_file) = resources.ui_file {
@@ -135,7 +140,7 @@ pub(crate) fn patch_stub_pe(
         }
     }
 
-    // 2. AddBrandingImage controls on IDD_INST
+    // 2. AddBrandingImage controls on IDD_INST (`script.cpp:2114-2140`)
     if !resources.branding_images.is_empty() {
         if let Some(raw_inst) = editor
             .get_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG)
@@ -143,7 +148,17 @@ pub(crate) fn patch_stub_pe(
         {
             let mut dlg = DialogTemplate::parse(&raw_inst)?;
             for spec in &resources.branding_images {
-                let size_dlu = i16::try_from(spec.size).unwrap_or(i16::MAX);
+                let raw_size = i16::try_from(spec.size).unwrap_or(i16::MAX);
+                let size_dlu = match spec.unit {
+                    LayoutUnit::Pixels => {
+                        let (dlu_x, dlu_y) = dlg.pixels_to_dlg_units(raw_size, raw_size);
+                        match spec.position {
+                            BrandingPosition::Left | BrandingPosition::Right => dlu_x,
+                            BrandingPosition::Top | BrandingPosition::Bottom => dlu_y,
+                        }
+                    }
+                    LayoutUnit::DialogUnits => raw_size,
+                };
                 let pad_dlu = i16::try_from(spec.padding.unwrap_or(2)).unwrap_or(2);
                 dlg.add_branding_image(spec.position, size_dlu, pad_dlu);
             }
@@ -154,6 +169,54 @@ pub(crate) fn patch_stub_pe(
                 dlg.to_bytes_for_target(unicode),
             );
             branding_image_id = Some(IDC_BRANDIMAGE);
+        }
+    }
+
+    // 2b. BrandingText `/TRIMLEFT` | `/TRIMRIGHT` | `/TRIMCENTER` on `IDC_VERSTR` (`script.cpp:2837-2863`)
+    if config.branding_text_trim != BrandingTrimMode::None {
+        if let Some(raw_inst) = editor
+            .get_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG)
+            .map(ToOwned::to_owned)
+        {
+            let mut dlg = DialogTemplate::parse(&raw_inst)?;
+            let branding_str = match config.branding_text.as_deref() {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => format!("Nullsoft Install System {}", ir.languages.branding_version()),
+            };
+            let (text_w_dlu, text_h_dlu) = estimate_string_size_dlu(&dlg, &branding_str);
+            let new_w = text_w_dlu.saturating_add(4);
+            let new_h = text_h_dlu.saturating_add(2);
+            if let Some(item) = dlg.get_item_mut(IDC_VERSTR) {
+                let old_w = item.width;
+                match config.branding_text_trim {
+                    BrandingTrimMode::None => {}
+                    BrandingTrimMode::Left => {
+                        item.x = item.x.saturating_add(old_w.saturating_sub(new_w));
+                        item.width = new_w;
+                        item.height = new_h;
+                    }
+                    BrandingTrimMode::Right => {
+                        item.width = new_w;
+                        item.height = new_h;
+                    }
+                    BrandingTrimMode::Center => {
+                        item.x = item.x.saturating_add((old_w / 2).saturating_sub(new_w / 2));
+                        item.width = new_w;
+                        item.height = new_h;
+                    }
+                }
+                if item.width > old_w {
+                    warnings.push(format!(
+                        "BrandingText: \"{branding_str}\" is too long, trimming has expanded the label"
+                    ));
+                }
+                editor.update_resource(
+                    RT_DIALOG,
+                    IDD_INST,
+                    NSIS_DEFAULT_LANG,
+                    dlg.to_bytes_for_target(unicode),
+                );
+            }
         }
     }
 
@@ -212,7 +275,8 @@ pub(crate) fn patch_stub_pe(
     if !used_dialogs.selcom && resources.check_bitmap.is_none() {
         editor.delete_resource(RT_BITMAP, IDB_BITMAP1, NSIS_DEFAULT_LANG);
     }
-    if config.crc_check == CrcCheckMode::Off {
+    // Keep `IDD_VERIFY` in solid mode (used as "unpacking data" progress dialog even with `CRCCheck off`)
+    if !config.solid && config.crc_check == CrcCheckMode::Off {
         editor.delete_resource(RT_DIALOG, IDD_VERIFY, NSIS_DEFAULT_LANG);
     }
 
@@ -254,11 +318,13 @@ pub(crate) fn patch_stub_pe(
             }
             if needs_rtl {
                 dlg.convert_to_rtl();
-                // Keep directory edit box LTR in RTL dialogs (`lang.cpp:796-805`)
+                // Keep directory edit box LTR in RTL dialogs (`lang.cpp:777-781`)
                 if dlg_id == IDD_DIR {
                     if let Some(dir_ctrl) = dlg.get_item_mut(IDC_DIR) {
-                        dir_ctrl.ex_style &= !(WS_EX_RIGHT | WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR);
-                        dir_ctrl.style &= !ES_RIGHT;
+                        if (dir_ctrl.style & ES_CENTER) == 0 {
+                            dir_ctrl.style ^= ES_RIGHT;
+                        }
+                        dir_ctrl.ex_style &= !(WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR);
                     }
                 }
             }
@@ -299,13 +365,20 @@ pub(crate) fn patch_stub_pe(
         }
     }
 
-    // 8. Manifest (`RT_MANIFEST`, ID `1`)
+    // 8. Manifest (`RT_MANIFEST`, ID `1`) (`build.cpp:2408-2434`)
     let mut manifest_spec = resources.manifest.clone();
-    if config.xp_style {
-        manifest_spec.xp_style = true;
+    manifest_spec.xp_style = config.xp_style || resources.manifest.xp_style;
+    if !unicode && manifest_spec.long_path_aware == LongPathAware::True {
+        return Err(CompileError::InvalidConfig(
+            "ManifestLongPathAware true is incompatible with ANSI installers (requires Unicode)"
+                .to_string(),
+        ));
     }
     let manifest_builder = manifest_spec.to_builder()?;
-    manifest_builder.apply_to_pe_default_lang(&mut editor);
+    if !manifest_builder.apply_to_pe_default_lang(&mut editor) {
+        // When manifest generation is completely disabled, strip any pre-existing stub manifest.
+        editor.delete_resource(RT_MANIFEST, RT_MANIFEST_ID, ALL_LANG_ID);
+    }
 
     // 9. Main Icon, UninstallIcon slot reservation, and ExtraIcons
     let inst_icon: Option<IconGroup> = if let Some(ref ico_path) = resources.icon {
@@ -355,15 +428,33 @@ pub(crate) fn patch_stub_pe(
                 res_name,
                 lang_id,
                 data,
-                overwrite,
+                mode,
             } => {
                 let rt = to_resource_id(res_type);
                 let rn = to_resource_id(res_name);
-                if !overwrite && editor.resource_exists(rt.clone(), rn.clone(), *lang_id).is_some()
-                {
-                    return Err(CompileError::InvalidConfig(format!(
-                        "PE resource ({rt}, {rn}, lang={lang_id}) already exists and overwrite=false"
-                    )));
+                let existing_lang = editor.resource_exists(rt.clone(), rn.clone(), *lang_id);
+                let exists = existing_lang.is_some();
+                let target_lang = if *lang_id == ANY_LANG_ID {
+                    existing_lang.unwrap_or(NSIS_DEFAULT_LANG)
+                } else {
+                    *lang_id
+                };
+                match mode {
+                    AddResourceMode::FailIfExists if exists => {
+                        return Err(CompileError::InvalidConfig(format!(
+                            "PE resource ({rt}, {rn}, lang={target_lang}) already exists"
+                        )));
+                    }
+                    AddResourceMode::ReplaceOnly if !exists => {
+                        return Err(CompileError::Pe(PeError::ResourceNotFound {
+                            res_type: rt.to_string(),
+                            name: rn.to_string(),
+                            lang: target_lang,
+                        }));
+                    }
+                    AddResourceMode::FailIfExists
+                    | AddResourceMode::ReplaceOnly
+                    | AddResourceMode::Overwrite => {}
                 }
                 let bytes = match data {
                     ResourcePatchData::Bytes(b) => b.clone(),
@@ -371,7 +462,7 @@ pub(crate) fn patch_stub_pe(
                         CompileError::read_file_bytes("PE resource patch file", p)?
                     }
                 };
-                editor.update_resource(rt, rn, *lang_id, bytes);
+                editor.update_resource(rt, rn, target_lang, bytes);
             }
             ResourcePatch::Remove {
                 res_type,
@@ -464,7 +555,49 @@ pub(crate) fn patch_stub_pe(
         resized_ndata,
         inst_icon,
         uninst_icon,
+        warnings,
     })
+}
+
+/// Deterministic cross-platform estimate of `CDialogTemplate::GetStringSize` in Win32 dialog
+/// units (`DLUs`), scaling from MS Shell Dlg 8pt glyph metrics through `pixels_to_dlg_units`.
+fn estimate_string_size_dlu(dlg: &DialogTemplate, text: &str) -> (i16, i16) {
+    let font_pt = if dlg.font_size > 0 {
+        dlg.font_size as f64
+    } else {
+        8.0
+    };
+    let scale = font_pt / 8.0;
+
+    let mut max_line_px: f64 = 0.0;
+    let mut line_count: usize = 0;
+
+    for line in text.split('\n') {
+        line_count += 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut line_px: f64 = 0.0;
+        for ch in line.chars() {
+            let base_px = match ch {
+                'i' | 'l' | 'I' | '1' | '.' | ',' | '!' | ':' | ';' | '|' | '\'' | '`' | ' '
+                | 't' | 'f' | 'j' | 'r' | '(' | ')' | '[' | ']' => 3.0,
+                'W' | 'M' | 'm' | 'w' | '@' | '%' => 8.0,
+                c if c.is_ascii_uppercase() => 6.0,
+                c if c.is_ascii() => 5.0,
+                c if (c as u32) >= 0x1100 => 11.0,
+                _ => 6.0,
+            };
+            line_px += base_px * scale;
+        }
+        if line_px > max_line_px {
+            max_line_px = line_px;
+        }
+    }
+    let lines = line_count.max(1) as f64;
+    let px_w = max_line_px.round().clamp(0.0, i16::MAX as f64) as i16;
+    let px_h = (lines * 13.0 * scale)
+        .round()
+        .clamp(0.0, i16::MAX as f64) as i16;
+    dlg.pixels_to_dlg_units(px_w, px_h)
 }
 
 fn to_resource_id(id: &ResourcePatchId) -> ResourceId {

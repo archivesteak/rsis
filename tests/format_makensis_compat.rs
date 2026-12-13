@@ -240,6 +240,16 @@ SectionEnd
     assert_eq!(bg_font.height, 24);
     assert_eq!(bg_font.weight, FW_BOLD);
     assert_eq!(bg_font.face_name, "Times New Roman");
+
+    // Cross-check shared ParsedHeaderBlocks against real makensis.exe Unicode BGGradient output
+    // (where NB_CTLCOLORS.num == 0 && NB_CTLCOLORS.offset == NB_BGFONT.offset).
+    let parsed = ParsedHeaderBlocks::parse(raw_hdr, false, true).unwrap();
+    assert_eq!(parsed.pages, pages);
+    assert_eq!(parsed.sections, vec![sec]);
+    assert_eq!(parsed.entries, entries);
+    assert_eq!(parsed.lang_tables, vec![lt]);
+    assert!(parsed.ctl_colors.is_empty());
+    assert_eq!(parsed.bg_font, Some(bg_font));
 }
 
 #[test]
@@ -319,6 +329,12 @@ SectionEnd
     assert_eq!(bg_font.height, 18);
     assert_eq!(bg_font.weight, FW_NORMAL);
     assert_eq!(bg_font.face_name, "Arial");
+
+    // Cross-check shared ParsedHeaderBlocks on ANSI BGGradient output.
+    let parsed = ParsedHeaderBlocks::parse(raw_hdr, false, false).unwrap();
+    assert!(parsed.ctl_colors.is_empty());
+    assert_eq!(parsed.bg_font, Some(bg_font));
+    assert_eq!(parsed.sections, vec![sec]);
 }
 
 #[test]
@@ -370,6 +386,11 @@ SectionEnd
     assert_eq!(cc.bkb, 0);
     assert_eq!(cc.bkmode, OPAQUE);
     assert_eq!(cc.flags, CC_TEXT | CC_BK | CC_BKB);
+
+    // Cross-check ParsedHeaderBlocks infers CtlColors when makensis leaves NB_CTLCOLORS.num == 0.
+    let parsed = ParsedHeaderBlocks::parse(raw_hdr, false, true).unwrap();
+    assert_eq!(parsed.ctl_colors, vec![cc]);
+    assert_eq!(parsed.bg_font, None);
 
     // 2. CRCCheck off -> FH_FLAGS_NO_CRC, no trailing CRC32.
     let nsi2 = dir.path().join("nocrc.nsi");

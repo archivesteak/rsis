@@ -15,16 +15,18 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rsis::pe::{IDCANCEL, IDC_BACK, IDC_CHILDRECT, IDC_EDIT1, IDC_INTROTEXT, IDC_TREE1, IDOK};
+use rsis::pe::{
+    IDCANCEL, IDC_BACK, IDC_CHILDRECT, IDC_DIR, IDC_EDIT1, IDC_INTROTEXT, IDC_TREE1, IDOK,
+};
 use common::{
     compile_nsi_file_with_rsis, compile_nsi_str_with_rsis, from_wide_nul, nsis_dir, nsis_example,
     ProcessGuard,
 };
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetDlgCtrlID, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE, WM_COMMAND,
 };
 
 const GUI_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,11 +96,15 @@ fn collect_child_control_ids(parent: HWND) -> BTreeSet<i32> {
     ids
 }
 
-fn poll_for_installer_dialog(
+fn poll_dialog_predicate<F>(
     guard: &mut ProcessGuard,
-    required_inner_ctrl_id: u16,
     timeout: Duration,
-) -> FoundDialog {
+    desc: &str,
+    mut pred: F,
+) -> FoundDialog
+where
+    F: FnMut(&FoundDialog) -> bool,
+{
     let deadline = Instant::now() + timeout;
     let pid = guard.pid();
     let mut last_seen: Option<FoundDialog> = None;
@@ -106,7 +112,7 @@ fn poll_for_installer_dialog(
     loop {
         if let Ok(Some(status)) = guard.try_wait() {
             panic!(
-                "GUI installer (PID {pid}) exited prematurely with {:?} before showing expected dialog (last_seen={last_seen:?})",
+                "GUI installer (PID {pid}) exited prematurely with {:?} while waiting for {desc} (last_seen={last_seen:?})",
                 status.code()
             );
         }
@@ -128,28 +134,35 @@ fn poll_for_installer_dialog(
                 class_name,
                 control_ids,
             };
-            if snapshot
-                .control_ids
-                .contains(&(required_inner_ctrl_id as i32))
-                && !snapshot.title.is_empty()
-            {
+            if pred(&snapshot) {
                 return snapshot;
             }
             last_seen = Some(snapshot);
         }
 
         if Instant::now() >= deadline {
-            if let Some(snap) = last_seen {
-                return snap;
-            }
             panic!(
-                "timed out after {:?} waiting for visible #32770 dialog of PID {pid}",
-                timeout
+                "timed out after {timeout:?} waiting for {desc} on PID {pid} (last_seen={last_seen:?})"
             );
         }
 
         thread::sleep(Duration::from_millis(40));
     }
+}
+
+fn poll_for_installer_dialog(
+    guard: &mut ProcessGuard,
+    required_inner_ctrl_id: u16,
+    timeout: Duration,
+) -> FoundDialog {
+    poll_dialog_predicate(
+        guard,
+        timeout,
+        &format!("visible #32770 dialog with control {required_inner_ctrl_id}"),
+        |snap| {
+            snap.control_ids.contains(&(required_inner_ctrl_id as i32)) && !snap.title.is_empty()
+        },
+    )
 }
 
 fn assert_standard_wizard_controls(label: &str, dlg: &FoundDialog) {
@@ -293,5 +306,193 @@ fn gui_modern_ui_basic_dialog_and_controls_parity() {
     assert!(
         guard.try_wait().expect("try_wait after kill").is_none(),
         "process should already be reaped (status={status:?})"
+    );
+}
+
+#[test]
+fn gui_classic_next_and_back_page_transitions() {
+    let work = TempDir::new().expect("create work tempdir");
+    let exe_path = work.path().join("wizard_nav_gui.exe");
+    fs::write(work.path().join("license.txt"), b"RSIS Interactive Wizard License Text\r\n")
+        .expect("write license.txt");
+
+    let script = r#"
+Name "RSIS Wizard Nav"
+OutFile "ignored.exe"
+RequestExecutionLevel user
+Unicode True
+InstallDir "$TEMP\RsisWizardNav"
+LicenseData "license.txt"
+
+Page license
+Page components
+Page directory
+Page instfiles
+
+Section "Core"
+  Nop
+SectionEnd
+
+Section "Optional"
+  Nop
+SectionEnd
+"#;
+
+    let (_ir, report) =
+        compile_nsi_str_with_rsis(script, "wizard_nav_gui.nsi", work.path(), &exe_path);
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard = ProcessGuard::spawn(&mut cmd).unwrap_or_else(|e| {
+        panic!(
+            "failed to spawn wizard_nav_gui '{}' (stub={}): {e}",
+            exe_path.display(),
+            report.stub_source
+        )
+    });
+
+    // 1. Starts on License page (IDC_EDIT1)
+    let lic_dlg = poll_for_installer_dialog(&mut guard, IDC_EDIT1, GUI_POLL_TIMEOUT);
+    assert!(
+        lic_dlg.title.contains("RSIS Wizard Nav"),
+        "unexpected title '{}'",
+        lic_dlg.title
+    );
+    assert_standard_wizard_controls("classic-license", &lic_dlg);
+
+    // 2. Click Next (IDOK) -> transitions to Components page (IDC_TREE1)
+    unsafe {
+        PostMessageW(lic_dlg.hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+    }
+    let comp_dlg = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "Components page (IDC_TREE1 present, IDC_EDIT1 gone)",
+        |snap| {
+            snap.control_ids.contains(&(IDC_TREE1 as i32))
+                && !snap.control_ids.contains(&(IDC_EDIT1 as i32))
+        },
+    );
+    assert_standard_wizard_controls("classic-components", &comp_dlg);
+
+    // 3. Click Next (IDOK) -> transitions to Directory page (IDC_DIR)
+    unsafe {
+        PostMessageW(comp_dlg.hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+    }
+    let dir_dlg = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "Directory page (IDC_DIR present, IDC_TREE1 gone)",
+        |snap| {
+            snap.control_ids.contains(&(IDC_DIR as i32))
+                && !snap.control_ids.contains(&(IDC_TREE1 as i32))
+        },
+    );
+    assert_standard_wizard_controls("classic-directory", &dir_dlg);
+
+    // 4. Click Back (IDC_BACK) -> transitions back to Components page (IDC_TREE1)
+    unsafe {
+        PostMessageW(dir_dlg.hwnd, WM_COMMAND, IDC_BACK as WPARAM, 0);
+    }
+    let back_dlg = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "Back to Components page (IDC_TREE1 present, IDC_DIR gone)",
+        |snap| {
+            snap.control_ids.contains(&(IDC_TREE1 as i32))
+                && !snap.control_ids.contains(&(IDC_DIR as i32))
+        },
+    );
+    assert_standard_wizard_controls("classic-back-components", &back_dlg);
+
+    // 5. Send WM_CLOSE and assert clean user-cancel exit
+    unsafe {
+        PostMessageW(back_dlg.hwnd, WM_CLOSE, 0, 0);
+    }
+    let exit_status = guard
+        .wait_timeout(CLOSE_TIMEOUT)
+        .expect("wait after WM_CLOSE")
+        .unwrap_or_else(|| {
+            panic!("classic wizard GUI did not exit within {CLOSE_TIMEOUT:?} after WM_CLOSE")
+        });
+    let code = exit_status.code().unwrap_or(-1);
+    assert!(
+        code == 0 || code == 1,
+        "unexpected exit code {code} after WM_CLOSE on classic wizard GUI"
+    );
+}
+
+#[test]
+fn gui_modern_ui_welcome_finish_nsdialogs_live() {
+    let work = TempDir::new().expect("create work tempdir");
+    let exe_path = work.path().join("mui_welcome_finish_gui.exe");
+
+    // Modern UI\WelcomeFinish.nsi uses `MUI2.nsh` + live `nsDialogs.dll` for MUI_PAGE_WELCOME
+    // and already sets `RequestExecutionLevel user`.
+    let script = nsis_example(r"Modern UI\WelcomeFinish.nsi");
+    let (_ir, report) = compile_nsi_file_with_rsis(&script, &exe_path);
+
+    let mut cmd = Command::new(&exe_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard = ProcessGuard::spawn(&mut cmd).unwrap_or_else(|e| {
+        panic!(
+            "failed to spawn Modern UI WelcomeFinish GUI '{}' (stub={}): {e}",
+            exe_path.display(),
+            report.stub_source
+        )
+    });
+
+    // 1. Page 0 is MUI_PAGE_WELCOME (custom `nsDialogs.dll` page -> dynamically created control IDs >= 1200)
+    let welcome_dlg = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "Modern UI Welcome page via nsDialogs.dll (control ID >= 1200)",
+        |snap| {
+            snap.title.contains("Modern UI Test")
+                && snap.control_ids.contains(&(IDOK as i32))
+                && snap.control_ids.contains(&(IDC_CHILDRECT as i32))
+                && snap.control_ids.iter().any(|&id| id >= 1200)
+        },
+    );
+    assert_standard_wizard_controls("MUI2 Welcome (nsDialogs)", &welcome_dlg);
+
+    // 2. Advance from nsDialogs Welcome page -> MUI_PAGE_LICENSE (IDC_EDIT1) via IDOK
+    unsafe {
+        PostMessageW(welcome_dlg.hwnd, WM_COMMAND, IDOK as WPARAM, 0);
+    }
+    let lic_dlg = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "MUI2 License page after nsDialogs Welcome (IDC_EDIT1)",
+        |snap| snap.control_ids.contains(&(IDC_EDIT1 as i32)),
+    );
+    assert_standard_wizard_controls("MUI2 License after Welcome", &lic_dlg);
+
+    // 3. Step back via IDC_BACK -> returns to nsDialogs Welcome page (IDC_EDIT1 gone, ID >= 1200 back)
+    unsafe {
+        PostMessageW(lic_dlg.hwnd, WM_COMMAND, IDC_BACK as WPARAM, 0);
+    }
+    let back_welcome = poll_dialog_predicate(
+        &mut guard,
+        GUI_POLL_TIMEOUT,
+        "MUI2 Back to nsDialogs Welcome page",
+        |snap| {
+            !snap.control_ids.contains(&(IDC_EDIT1 as i32))
+                && snap.control_ids.iter().any(|&id| id >= 1200)
+        },
+    );
+    assert_standard_wizard_controls("MUI2 Back to Welcome", &back_welcome);
+
+    // 4. Cleanly terminate via RAII ProcessGuard (WelcomeFinish defines MUI_ABORTWARNING)
+    let status = guard
+        .kill_and_wait()
+        .expect("ProcessGuard::kill_and_wait should reap WelcomeFinish GUI process");
+    assert!(
+        guard.try_wait().expect("try_wait after kill").is_none(),
+        "WelcomeFinish GUI process should already be reaped (status={status:?})"
     );
 }

@@ -1,4 +1,4 @@
-//! NSIS file decoding, exact `LineParser` port, comment/escape/quote lexer, and numeric parsers.
+//! NSIS file decoding, byte-sliced `LineParser` port, comment/escape/quote lexer, and numeric parsers.
 //!
 //! Faithfully mirrors `ref/nsis/Source/lineparse.cpp` and `ref/nsis/Source/utf.cpp`.
 
@@ -9,12 +9,12 @@ use crate::nsi::error::{NsiError, Result, SourceSpan};
 /// Input/output character encoding specifier matching NSIS `/CHARSET=...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CharsetSpec {
-    /// Auto-detect via BOM (UTF-8 / UTF-16LE / UTF-16BE), valid UTF-8, or Windows-1252 fallback.
+    /// Auto-detect via BOM (UTF-8 / UTF-16LE / UTF-16BE), PEP 263 comment, or Unicode/ACP default.
     #[default]
     Auto,
     /// System ANSI codepage (Windows-1252).
     Acp,
-    /// OEM codepage (IBM866/CP437 fallback -> Windows-1252 when not in `encoding_rs`).
+    /// OEM codepage (Windows-1252 fallback when not in `encoding_rs`).
     Oem,
     /// UTF-8 without requiring a BOM.
     Utf8,
@@ -39,10 +39,10 @@ impl CharsetSpec {
         if s.is_empty() {
             return None;
         }
-        let upper = s.to_ascii_uppercase();
-        let compact: String = upper
+        let compact: String = s
             .chars()
             .filter(|c| *c != '-' && *c != '_')
+            .map(|c| c.to_ascii_uppercase())
             .collect();
         match compact.as_str() {
             "AUTO" => Some(Self::Auto),
@@ -71,6 +71,19 @@ impl CharsetSpec {
                     None
                 }
             }
+        }
+    }
+
+    /// Detect charset from a leading BOM (`EF BB BF`, `FF FE`, `FE FF`).
+    pub fn detect_bom(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            Some(Self::Utf8)
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            Some(Self::Utf16Le)
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            Some(Self::Utf16Be)
+        } else {
+            None
         }
     }
 
@@ -133,7 +146,8 @@ fn encoding_for_cp(cp: u32) -> Option<&'static Encoding> {
     }
 }
 
-/// Detect a PEP 263 `# coding: <charset>` comment in the first two ASCII lines.
+/// Detect a PEP 263 `# coding: <charset>` comment in the first two lines using lossy ASCII scanning
+/// (so non-UTF-8 bytes elsewhere on the line do not hide the ASCII coding directive).
 fn detect_pep263_charset(raw: &[u8]) -> Option<CharsetSpec> {
     let mut lines_checked = 0;
     let mut i = 0;
@@ -151,10 +165,8 @@ fn detect_pep263_charset(raw: &[u8]) -> Option<CharsetSpec> {
         }
         lines_checked += 1;
 
-        let trimmed = match std::str::from_utf8(line) {
-            Ok(s) => s.trim_start_matches([' ', '\t']),
-            Err(_) => continue,
-        };
+        let lossy = String::from_utf8_lossy(line);
+        let trimmed = lossy.trim_start_matches([' ', '\t']);
         if !(trimmed.starts_with('#') || trimmed.starts_with(';')) {
             continue;
         }
@@ -177,26 +189,34 @@ fn detect_pep263_charset(raw: &[u8]) -> Option<CharsetSpec> {
     None
 }
 
-/// Decode raw script or text bytes into UTF-8 using BOM detection, explicit `charset`,
-/// PEP 263 magic comments, UTF-8 validation, or CP1252 fallback.
+/// Decode raw script or text bytes into UTF-8 (defaulting `CharsetSpec::Auto` to Unicode mode).
 pub fn decode_bytes(bytes: &[u8], charset: CharsetSpec, span: &SourceSpan) -> Result<String> {
-    // BOM takes precedence in Auto mode (and strips matching BOM in explicit modes)
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let text = std::str::from_utf8(&bytes[3..]).map_err(|e| NsiError::Encoding {
-            span: span.clone(),
-            message: format!("invalid UTF-8 after BOM: {e}"),
-        })?;
-        return Ok(text.to_string());
-    }
-    if bytes.starts_with(&[0xFF, 0xFE])
-        && matches!(charset, CharsetSpec::Auto | CharsetSpec::Utf16Le | CharsetSpec::Utf16LeBom)
-    {
-        return decode_utf16le(&bytes[2..], span);
-    }
-    if bytes.starts_with(&[0xFE, 0xFF])
-        && matches!(charset, CharsetSpec::Auto | CharsetSpec::Utf16Be | CharsetSpec::Utf16BeBom)
-    {
-        return decode_utf16be(&bytes[2..], span);
+    decode_bytes_with_default(bytes, charset, true, span)
+}
+
+/// Decode raw script or text bytes into UTF-8, respecting BOM detection vs explicit `/CHARSET=`,
+/// PEP 263 comments, and `unicode_default` (`true` -> UTF-8 with CP1252 fallback, `false` -> ACP).
+pub fn decode_bytes_with_default(
+    bytes: &[u8],
+    charset: CharsetSpec,
+    unicode_default: bool,
+    span: &SourceSpan,
+) -> Result<String> {
+    // In Auto mode, BOM takes precedence over PEP 263 and fallback heuristics.
+    if charset == CharsetSpec::Auto {
+        if let Some(body) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            let text = std::str::from_utf8(body).map_err(|e| NsiError::Encoding {
+                span: span.clone(),
+                message: format!("invalid UTF-8 after BOM: {e}"),
+            })?;
+            return Ok(text.to_string());
+        }
+        if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            return decode_utf16le(body, span);
+        }
+        if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            return decode_utf16be(body, span);
+        }
     }
 
     let effective = if charset == CharsetSpec::Auto {
@@ -207,8 +227,13 @@ pub fn decode_bytes(bytes: &[u8], charset: CharsetSpec, span: &SourceSpan) -> Re
 
     match effective {
         CharsetSpec::Auto => {
-            if let Ok(s) = std::str::from_utf8(bytes) {
-                Ok(s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string())
+            if unicode_default {
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    Ok(s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string())
+                } else {
+                    let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
+                    Ok(decoded.into_owned())
+                }
             } else {
                 let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
                 Ok(decoded.into_owned())
@@ -305,15 +330,6 @@ pub fn split_physical_lines(content: &str) -> Vec<&str> {
     lines
 }
 
-/// Check whether a physical line ends with a trailing `\` line continuation (after stripping trailing
-/// ASCII spaces/tabs/CR/LF, matching `script.cpp:693-702`).
-///
-/// Returns `Some(prefix_without_backslash)` when continued, or `None` otherwise.
-pub fn strip_line_continuation(line: &str) -> Option<&str> {
-    let trimmed = line.trim_end_matches([' ', '\t', '\r', '\n']);
-    trimmed.strip_suffix('\\')
-}
-
 /// Lexer error from `LineParser::parse`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineParseError {
@@ -321,12 +337,13 @@ pub enum LineParseError {
     UnterminatedString,
 }
 
-/// Faithful Rust port of NSIS `LineParser` (`ref/nsis/Source/lineparse.cpp`).
+/// Faithful, byte-sliced Rust port of NSIS `LineParser` (`ref/nsis/Source/lineparse.cpp`).
 #[derive(Debug, Clone)]
 pub struct LineParser {
     in_comment_block: bool,
     in_comment: bool,
     tokens: Vec<String>,
+    quoted: Vec<bool>,
     eat: usize,
 }
 
@@ -337,11 +354,12 @@ impl LineParser {
             in_comment_block,
             in_comment: false,
             tokens: Vec::new(),
+            quoted: Vec::new(),
             eat: 0,
         }
     }
 
-    /// Parse `line` into tokens.
+    /// Parse `line` into tokens without intermediate `Vec<char>` allocation.
     ///
     /// When `ignore_escaping` is `true` (used by NSIS for `!define` and `!insertmacro`),
     /// `$\"`, `$\'`, and `$\`` do not terminate quotes AND preserve their `$\` prefix in the token.
@@ -352,99 +370,106 @@ impl LineParser {
         ignore_escaping: bool,
     ) -> std::result::Result<(), LineParseError> {
         self.tokens.clear();
+        self.quoted.clear();
         self.eat = 0;
         self.in_comment = false;
 
-        let chars: Vec<char> = line.chars().collect();
-        let len = chars.len();
+        let bytes = line.as_bytes();
+        let len = bytes.len();
         let mut i = 0;
 
-        while i < len && matches!(chars[i], ' ' | '\t') {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
             i += 1;
         }
 
         while i < len {
             if self.in_comment_block {
                 while i < len {
-                    if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
+                    if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
                         self.in_comment_block = false;
                         i += 2;
-                        while i < len && matches!(chars[i], ' ' | '\t') {
+                        while i < len && matches!(bytes[i], b' ' | b'\t') {
                             i += 1;
                         }
                         break;
                     }
                     i += 1;
                 }
-            } else if chars[i] == ';' || chars[i] == '#' {
+            } else if bytes[i] == b';' || bytes[i] == b'#' {
                 self.in_comment = true;
                 break;
-            } else if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+            } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                 self.in_comment_block = true;
                 i += 2;
             } else {
-                let quote = match chars[i] {
-                    '"' => {
+                let quote = match bytes[i] {
+                    b'"' => {
                         i += 1;
-                        Some('"')
+                        Some(b'"')
                     }
-                    '\'' => {
+                    b'\'' => {
                         i += 1;
-                        Some('\'')
+                        Some(b'\'')
                     }
-                    '`' => {
+                    b'`' => {
                         i += 1;
-                        Some('`')
+                        Some(b'`')
                     }
                     _ => None,
                 };
 
                 let mut tok = String::new();
+                let mut seg_start = i;
+
                 while i < len {
-                    if chars[i] == '$'
+                    if bytes[i] == b'$'
                         && i + 2 < len
-                        && chars[i + 1] == '\\'
-                        && matches!(chars[i + 2], '"' | '\'' | '`')
+                        && bytes[i + 1] == b'\\'
+                        && matches!(bytes[i + 2], b'"' | b'\'' | b'`')
                     {
                         if ignore_escaping {
-                            tok.push('$');
-                            tok.push('\\');
-                            tok.push(chars[i + 2]);
+                            // Keep `$\"` verbatim in the current slice segment.
+                            i += 3;
                         } else {
-                            tok.push(chars[i + 2]);
+                            tok.push_str(&line[seg_start..i]);
+                            tok.push(bytes[i + 2] as char);
+                            i += 3;
+                            seg_start = i;
                         }
-                        i += 3;
                         continue;
                     }
 
                     if let Some(q) = quote {
-                        if chars[i] == q {
+                        if bytes[i] == q {
                             break;
                         }
                     } else {
-                        if matches!(chars[i], ' ' | '\t' | ';' | '#') {
+                        if matches!(bytes[i], b' ' | b'\t' | b';' | b'#') {
                             break;
                         }
-                        if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
+                        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
                             break;
                         }
                     }
 
-                    tok.push(chars[i]);
                     i += 1;
                 }
+
+                tok.push_str(&line[seg_start..i]);
 
                 if quote.is_some() {
                     if i < len {
                         i += 1;
                     } else {
                         self.tokens.clear();
+                        self.quoted.clear();
                         return Err(LineParseError::UnterminatedString);
                     }
                 }
 
                 self.tokens.push(tok);
-                while i < len && matches!(chars[i], ' ' | '\t') {
+                self.quoted.push(quote.is_some());
+                while i < len && matches!(bytes[i], b' ' | b'\t') {
                     i += 1;
                 }
             }
@@ -485,6 +510,12 @@ impl LineParser {
         &self.tokens[self.eat..]
     }
 
+    /// Returns `true` if token at relative index `idx` was quoted (`"..."`, `'...'`, or `` `...` ``).
+    #[inline]
+    pub fn is_quoted(&self, idx: usize) -> bool {
+        self.quoted.get(self.eat + idx).copied().unwrap_or(false)
+    }
+
     /// Get token string at relative index `idx` (or `""` if out of bounds, matching `gettoken_str`).
     #[inline]
     pub fn get_str(&self, idx: usize) -> &str {
@@ -500,9 +531,7 @@ impl LineParser {
         if tok.is_empty() {
             return None;
         }
-        variants
-            .iter()
-            .position(|v| tok.eq_ignore_ascii_case(v))
+        variants.iter().position(|v| tok.eq_ignore_ascii_case(v))
     }
 
     /// Parse token `idx` as a 32-bit NSIS integer (`gettoken_int`).
@@ -777,60 +806,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-/// Unescape standalone NSIS escape sequences (`$\r`, `$\n`, `$\t`, `$\"`, `$\'`, `$\``, `$$`).
-pub fn unescape_nsis_escapes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' {
-            if i + 1 < chars.len() && chars[i + 1] == '$' {
-                out.push('$');
-                i += 2;
-                continue;
-            }
-            if i + 2 < chars.len() && chars[i + 1] == '\\' {
-                match chars[i + 2] {
-                    'r' => {
-                        out.push('\r');
-                        i += 3;
-                        continue;
-                    }
-                    'n' => {
-                        out.push('\n');
-                        i += 3;
-                        continue;
-                    }
-                    't' => {
-                        out.push('\t');
-                        i += 3;
-                        continue;
-                    }
-                    '"' => {
-                        out.push('"');
-                        i += 3;
-                        continue;
-                    }
-                    '\'' => {
-                        out.push('\'');
-                        i += 3;
-                        continue;
-                    }
-                    '`' => {
-                        out.push('`');
-                        i += 3;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
 }
 
 /// Parse an NSIS 24-bit RGB hex color (`RRGGBB`, e.g. `FFFFFF`, `00FF00`) into Win32 `COLORREF`

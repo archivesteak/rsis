@@ -5,32 +5,38 @@
 //! - Streaming CRC32 verification with `IDD_VERIFY` progress dialog (when UI active & not silent)
 //! - Single-codec feature builds (`zlib`, `bzip2`, `lzma`, `solid`) AND `all-codecs` auto-detection
 //! - Both non-solid (`_dodecomp` random-access chunk extraction) and solid (`__ensuredata` incremental
-//!   temp-file or memory streaming) datablock extraction
-//! - Exact 32-bit (`COMMON_HEADER_SIZE`, `CTLCOLORS_SIZE_32`) and 64-bit (`COMMON_HEADER_SIZE_64`,
-//!   `CTLCOLORS_SIZE_64`) block parsing
+//!   temp-file or memory streaming with `IDD_VERIFY` unpacking dialog) datablock extraction
+//! - Shared checked `rsis::format::ParsedHeaderBlocks` parser for 32-bit and 64-bit targets
 
-use std::fmt;
-use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::io::{self, Read};
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use std::ptr::null;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
-use rsis::compress::{
-    decompress_raw, parse_chunk_header, ChunkHeader, CompressionMethod, NsisDecoder,
-    COMPRESSED_FLAG,
-};
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use rsis::compress::COMPRESSED_FLAG;
+#[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
+use rsis::compress::{parse_chunk_header, ChunkHeader};
+use rsis::compress::{CompressionMethod, NsisDecoder};
+pub use rsis::format::ParsedHeaderBlocks;
 use rsis::format::{
-    nsis_crc32, BgFont, BlockKind, CommonHeader, CtlColors, Entry, FirstHeader, LangTable, Page,
-    Section, COMMON_HEADER_SIZE, COMMON_HEADER_SIZE_64, CRC32_TRAILER_SIZE, CRC_SKIP_PREFIX_BYTES,
-    CTLCOLORS_SIZE_32, CTLCOLORS_SIZE_64, ENTRY_SIZE, FH_FLAGS_FORCE_CRC, FH_FLAGS_NO_CRC,
-    FH_FLAGS_SILENT, FIRST_HEADER_SIZE, LANG_TABLE_HEADER_SIZE, OVERLAY_ALIGNMENT, PAGE_SIZE,
+    nsis_crc32, FirstHeader, CRC32_TRAILER_SIZE, CRC_SKIP_PREFIX_BYTES, FH_FLAGS_FORCE_CRC,
+    FH_FLAGS_NO_CRC, FH_FLAGS_SILENT, FIRST_HEADER_SIZE, OVERLAY_ALIGNMENT,
 };
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+    CloseHandle, GetLastError, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE, HMODULE, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+};
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, FILE_END, FILE_FLAG_DELETE_ON_CLOSE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, OPEN_EXISTING,
+    GetFileSizeEx, ReadFile, SetFilePointerEx, FILE_BEGIN, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::Sleep;
@@ -39,56 +45,50 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SW_SHOW, WM_INITDIALOG, WM_TIMER,
 };
 
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use crate::resource_ids::MSG_ERROR_WRITING_TEMP;
 use crate::resource_ids::{
-    IDC_STR, IDD_VERIFY, MSG_CANT_OPEN_SELF, MSG_ERROR_WRITING_TEMP, MSG_INVALID_CRC,
-    MSG_UNPACKING_FMT, MSG_VERIFYING_FMT,
+    IDC_STR, IDD_VERIFY, MSG_CANT_OPEN_SELF, MSG_INVALID_CRC, MSG_UNPACKING_FMT, MSG_VERIFYING_FMT,
 };
-use crate::tchar::{to_wide, IS_UNICODE};
-use crate::win32_util::{message_loop, my_get_temp_file_name, my_open_file, my_write_file};
+use crate::tchar::{push_u32_dec, to_wide, IS_UNICODE};
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+use crate::win32_util::my_get_temp_file_name;
+use crate::win32_util::{message_loop, my_open_file, my_write_file, Win32Mutex};
 
 /// Errors produced when loading or extracting an NSIS installer payload.
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
 pub enum StubFormatError {
     CannotOpenSelf,
     InvalidCrc,
+    #[cfg(any(feature = "solid", feature = "all-codecs"))]
     ErrorWritingTemp,
-    Decompress(String),
-    Format(rsis::format::FormatError),
-    Io(io::Error),
+    Format,
+    Io,
 }
 
-impl fmt::Display for StubFormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CannotOpenSelf => f.write_str("failed to open installer executable"),
-            Self::InvalidCrc => f.write_str("installer integrity check failed"),
-            Self::ErrorWritingTemp => f.write_str("error writing temporary file"),
-            Self::Decompress(msg) => write!(f, "decompression error: {msg}"),
-            Self::Format(e) => write!(f, "header format error: {e}"),
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for StubFormatError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Format(e) => Some(e),
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
+#[cfg(test)]
+impl std::fmt::Display for StubFormatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CannotOpenSelf => "failed to open installer executable",
+            Self::InvalidCrc => "installer integrity check failed",
+            #[cfg(any(feature = "solid", feature = "all-codecs"))]
+            Self::ErrorWritingTemp => "error writing temporary file",
+            Self::Format => "header format error",
+            Self::Io => "I/O error",
+        })
     }
 }
 
 impl From<rsis::format::FormatError> for StubFormatError {
-    fn from(err: rsis::format::FormatError) -> Self {
-        Self::Format(err)
+    fn from(_: rsis::format::FormatError) -> Self {
+        Self::Format
     }
 }
 
 impl From<io::Error> for StubFormatError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
+    fn from(_: io::Error) -> Self {
+        Self::Io
     }
 }
 
@@ -97,23 +97,11 @@ impl StubFormatError {
     pub fn nsis_message(&self) -> &'static str {
         match self {
             Self::CannotOpenSelf => MSG_CANT_OPEN_SELF,
+            #[cfg(any(feature = "solid", feature = "all-codecs"))]
             Self::ErrorWritingTemp => MSG_ERROR_WRITING_TEMP,
             _ => MSG_INVALID_CRC,
         }
     }
-}
-
-/// All parsed structures from an uncompressed NSIS header buffer.
-#[derive(Debug, Clone)]
-pub struct ParsedHeaderBlocks {
-    pub header: CommonHeader,
-    pub pages: Vec<Page>,
-    pub sections: Vec<Section>,
-    pub entries: Vec<Entry>,
-    pub strings_raw: Vec<u8>,
-    pub lang_tables: Vec<LangTable>,
-    pub ctl_colors: Vec<CtlColors>,
-    pub bg_font: Option<BgFont>,
 }
 
 /// Returns the list of compression codecs compiled into this `stub` binary.
@@ -131,7 +119,7 @@ pub fn enabled_codecs() -> Vec<CompressionMethod> {
     codecs
 }
 
-// Progress state for the modal-less `IDD_VERIFY` dialog (`verProc` in `fileform.c`).
+// Progress state for the modeless `IDD_VERIFY` dialog (`verProc` in `fileform.c`).
 static VER_PERCENT: AtomicU32 = AtomicU32::new(0);
 static VER_UNPACKING: AtomicBool = AtomicBool::new(false);
 
@@ -152,7 +140,10 @@ unsafe extern "system" fn ver_proc(
         } else {
             MSG_VERIFYING_FMT
         };
-        let text = format!("{prefix}{pct}%");
+        let mut text = String::with_capacity(prefix.len() + 4);
+        text.push_str(prefix);
+        push_u32_dec(&mut text, pct);
+        text.push('%');
         let wide = to_wide(&text);
         SetWindowTextW(hwnd_dlg, wide.as_ptr());
         SetDlgItemTextW(hwnd_dlg, IDC_STR, wide.as_ptr());
@@ -174,7 +165,7 @@ impl VerifyDialog {
         VER_UNPACKING.store(unpacking, Ordering::Relaxed);
         let now = unsafe { GetTickCount() };
         Self {
-            hwnd: std::ptr::null_mut(),
+            hwnd: null_mut(),
             hinstance,
             show_after_tick: now.wrapping_add(delay_ms),
             enabled,
@@ -197,7 +188,7 @@ impl VerifyDialog {
                     self.hwnd = CreateDialogParamW(
                         self.hinstance,
                         IDD_VERIFY as usize as *const u16,
-                        std::ptr::null_mut(),
+                        null_mut(),
                         Some(ver_proc),
                         0,
                     );
@@ -215,7 +206,7 @@ impl VerifyDialog {
                 KillTimer(self.hwnd, 1);
                 DestroyWindow(self.hwnd);
             }
-            self.hwnd = std::ptr::null_mut();
+            self.hwnd = null_mut();
         }
     }
 }
@@ -226,95 +217,237 @@ impl Drop for VerifyDialog {
     }
 }
 
-/// Backing read+seek source for an installer image (file on disk or in-memory buffer for tests).
-pub enum ImageSource {
-    File(File),
-    #[cfg(test)]
-    Memory(Cursor<Vec<u8>>),
+/// Context passed into datablock reads so solid seeking can show `IDD_VERIFY` ("unpacking data")
+/// when `!silent && !hwnd_parent_visible` (`fileform.c:503-539`).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(feature = "solid", feature = "all-codecs")), allow(dead_code))]
+pub struct SolidVerifyCtx {
+    pub hinstance: HMODULE,
+    pub show_verify_dlg: bool,
 }
+
+impl Default for SolidVerifyCtx {
+    fn default() -> Self {
+        Self {
+            hinstance: null_mut(),
+            show_verify_dlg: false,
+        }
+    }
+}
+
+/// Minimal RAII Win32 file handle wrapper (avoids pulling `std::fs` into slim stubs).
+struct Win32File {
+    handle: HANDLE,
+}
+
+// SAFETY: Win32 file handles are process-wide kernel handles safe to transfer across threads.
+unsafe impl Send for Win32File {}
+
+impl Win32File {
+    fn from_raw(handle: HANDLE) -> Self {
+        Self { handle }
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        let mut size: i64 = 0;
+        if unsafe { GetFileSizeEx(self.handle, &mut size) } == 0 || size < 0 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(size as u64)
+    }
+
+    fn seek_to(&self, offset: u64, method: u32) -> io::Result<()> {
+        let dist = i64::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if unsafe { SetFilePointerEx(self.handle, dist, null_mut(), method) } == 0 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.seek_to(offset, FILE_BEGIN)?;
+        let to_read = buf.len().min(u32::MAX as usize) as u32;
+        let mut read = 0u32;
+        if unsafe { ReadFile(self.handle, buf.as_mut_ptr(), to_read, &mut read, null_mut()) } == 0 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(read as usize)
+    }
+
+    #[cfg(any(feature = "solid", feature = "all-codecs"))]
+    fn append_all(&self, mut data: &[u8]) -> io::Result<()> {
+        self.seek_to(0, FILE_END)?;
+        while !data.is_empty() {
+            let chunk = data.len().min(32768);
+            if !my_write_file(self.handle, &data[..chunk]) {
+                return Err(io::Error::from(io::ErrorKind::Other));
+            }
+            data = &data[chunk..];
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Win32File {
+    fn drop(&mut self) {
+        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+    }
+}
+
+enum ImageBacking {
+    File(Win32Mutex<Win32File>),
+    #[cfg(test)]
+    Memory(Vec<u8>),
+}
+
+/// Cloneable random-access backing source for an installer image (shared self-exe `HANDLE`
+/// or in-memory buffer for tests).
+#[derive(Clone)]
+pub struct ImageSource(Arc<ImageBacking>);
 
 impl ImageSource {
-    pub fn len(&mut self) -> io::Result<u64> {
-        match self {
-            Self::File(f) => f.metadata().map(|m| m.len()),
+    fn from_handle(handle: HANDLE) -> Self {
+        Self(Arc::new(ImageBacking::File(Win32Mutex::new(
+            Win32File::from_raw(handle),
+        ))))
+    }
+
+    #[cfg(test)]
+    pub fn from_memory(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(ImageBacking::Memory(bytes)))
+    }
+
+    #[cfg(all(test, any(feature = "solid", feature = "all-codecs")))]
+    fn is_memory(&self) -> bool {
+        matches!(&*self.0, ImageBacking::Memory(_))
+    }
+
+    pub fn len(&self) -> io::Result<u64> {
+        match &*self.0 {
+            ImageBacking::File(f) => f.lock().len(),
             #[cfg(test)]
-            Self::Memory(c) => Ok(c.get_ref().len() as u64),
+            ImageBacking::Memory(v) => Ok(v.len() as u64),
         }
     }
 
-    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.seek(SeekFrom::Start(offset))?;
-        self.read_exact(buf)
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match &*self.0 {
+            ImageBacking::File(f) => f.lock().read_at(offset, buf),
+            #[cfg(test)]
+            ImageBacking::Memory(v) => {
+                let Ok(off) = usize::try_from(offset) else {
+                    return Ok(0);
+                };
+                if off >= v.len() {
+                    return Ok(0);
+                }
+                let n = (v.len() - off).min(buf.len());
+                buf[..n].copy_from_slice(&v[off..off + n]);
+                Ok(n)
+            }
+        }
     }
 
-    pub fn read_vec_at(&mut self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    pub fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.read_at(offset, buf)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            offset = offset
+                .checked_add(n as u64)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    pub fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        self.read_at(offset, &mut buf)?;
+        self.read_exact_at(offset, &mut buf)?;
         Ok(buf)
     }
-
-    /// Reads bytes `0..len` from the start of the installer image (stub PE for `WriteUninstaller`).
-    pub fn read_prefix(&mut self, len: usize) -> io::Result<Vec<u8>> {
-        self.read_vec_at(0, len)
-    }
 }
 
-impl Read for ImageSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::File(f) => f.read(buf),
-            #[cfg(test)]
-            Self::Memory(c) => c.read(buf),
-        }
-    }
-}
-
-impl Seek for ImageSource {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::File(f) => f.seek(pos),
-            #[cfg(test)]
-            Self::Memory(c) => c.seek(pos),
-        }
-    }
-}
-
-/// Bounded `Read` wrapper reading a fixed slice of an `ImageSource` (used by solid decoder).
+/// Buffered, bounded `Read` wrapper reading a fixed slice `[start..end)` of a shared `ImageSource`.
+///
+/// This is the **sole** concrete `Read` type passed to `NsisDecoder` across the entire `stub`
+/// crate so each enabled codec (`ZlibReader`, `Bzip2Reader`, `LzmaStreamReader`) is monomorphized
+/// exactly once.
 pub struct BoundedSource {
     source: ImageSource,
     pos: u64,
     end: u64,
+    buf: Box<[u8; 4096]>,
+    buf_pos: usize,
+    buf_len: usize,
+    read_counter: Option<Arc<AtomicU64>>,
 }
 
 impl BoundedSource {
-    fn new(mut source: ImageSource, start: u64, end: u64) -> io::Result<Self> {
-        source.seek(SeekFrom::Start(start))?;
-        Ok(Self {
+    fn new(
+        source: ImageSource,
+        start: u64,
+        end: u64,
+        read_counter: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        Self {
             source,
             pos: start,
             end,
-        })
+            buf: Box::new([0u8; 4096]),
+            buf_pos: 0,
+            buf_len: 0,
+            read_counter,
+        }
     }
 }
 
 impl Read for BoundedSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.end {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
             return Ok(0);
         }
-        let max_len = ((self.end - self.pos) as usize).min(buf.len());
-        let n = self.source.read(&mut buf[..max_len])?;
-        self.pos += n as u64;
-        Ok(n)
+        if self.buf_pos == self.buf_len {
+            if self.pos >= self.end {
+                return Ok(0);
+            }
+            let max_len = ((self.end - self.pos) as usize).min(self.buf.len());
+            let n = self.source.read_at(self.pos, &mut self.buf[..max_len])?;
+            if n == 0 {
+                return Ok(0);
+            }
+            self.pos += n as u64;
+            self.buf_pos = 0;
+            self.buf_len = n;
+        }
+        let avail = self.buf_len - self.buf_pos;
+        let to_copy = avail.min(out.len());
+        out[..to_copy].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + to_copy]);
+        self.buf_pos += to_copy;
+        if let Some(ref counter) = self.read_counter {
+            counter.fetch_add(to_copy as u64, Ordering::Relaxed);
+        }
+        Ok(to_copy)
     }
 }
 
 /// Backing cache for incrementally decompressed solid datablock bytes (`dbd_hFile` in `fileform.c`).
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
 enum SolidCache {
-    File(File),
+    File(Win32File),
     Memory(Vec<u8>),
 }
 
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
 impl SolidCache {
     fn new_temp_file(temp_dir: &str) -> Result<Self, StubFormatError> {
         let path = my_get_temp_file_name(temp_dir).ok_or(StubFormatError::ErrorWritingTemp)?;
@@ -324,25 +457,21 @@ impl SolidCache {
                 wide.as_ptr(),
                 GENERIC_READ | GENERIC_WRITE,
                 0,
-                std::ptr::null(),
+                null(),
                 CREATE_ALWAYS,
                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                std::ptr::null_mut(),
+                null_mut(),
             )
         };
         if h == INVALID_HANDLE_VALUE {
             return Err(StubFormatError::ErrorWritingTemp);
         }
-        let file = unsafe { File::from_raw_handle(h as _) };
-        Ok(Self::File(file))
+        Ok(Self::File(Win32File::from_raw(h)))
     }
 
     fn append(&mut self, data: &[u8]) -> io::Result<()> {
         match self {
-            Self::File(f) => {
-                f.seek(SeekFrom::End(0))?;
-                f.write_all(data)
-            }
+            Self::File(f) => f.append_all(data),
             Self::Memory(v) => {
                 v.extend_from_slice(data);
                 Ok(())
@@ -350,17 +479,29 @@ impl SolidCache {
         }
     }
 
-    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_exact_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
         match self {
             Self::File(f) => {
-                f.seek(SeekFrom::Start(offset))?;
-                f.read_exact(buf)
+                while !buf.is_empty() {
+                    let n = f.read_at(offset, buf)?;
+                    if n == 0 {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    offset = offset
+                        .checked_add(n as u64)
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    buf = &mut buf[n..];
+                }
+                Ok(())
             }
             Self::Memory(v) => {
-                let start = offset as usize;
-                let end = start + buf.len();
+                let start = usize::try_from(offset)
+                    .map_err(|_| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+                let end = start
+                    .checked_add(buf.len())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
                 if end > v.len() {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "solid cache EOF"));
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                 }
                 buf.copy_from_slice(&v[start..end]);
                 Ok(())
@@ -369,15 +510,42 @@ impl SolidCache {
     }
 }
 
+/// Unified extraction destination so `read_entry_vec` and `extract_to_handle` share one code path.
+enum ExtractSink {
+    Vec(Vec<u8>),
+    Handle(HANDLE),
+}
+
+impl ExtractSink {
+    fn write_chunk(&mut self, data: &[u8]) -> Result<(), i32> {
+        match self {
+            Self::Vec(v) => {
+                v.extend_from_slice(data);
+                Ok(())
+            }
+            Self::Handle(h) => {
+                for part in data.chunks(32768) {
+                    if !my_write_file(*h, part) {
+                        return Err(-2);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Active datablock decompression mode (non-solid random-access vs solid incremental stream).
 enum DataBlockMode {
+    #[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
     NonSolid {
-        source: ImageSource,
         datablock_start: u64,
         payload_end: u64,
         cursor: u64,
         method: Option<CompressionMethod>,
+        progress_bytes: Arc<AtomicU64>,
     },
+    #[cfg(any(feature = "solid", feature = "all-codecs"))]
     Solid {
         decoder: NsisDecoder<BoundedSource>,
         cache: SolidCache,
@@ -392,6 +560,8 @@ enum DataBlockMode {
 pub struct DataBlockReader {
     /// Byte offset of `FirstHeader` in the exe (`g_filehdrsize`).
     pub file_hdr_size: u32,
+    /// Shared self-exe handle (kept alive in both non-solid and solid modes for `WriteUninstaller`).
+    source: ImageSource,
     mode: DataBlockMode,
 }
 
@@ -400,7 +570,9 @@ impl DataBlockReader {
     #[cfg(test)]
     pub fn compression_method(&self) -> Option<CompressionMethod> {
         match &self.mode {
+            #[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
             DataBlockMode::NonSolid { method, .. } => *method,
+            #[cfg(any(feature = "solid", feature = "all-codecs"))]
             DataBlockMode::Solid { method, .. } => Some(*method),
         }
     }
@@ -408,118 +580,50 @@ impl DataBlockReader {
     /// Returns `true` if the installer uses solid (`NSIS_COMPRESS_WHOLE`) compression.
     #[cfg(test)]
     pub fn is_solid(&self) -> bool {
-        matches!(self.mode, DataBlockMode::Solid { .. })
+        #[cfg(any(feature = "solid", feature = "all-codecs"))]
+        {
+            matches!(self.mode, DataBlockMode::Solid { .. })
+        }
+        #[cfg(not(any(feature = "solid", feature = "all-codecs")))]
+        {
+            false
+        }
     }
 
-    /// Reads stub PE prefix, falling back to `exe_path` for solid mode when needed.
-    pub fn read_stub_pe_prefix_with_path(&mut self, exe_path: &str) -> io::Result<Vec<u8>> {
-        let len = self.file_hdr_size as usize;
-        match &mut self.mode {
-            DataBlockMode::NonSolid { source, .. } => {
-                let saved = source.stream_position().unwrap_or(0);
-                let bytes = source.read_prefix(len)?;
-                let _ = source.seek(SeekFrom::Start(saved));
-                Ok(bytes)
-            }
-            DataBlockMode::Solid { .. } => {
-                let mut f = File::open(exe_path)?;
-                let mut buf = vec![0u8; len];
-                f.read_exact(&mut buf)?;
-                Ok(buf)
-            }
-        }
+    /// Reads the stub PE prefix (`0..file_hdr_size`) directly from the shared self-file handle
+    /// (works identically in non-solid, solid, and in-memory test modes without re-opening).
+    pub fn read_stub_pe_prefix(&self) -> io::Result<Vec<u8>> {
+        self.source.read_vec_at(0, self.file_hdr_size as usize)
     }
 
     /// Decompresses a datablock entry into memory (`GetCompressedDataFromDataBlockToMemory`).
     ///
     /// - `offset >= 0`: seeks to datablock-relative `offset`.
     /// - `offset < 0`: reads from current datablock cursor (used after `unicon_data` in `WriteUninstaller`).
-    /// - Returns `Ok(bytes_written)` (capped at `out_buf.len()`) or negative NSIS error code (`-3` EOF/read, `-4` decompression).
-    pub fn extract_to_memory(&mut self, offset: i32, out_buf: &mut [u8]) -> Result<usize, i32> {
-        let data = self.read_entry_vec(offset)?;
+    /// - Returns `Ok(bytes_written)` (capped at `out_buf.len()`) or negative NSIS error code.
+    pub fn extract_to_memory(
+        &mut self,
+        offset: i32,
+        out_buf: &mut [u8],
+        verify: SolidVerifyCtx,
+    ) -> Result<usize, i32> {
+        let data = self.read_entry_vec(offset, verify)?;
         let copy_len = data.len().min(out_buf.len());
         out_buf[..copy_len].copy_from_slice(&data[..copy_len]);
         Ok(copy_len)
     }
 
     /// Decompresses a datablock entry into a `Vec<u8>`.
-    pub fn read_entry_vec(&mut self, offset: i32) -> Result<Vec<u8>, i32> {
-        match &mut self.mode {
-            DataBlockMode::NonSolid {
-                source,
-                datablock_start,
-                payload_end,
-                cursor,
-                method,
-            } => {
-                let abs_off = if offset >= 0 {
-                    *datablock_start + (offset as u64)
-                } else {
-                    *cursor
-                };
-                if abs_off + 4 > *payload_end {
-                    return Err(-3);
-                }
-                let mut prefix_bytes = [0u8; 4];
-                source.read_at(abs_off, &mut prefix_bytes).map_err(|_| -3)?;
-                let ch = ChunkHeader::from_u32(u32::from_le_bytes(prefix_bytes));
-                let data_start = abs_off + 4;
-                let data_end = data_start.saturating_add(ch.len as u64);
-                if data_end > *payload_end {
-                    return Err(-3);
-                }
-                let raw = source
-                    .read_vec_at(data_start, ch.len as usize)
-                    .map_err(|_| -3)?;
-                *cursor = data_end;
-
-                if !ch.compressed {
-                    return Ok(raw);
-                }
-
-                if let Some(m) = *method {
-                    return decompress_raw(&raw, m).map_err(|_| -4);
-                }
-
-                // Auto-detect codec on first compressed datablock chunk (when header was uncompressed).
-                for cand in enabled_codecs() {
-                    if cand == CompressionMethod::None {
-                        continue;
-                    }
-                    if let Ok(decoded) = decompress_raw(&raw, cand) {
-                        *method = Some(cand);
-                        return Ok(decoded);
-                    }
-                }
-                Err(-4)
-            }
-            DataBlockMode::Solid {
-                decoder,
-                cache,
-                dbd_size,
-                dbd_pos,
-                ..
-            } => {
-                if offset >= 0 {
-                    *dbd_pos = offset as u64;
-                }
-                ensure_solid_data(decoder, cache, dbd_size, *dbd_pos + 4)?;
-                let mut len_bytes = [0u8; 4];
-                cache
-                    .read_exact_at(*dbd_pos, &mut len_bytes)
-                    .map_err(|_| -3)?;
-                *dbd_pos += 4;
-                let raw_len = u32::from_le_bytes(len_bytes);
-                if (raw_len & COMPRESSED_FLAG) != 0 {
-                    return Err(-4);
-                }
-                let entry_len = raw_len as u64;
-                ensure_solid_data(decoder, cache, dbd_size, *dbd_pos + entry_len)?;
-                let mut out = vec![0u8; entry_len as usize];
-                cache.read_exact_at(*dbd_pos, &mut out).map_err(|_| -3)?;
-                *dbd_pos += entry_len;
-                Ok(out)
-            }
+    pub fn read_entry_vec(
+        &mut self,
+        offset: i32,
+        verify: SolidVerifyCtx,
+    ) -> Result<Vec<u8>, i32> {
+        let mut sink = ExtractSink::Vec(Vec::new());
+        self.extract_entry(offset, &mut sink, verify, None)?;
+        match sink {
+            ExtractSink::Vec(v) => Ok(v),
+            ExtractSink::Handle(_) => unreachable!(),
         }
     }
 
@@ -527,36 +631,50 @@ impl DataBlockReader {
     /// optionally calling `on_progress(percent)` during large extractions.
     ///
     /// Returns `Ok(bytes_written)` or negative NSIS error code (`-2` write error, `-3` read/EOF, `-4` decompress).
-    pub fn extract_to_handle<F>(
+    pub fn extract_to_handle(
         &mut self,
         offset: i32,
         h_file_out: HANDLE,
-        mut on_progress: F,
-    ) -> Result<usize, i32>
-    where
-        F: FnMut(u32),
-    {
+        verify: SolidVerifyCtx,
+        on_progress: Option<&mut dyn FnMut(u32)>,
+    ) -> Result<usize, i32> {
+        let mut sink = ExtractSink::Handle(h_file_out);
+        self.extract_entry(offset, &mut sink, verify, on_progress)
+    }
+
+    fn extract_entry(
+        &mut self,
+        offset: i32,
+        sink: &mut ExtractSink,
+        verify: SolidVerifyCtx,
+        #[allow(unused_mut)] mut on_progress: Option<&mut dyn FnMut(u32)>,
+    ) -> Result<usize, i32> {
+        #[cfg(not(any(feature = "solid", feature = "all-codecs")))]
+        let _ = verify;
         match &mut self.mode {
+            #[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
             DataBlockMode::NonSolid {
-                source,
                 datablock_start,
                 payload_end,
                 cursor,
                 method,
+                progress_bytes,
             } => {
                 let abs_off = if offset >= 0 {
-                    *datablock_start + (offset as u64)
+                    datablock_start.checked_add(offset as u64).ok_or(-3)?
                 } else {
                     *cursor
                 };
-                if abs_off + 4 > *payload_end {
+                let data_start = abs_off.checked_add(4).ok_or(-3)?;
+                if data_start > *payload_end {
                     return Err(-3);
                 }
                 let mut prefix_bytes = [0u8; 4];
-                source.read_at(abs_off, &mut prefix_bytes).map_err(|_| -3)?;
+                self.source
+                    .read_exact_at(abs_off, &mut prefix_bytes)
+                    .map_err(|_| -3)?;
                 let ch = ChunkHeader::from_u32(u32::from_le_bytes(prefix_bytes));
-                let data_start = abs_off + 4;
-                let data_end = data_start.saturating_add(ch.len as u64);
+                let data_end = data_start.checked_add(ch.len as u64).ok_or(-3)?;
                 if data_end > *payload_end {
                     return Err(-3);
                 }
@@ -564,39 +682,43 @@ impl DataBlockReader {
 
                 if !ch.compressed {
                     let mut left = ch.len as usize;
+                    let mut cur_off = data_start;
                     let mut total = 0usize;
                     let mut buf = [0u8; 32768];
-                    source.seek(SeekFrom::Start(data_start)).map_err(|_| -3)?;
                     while left > 0 {
                         let to_read = left.min(buf.len());
-                        source.read_exact(&mut buf[..to_read]).map_err(|_| -3)?;
-                        if !my_write_file(h_file_out, &buf[..to_read]) {
-                            return Err(-2);
-                        }
+                        self.source
+                            .read_exact_at(cur_off, &mut buf[..to_read])
+                            .map_err(|_| -3)?;
+                        sink.write_chunk(&buf[..to_read])?;
+                        cur_off += to_read as u64;
                         total += to_read;
                         left -= to_read;
                     }
                     return Ok(total);
                 }
 
-                // Determine codec (streaming if known, or probe if unknown).
                 let chosen_method = if let Some(m) = *method {
                     m
                 } else {
-                    let raw = source
-                        .read_vec_at(data_start, ch.len as usize)
-                        .map_err(|_| -3)?;
+                    // Auto-detect codec on first compressed datablock chunk (when header was uncompressed).
                     let mut found = None;
                     for cand in enabled_codecs() {
                         if cand == CompressionMethod::None {
                             continue;
                         }
-                        if let Ok(decoded) = decompress_raw(&raw, cand) {
+                        let bounded =
+                            BoundedSource::new(self.source.clone(), data_start, data_end, None);
+                        let Ok(mut dec) = NsisDecoder::new(bounded, cand) else {
+                            continue;
+                        };
+                        let mut decoded = Vec::new();
+                        if dec.read_to_end(&mut decoded).is_ok() {
                             *method = Some(cand);
-                            if !write_all_handle(h_file_out, &decoded) {
-                                return Err(-2);
+                            sink.write_chunk(&decoded)?;
+                            if let Some(ref mut cb) = on_progress {
+                                cb(100);
                             }
-                            on_progress(100);
                             found = Some(decoded.len());
                             break;
                         }
@@ -604,55 +726,34 @@ impl DataBlockReader {
                     return found.ok_or(-4);
                 };
 
-                // Stream-decompress chunk from `source` to `h_file_out` with periodic progress updates.
-                source.seek(SeekFrom::Start(data_start)).map_err(|_| -3)?;
-                let progress_read = std::cell::Cell::new(0u64);
-                struct TrackedBounded<'a> {
-                    src: &'a mut ImageSource,
-                    remaining: u64,
-                    read_cell: &'a std::cell::Cell<u64>,
-                }
-                impl Read for TrackedBounded<'_> {
-                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                        if self.remaining == 0 {
-                            return Ok(0);
-                        }
-                        let max_n = (self.remaining as usize).min(buf.len());
-                        let n = self.src.read(&mut buf[..max_n])?;
-                        self.remaining -= n as u64;
-                        self.read_cell.set(self.read_cell.get() + n as u64);
-                        Ok(n)
-                    }
-                }
-                let tracked = TrackedBounded {
-                    src: source,
-                    remaining: ch.len as u64,
-                    read_cell: &progress_read,
-                };
-                let mut dec = NsisDecoder::new(tracked, chosen_method).map_err(|_| -4)?;
+                progress_bytes.store(0, Ordering::Relaxed);
+                let counter = on_progress.as_ref().map(|_| progress_bytes.clone());
+                let bounded = BoundedSource::new(self.source.clone(), data_start, data_end, counter);
+                let mut dec = NsisDecoder::new(bounded, chosen_method).map_err(|_| -4)?;
                 let mut out_buf = [0u8; 32768];
                 let total_in = (ch.len as u64).max(1);
                 let mut total_written = 0usize;
                 let mut last_tick = unsafe { GetTickCount() };
                 loop {
                     let n = dec.read(&mut out_buf).map_err(|_| -4)?;
-                    let now = unsafe { GetTickCount() };
-                    let cur_in = progress_read.get();
-                    if now.wrapping_sub(last_tick) > 200 || n == 0 {
-                        let pct = ((cur_in.min(total_in) * 100) / total_in) as u32;
-                        on_progress(pct);
-                        last_tick = now;
+                    if let Some(ref mut cb) = on_progress {
+                        let now = unsafe { GetTickCount() };
+                        if now.wrapping_sub(last_tick) > 200 || n == 0 {
+                            let cur_in = progress_bytes.load(Ordering::Relaxed);
+                            let pct = ((cur_in.min(total_in) * 100) / total_in) as u32;
+                            cb(pct);
+                            last_tick = now;
+                        }
                     }
                     if n == 0 {
                         break;
                     }
-                    if !my_write_file(h_file_out, &out_buf[..n]) {
-                        return Err(-2);
-                    }
+                    sink.write_chunk(&out_buf[..n])?;
                     total_written += n;
                 }
                 Ok(total_written)
             }
+            #[cfg(any(feature = "solid", feature = "all-codecs"))]
             DataBlockMode::Solid {
                 decoder,
                 cache,
@@ -663,26 +764,20 @@ impl DataBlockReader {
                 if offset >= 0 {
                     *dbd_pos = offset as u64;
                 }
-                ensure_solid_data(decoder, cache, dbd_size, *dbd_pos + 4)?;
+                let len_end = dbd_pos.checked_add(4).ok_or(-3)?;
+                ensure_solid_data(decoder, cache, dbd_size, len_end, verify, None)?;
                 let mut len_bytes = [0u8; 4];
                 cache
                     .read_exact_at(*dbd_pos, &mut len_bytes)
                     .map_err(|_| -3)?;
-                *dbd_pos += 4;
+                *dbd_pos = len_end;
                 let raw_len = u32::from_le_bytes(len_bytes);
                 if (raw_len & COMPRESSED_FLAG) != 0 {
                     return Err(-4);
                 }
                 let mut left = raw_len as usize;
-                let target = *dbd_pos + (left as u64);
-                ensure_solid_data_with_progress(
-                    decoder,
-                    cache,
-                    dbd_size,
-                    *dbd_pos,
-                    target,
-                    &mut on_progress,
-                )?;
+                let target = dbd_pos.checked_add(left as u64).ok_or(-3)?;
+                ensure_solid_data(decoder, cache, dbd_size, target, verify, on_progress)?;
 
                 let mut buf = [0u8; 16384];
                 let mut total = 0usize;
@@ -691,9 +786,7 @@ impl DataBlockReader {
                     cache
                         .read_exact_at(*dbd_pos, &mut buf[..chunk])
                         .map_err(|_| -3)?;
-                    if !my_write_file(h_file_out, &buf[..chunk]) {
-                        return Err(-2);
-                    }
+                    sink.write_chunk(&buf[..chunk])?;
                     *dbd_pos += chunk as u64;
                     total += chunk;
                     left -= chunk;
@@ -704,48 +797,22 @@ impl DataBlockReader {
     }
 }
 
-fn write_all_handle(h_file: HANDLE, data: &[u8]) -> bool {
-    const CHUNK: usize = 32768;
-    for part in data.chunks(CHUNK) {
-        if !my_write_file(h_file, part) {
-            return false;
-        }
-    }
-    true
-}
-
+/// Ensures at least `target_size` uncompressed solid datablock bytes are cached (`__ensuredata`),
+/// displaying `IDD_VERIFY` ("unpacking data: X%") when `!silent && !hwnd_parent_visible` or
+/// invoking `on_progress` when the wizard window is active.
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
 fn ensure_solid_data(
     decoder: &mut NsisDecoder<BoundedSource>,
     cache: &mut SolidCache,
     dbd_size: &mut u64,
     target_size: u64,
+    verify: SolidVerifyCtx,
+    mut on_progress: Option<&mut dyn FnMut(u32)>,
 ) -> Result<(), i32> {
     if *dbd_size >= target_size {
         return Ok(());
     }
-    let mut buf = [0u8; 32768];
-    while *dbd_size < target_size {
-        let n = decoder.read(&mut buf).map_err(|_| -3)?;
-        if n == 0 {
-            return Err(-3);
-        }
-        cache.append(&buf[..n]).map_err(|_| -2)?;
-        *dbd_size += n as u64;
-    }
-    Ok(())
-}
-
-fn ensure_solid_data_with_progress<F: FnMut(u32)>(
-    decoder: &mut NsisDecoder<BoundedSource>,
-    cache: &mut SolidCache,
-    dbd_size: &mut u64,
-    dbd_pos: u64,
-    target_size: u64,
-    on_progress: &mut F,
-) -> Result<(), i32> {
-    if *dbd_size >= target_size {
-        return Ok(());
-    }
+    let mut ver_dlg = VerifyDialog::new(verify.hinstance, 500, verify.show_verify_dlg, true);
     let needed = target_size.saturating_sub(*dbd_size).max(1);
     let mut produced = 0u64;
     let mut last_tick = unsafe { GetTickCount() };
@@ -758,14 +825,17 @@ fn ensure_solid_data_with_progress<F: FnMut(u32)>(
         cache.append(&buf[..n]).map_err(|_| -2)?;
         *dbd_size += n as u64;
         produced += n as u64;
-        let now = unsafe { GetTickCount() };
-        if now.wrapping_sub(last_tick) > 200 || *dbd_size >= target_size {
-            let pct = ((produced.min(needed) * 100) / needed) as u32;
-            on_progress(pct);
-            last_tick = now;
+        if verify.show_verify_dlg {
+            ver_dlg.update(produced, needed);
+        } else if let Some(ref mut cb) = on_progress {
+            let now = unsafe { GetTickCount() };
+            if now.wrapping_sub(last_tick) > 200 || *dbd_size >= target_size {
+                let pct = ((produced.min(needed) * 100) / needed) as u32;
+                cb(pct);
+                last_tick = now;
+            }
         }
     }
-    let _ = dbd_pos;
     Ok(())
 }
 
@@ -809,25 +879,19 @@ pub fn load_headers_from_exe(
         return Err(StubFormatError::CannotOpenSelf);
     }
 
-    let file = unsafe { File::from_raw_handle(h_file as _) };
-    let res = load_headers_from_source(
-        ImageSource::File(file),
+    load_headers_from_source(
+        ImageSource::from_handle(h_file),
         cl_flags,
         hinstance,
         Some(temp_dir),
         silent_cmdline,
-    );
-    if res.is_err() {
-        // File drops and closes handle automatically
-        let _ = CloseHandle;
-    }
-    res
+    )
 }
 
 /// Scans `source` for a 512-byte aligned `FirstHeader`, verifies CRC32 (unless disabled or `/NCRC`),
 /// decompresses the header block, parses all 7 header blocks, and prepares `DataBlockReader`.
 pub fn load_headers_from_source(
-    mut source: ImageSource,
+    source: ImageSource,
     mut cl_flags: u32,
     hinstance: HMODULE,
     temp_dir: Option<&str>,
@@ -837,8 +901,6 @@ pub fn load_headers_from_source(
     if total_len < (OVERLAY_ALIGNMENT + FIRST_HEADER_SIZE) as u64 {
         return Err(StubFormatError::InvalidCrc);
     }
-
-    source.seek(SeekFrom::Start(0))?;
 
     let mut ver_dlg = VerifyDialog::new(hinstance, 1000, !silent_cmdline, false);
     let mut crc: u32 = 0;
@@ -857,14 +919,13 @@ pub fn load_headers_from_source(
             OVERLAY_ALIGNMENT as u64
         };
         let mut to_read = left.min(chunk_max) as usize;
-        if source.read_exact(&mut buf[..to_read]).is_err() {
+        if source.read_exact_at(pos, &mut buf[..to_read]).is_err() {
             ver_dlg.close();
             return Err(StubFormatError::InvalidCrc);
         }
 
         if file_hdr_size == 0 {
-            // Check 512-byte boundary (note: offset 0 is never valid in NSIS because
-            // `if (!g_filehdrsize)` sets `g_filehdrsize = m_pos`, so m_pos == 0 would stay 0!)
+            // Check 512-byte boundary (offset 0 is never valid in NSIS).
             if pos >= OVERLAY_ALIGNMENT as u64 && to_read >= FIRST_HEADER_SIZE {
                 if let Ok(fh) = FirstHeader::from_le_bytes(&buf[..FIRST_HEADER_SIZE]) {
                     if fh.is_valid() {
@@ -885,12 +946,14 @@ pub fn load_headers_from_source(
                         }
 
                         do_crc = true;
-                        if fh.length_of_all_following_data < (FIRST_HEADER_SIZE + CRC32_TRAILER_SIZE) as u32
+                        if fh.length_of_all_following_data
+                            < (FIRST_HEADER_SIZE + CRC32_TRAILER_SIZE) as u32
                         {
                             ver_dlg.close();
                             return Err(StubFormatError::InvalidCrc);
                         }
-                        left = (fh.length_of_all_following_data as u64) - (CRC32_TRAILER_SIZE as u64);
+                        left = (fh.length_of_all_following_data as u64)
+                            - (CRC32_TRAILER_SIZE as u64);
                         if (to_read as u64) > left {
                             to_read = left as usize;
                         }
@@ -917,7 +980,7 @@ pub fn load_headers_from_source(
     if do_crc {
         let mut fcrc_bytes = [0u8; 4];
         source
-            .read_at(pos, &mut fcrc_bytes)
+            .read_exact_at(pos, &mut fcrc_bytes)
             .map_err(|_| StubFormatError::InvalidCrc)?;
         let fcrc = u32::from_le_bytes(fcrc_bytes);
         if crc != fcrc {
@@ -925,18 +988,23 @@ pub fn load_headers_from_source(
         }
     }
 
-    let payload_start = file_hdr_size + FIRST_HEADER_SIZE as u64;
+    let payload_start = file_hdr_size
+        .checked_add(FIRST_HEADER_SIZE as u64)
+        .ok_or(StubFormatError::InvalidCrc)?;
     let crc_tail = if fh.has_crc() {
         CRC32_TRAILER_SIZE as u64
     } else {
         0
     };
-    let payload_end = file_hdr_size + (fh.length_of_all_following_data as u64) - crc_tail;
+    let payload_end = file_hdr_size
+        .checked_add(fh.length_of_all_following_data as u64)
+        .and_then(|end| end.checked_sub(crc_tail))
+        .ok_or(StubFormatError::InvalidCrc)?;
     if payload_end < payload_start {
         return Err(StubFormatError::InvalidCrc);
     }
 
-    let (header_bytes, datablock) = probe_and_open_payload(
+    let (blocks, datablock) = probe_and_open_payload(
         source,
         file_hdr_size as u32,
         payload_start,
@@ -944,8 +1012,6 @@ pub fn load_headers_from_source(
         &fh,
         temp_dir,
     )?;
-
-    let blocks = parse_header_blocks(&header_bytes)?;
 
     Ok(LoadedInstaller {
         first_header: fh,
@@ -955,356 +1021,213 @@ pub fn load_headers_from_source(
     })
 }
 
+/// Attempts to open a non-solid payload (`[u32 chunk_hdr][header_bytes][datablock...]`).
+#[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
+fn try_open_non_solid(
+    source: &ImageSource,
+    file_hdr_size: u32,
+    payload_start: u64,
+    payload_end: u64,
+    expected_hdr_len: usize,
+    codecs: &[CompressionMethod],
+) -> Option<(ParsedHeaderBlocks, DataBlockReader)> {
+    let data_start = payload_start.checked_add(4)?;
+    if data_start > payload_end {
+        return None;
+    }
+    let mut prefix_bytes = [0u8; 4];
+    source.read_exact_at(payload_start, &mut prefix_bytes).ok()?;
+    let ch = parse_chunk_header(&prefix_bytes).ok()?;
+    let data_end = data_start.checked_add(ch.len as u64)?;
+    if data_end > payload_end {
+        return None;
+    }
+
+    let (blocks, method) = if !ch.compressed {
+        if ch.len as usize != expected_hdr_len {
+            return None;
+        }
+        let hdr = source.read_vec_at(data_start, expected_hdr_len).ok()?;
+        let blocks = parse_header_blocks(&hdr).ok()?;
+        let single_codec = if codecs.len() == 1 {
+            Some(codecs[0])
+        } else {
+            None
+        };
+        (blocks, single_codec)
+    } else {
+        let mut decoded_hdr = None;
+        let mut hdr = vec![0u8; expected_hdr_len];
+        for &m in codecs {
+            if m == CompressionMethod::None {
+                continue;
+            }
+            let bounded = BoundedSource::new(source.clone(), data_start, data_end, None);
+            let Ok(mut dec) = NsisDecoder::new(bounded, m) else {
+                continue;
+            };
+            if dec.read_exact(&mut hdr).is_err() {
+                continue;
+            }
+            // Verify stream reached clean EOF with no trailing uncompressed bytes.
+            let mut extra = [0u8; 1];
+            if dec.read(&mut extra).unwrap_or(1) != 0 {
+                continue;
+            }
+            if let Ok(blocks) = parse_header_blocks(&hdr) {
+                decoded_hdr = Some((blocks, Some(m)));
+                break;
+            }
+        }
+        decoded_hdr?
+    };
+
+    let reader = DataBlockReader {
+        file_hdr_size,
+        source: source.clone(),
+        mode: DataBlockMode::NonSolid {
+            datablock_start: data_end,
+            payload_end,
+            cursor: data_end,
+            method,
+            progress_bytes: Arc::new(AtomicU64::new(0)),
+        },
+    };
+    Some((blocks, reader))
+}
+
+/// Attempts to open a solid (`NSIS_COMPRESS_WHOLE`) payload directly from `BoundedSource`
+/// with zero `probe_len` truncation and zero double-decoding: the winning decoder and
+/// parsed header blocks are retained directly.
+#[cfg(any(feature = "solid", feature = "all-codecs"))]
+fn try_open_solid(
+    source: &ImageSource,
+    file_hdr_size: u32,
+    payload_start: u64,
+    payload_end: u64,
+    fh: &FirstHeader,
+    codecs: &[CompressionMethod],
+    temp_dir: Option<&str>,
+) -> Result<Option<(ParsedHeaderBlocks, DataBlockReader)>, StubFormatError> {
+    let expected_hdr_len = fh.length_of_header as usize;
+
+    // Single-codec stubs stream directly with their compiled codec; `all-codecs` probes
+    // each compiled codec (plus `None`) by rewinding a fresh `BoundedSource` on failure.
+    let mut candidates = codecs.to_vec();
+    if cfg!(feature = "all-codecs") && !candidates.contains(&CompressionMethod::None) {
+        candidates.push(CompressionMethod::None);
+    }
+
+    let mut hdr = vec![0u8; expected_hdr_len];
+    for m in candidates {
+        let bounded = BoundedSource::new(source.clone(), payload_start, payload_end, None);
+        let Ok(mut decoder) = NsisDecoder::new(bounded, m) else {
+            continue;
+        };
+        let mut len_buf = [0u8; 4];
+        if decoder.read_exact(&mut len_buf).is_err() {
+            continue;
+        }
+        if u32::from_le_bytes(len_buf) != fh.length_of_header {
+            continue;
+        }
+        if decoder.read_exact(&mut hdr).is_err() {
+            continue;
+        }
+        let Ok(blocks) = parse_header_blocks(&hdr) else {
+            continue;
+        };
+
+        #[cfg(test)]
+        let is_mem = source.is_memory();
+        #[cfg(not(test))]
+        let is_mem = false;
+        let cache = match temp_dir {
+            Some(dir) if !is_mem => SolidCache::new_temp_file(dir)?,
+            _ => SolidCache::Memory(Vec::new()),
+        };
+
+        let reader = DataBlockReader {
+            file_hdr_size,
+            source: source.clone(),
+            mode: DataBlockMode::Solid {
+                decoder,
+                cache,
+                dbd_size: 0,
+                dbd_pos: 0,
+                #[cfg(test)]
+                method: m,
+            },
+        };
+        return Ok(Some((blocks, reader)));
+    }
+
+    Ok(None)
+}
+
 /// Probes non-solid vs solid framing and compiled-in compression codecs to decompress the NSIS
 /// header block and construct a ready `DataBlockReader`.
 fn probe_and_open_payload(
-    mut source: ImageSource,
+    source: ImageSource,
     file_hdr_size: u32,
     payload_start: u64,
     payload_end: u64,
     fh: &FirstHeader,
     temp_dir: Option<&str>,
-) -> Result<(Vec<u8>, DataBlockReader), StubFormatError> {
+) -> Result<(ParsedHeaderBlocks, DataBlockReader), StubFormatError> {
+    #[cfg(not(any(feature = "solid", feature = "all-codecs")))]
+    let _ = temp_dir;
+    #[cfg(any(not(feature = "solid"), feature = "all-codecs"))]
     let expected_hdr_len = fh.length_of_header as usize;
-    let payload_len = payload_end - payload_start;
     let codecs = enabled_codecs();
-    let prefer_solid = cfg!(feature = "solid");
-    let allow_solid = cfg!(any(feature = "solid", feature = "all-codecs"));
-    let allow_non_solid = !prefer_solid || cfg!(feature = "all-codecs");
 
-    // Helper closure: try non-solid framing
-    let try_non_solid = |source: &mut ImageSource| -> Option<(Vec<u8>, u64, Option<CompressionMethod>)> {
-        if payload_len < 4 {
-            return None;
-        }
-        let mut prefix_bytes = [0u8; 4];
-        source.read_at(payload_start, &mut prefix_bytes).ok()?;
-        let ch = parse_chunk_header(&prefix_bytes).ok()?;
-        let data_start = payload_start + 4;
-        let data_end = data_start.checked_add(ch.len as u64)?;
-        if data_end > payload_end {
-            return None;
-        }
-
-        if !ch.compressed {
-            if ch.len as usize != expected_hdr_len {
-                return None;
-            }
-            let hdr = source.read_vec_at(data_start, expected_hdr_len).ok()?;
-            if validate_header_bytes(&hdr) {
-                let single_codec = if codecs.len() == 1 {
-                    Some(codecs[0])
-                } else {
-                    None
-                };
-                return Some((hdr, data_end, single_codec));
-            }
-            return None;
-        }
-
-        let comp = source.read_vec_at(data_start, ch.len as usize).ok()?;
-        for &m in &codecs {
-            if m == CompressionMethod::None {
-                continue;
-            }
-            if let Ok(hdr) = decompress_raw(&comp, m) {
-                if hdr.len() == expected_hdr_len && validate_header_bytes(&hdr) {
-                    return Some((hdr, data_end, Some(m)));
-                }
-            }
-        }
-        None
-    };
-
-    // Helper: try solid framing with a specific codec by reading only the header prefix.
-    let probe_solid_method = |source: &mut ImageSource| -> Option<(Vec<u8>, CompressionMethod)> {
-        // Test candidate methods (compiled codecs + None) on a bounded slice from payload_start.
-        // We read up to min(payload_len, expected_hdr_len * 2 + 65536) bytes for probing, or full payload if smaller.
-        let probe_len = payload_len.min((expected_hdr_len as u64).saturating_mul(2).saturating_add(65536)) as usize;
-        let sample = source.read_vec_at(payload_start, probe_len).ok()?;
-
-        let mut candidates = codecs.clone();
-        if !candidates.contains(&CompressionMethod::None) {
-            candidates.push(CompressionMethod::None);
-        }
-
-        for m in candidates {
-            let cur = Cursor::new(sample.as_slice());
-            let Ok(mut dec) = NsisDecoder::new(cur, m) else {
-                continue;
-            };
-            let mut len_buf = [0u8; 4];
-            if dec.read_exact(&mut len_buf).is_err() {
-                continue;
-            }
-            let raw_len = u32::from_le_bytes(len_buf);
-            if raw_len != fh.length_of_header {
-                continue;
-            }
-            let mut hdr = vec![0u8; expected_hdr_len];
-            if dec.read_exact(&mut hdr).is_err() {
-                continue;
-            }
-            if validate_header_bytes(&hdr) {
-                return Some((hdr, m));
-            }
-        }
-        None
-    };
-
-    // Order of attempts depends on `solid` feature flag.
-    if !prefer_solid && allow_non_solid {
-        if let Some((hdr, db_start, method)) = try_non_solid(&mut source) {
-            let reader = DataBlockReader {
-                file_hdr_size,
-                mode: DataBlockMode::NonSolid {
-                    source,
-                    datablock_start: db_start,
-                    payload_end,
-                    cursor: db_start,
-                    method,
-                },
-            };
-            return Ok((hdr, reader));
-        }
+    #[cfg(not(feature = "solid"))]
+    if let Some(res) = try_open_non_solid(
+        &source,
+        file_hdr_size,
+        payload_start,
+        payload_end,
+        expected_hdr_len,
+        &codecs,
+    ) {
+        return Ok(res);
     }
 
-    if allow_solid {
-        if let Some((_probed_hdr, method)) = probe_solid_method(&mut source) {
-            #[cfg(test)]
-            let is_mem = matches!(source, ImageSource::Memory(_));
-            #[cfg(not(test))]
-            let is_mem = false;
-            let use_memory_cache = is_mem || temp_dir.is_none();
-            let cache = if use_memory_cache {
-                SolidCache::Memory(Vec::new())
-            } else {
-                SolidCache::new_temp_file(temp_dir.unwrap())?
-            };
-            let bounded = BoundedSource::new(source, payload_start, payload_end)?;
-            let mut decoder = NsisDecoder::new(bounded, method)
-                .map_err(|e| StubFormatError::Decompress(e.to_string()))?;
-
-            let mut len_buf = [0u8; 4];
-            decoder
-                .read_exact(&mut len_buf)
-                .map_err(|_| StubFormatError::InvalidCrc)?;
-            let raw_len = u32::from_le_bytes(len_buf);
-            if raw_len != fh.length_of_header {
-                return Err(StubFormatError::InvalidCrc);
-            }
-            let mut hdr = vec![0u8; expected_hdr_len];
-            decoder
-                .read_exact(&mut hdr)
-                .map_err(|_| StubFormatError::InvalidCrc)?;
-
-            let reader = DataBlockReader {
-                file_hdr_size,
-                mode: DataBlockMode::Solid {
-                    decoder,
-                    cache,
-                    dbd_size: 0,
-                    dbd_pos: 0,
-                    #[cfg(test)]
-                    method,
-                },
-            };
-            return Ok((hdr, reader));
-        }
+    #[cfg(any(feature = "solid", feature = "all-codecs"))]
+    if let Some(res) = try_open_solid(
+        &source,
+        file_hdr_size,
+        payload_start,
+        payload_end,
+        fh,
+        &codecs,
+        temp_dir,
+    )? {
+        return Ok(res);
     }
 
-    if prefer_solid && allow_non_solid {
-        if let Some((hdr, db_start, method)) = try_non_solid(&mut source) {
-            let reader = DataBlockReader {
-                file_hdr_size,
-                mode: DataBlockMode::NonSolid {
-                    source,
-                    datablock_start: db_start,
-                    payload_end,
-                    cursor: db_start,
-                    method,
-                },
-            };
-            return Ok((hdr, reader));
-        }
+    #[cfg(all(feature = "solid", feature = "all-codecs"))]
+    if let Some(res) = try_open_non_solid(
+        &source,
+        file_hdr_size,
+        payload_start,
+        payload_end,
+        expected_hdr_len,
+        &codecs,
+    ) {
+        return Ok(res);
     }
 
     Err(StubFormatError::InvalidCrc)
 }
 
-/// Quickly checks whether `bytes` is a structurally valid decompressed NSIS header buffer.
-pub fn validate_header_bytes(bytes: &[u8]) -> bool {
-    parse_header_blocks(bytes).is_ok()
-}
-
 /// Parses an uncompressed NSIS header buffer (`CommonHeader` + all blocks) for the target
-/// architecture pointer width (`32`-bit vs `64`-bit) and character mode (Unicode vs ANSI).
+/// architecture pointer width (`32`-bit vs `64`-bit) and character mode (Unicode vs ANSI)
+/// using the shared checked `rsis::format::ParsedHeaderBlocks::parse`.
 pub fn parse_header_blocks(bytes: &[u8]) -> Result<ParsedHeaderBlocks, StubFormatError> {
-    let header = if cfg!(target_pointer_width = "64") {
-        if bytes.len() < COMMON_HEADER_SIZE_64 {
-            return Err(StubFormatError::InvalidCrc);
-        }
-        CommonHeader::from_le_bytes_64(bytes)?
-    } else {
-        if bytes.len() < COMMON_HEADER_SIZE {
-            return Err(StubFormatError::InvalidCrc);
-        }
-        CommonHeader::from_le_bytes(bytes)?
-    };
-
-    let total = bytes.len();
-    for kind in BlockKind::ALL {
-        if kind == BlockKind::Data {
-            continue;
-        }
-        if (header.block(kind).offset as usize) > total {
-            return Err(StubFormatError::InvalidCrc);
-        }
-    }
-
-    // 1. Pages
-    let pages_blk = header.block(BlockKind::Pages);
-    let pages_count = pages_blk.num as usize;
-    let pages_off = pages_blk.offset as usize;
-    let pages_end = pages_off
-        .checked_add(pages_count.checked_mul(PAGE_SIZE).ok_or(StubFormatError::InvalidCrc)?)
-        .ok_or(StubFormatError::InvalidCrc)?;
-    if pages_end > total {
-        return Err(StubFormatError::InvalidCrc);
-    }
-    let mut pages = Vec::with_capacity(pages_count);
-    for i in 0..pages_count {
-        let start = pages_off + i * PAGE_SIZE;
-        pages.push(Page::from_le_bytes(&bytes[start..start + PAGE_SIZE])?);
-    }
-
-    // 2. Sections
-    let sec_blk = header.block(BlockKind::Sections);
-    let sec_count = sec_blk.num as usize;
-    let sec_off = sec_blk.offset as usize;
-    let sec_sz = Section::serialized_size(IS_UNICODE);
-    let sec_end = sec_off
-        .checked_add(sec_count.checked_mul(sec_sz).ok_or(StubFormatError::InvalidCrc)?)
-        .ok_or(StubFormatError::InvalidCrc)?;
-    if sec_end > total {
-        return Err(StubFormatError::InvalidCrc);
-    }
-    let mut sections = Vec::with_capacity(sec_count);
-    for i in 0..sec_count {
-        let start = sec_off + i * sec_sz;
-        sections.push(Section::from_le_bytes(&bytes[start..start + sec_sz], IS_UNICODE)?);
-    }
-
-    // 3. Entries
-    let ent_blk = header.block(BlockKind::Entries);
-    let ent_count = ent_blk.num as usize;
-    let ent_off = ent_blk.offset as usize;
-    let ent_end = ent_off
-        .checked_add(ent_count.checked_mul(ENTRY_SIZE).ok_or(StubFormatError::InvalidCrc)?)
-        .ok_or(StubFormatError::InvalidCrc)?;
-    if ent_end > total {
-        return Err(StubFormatError::InvalidCrc);
-    }
-    let mut entries = Vec::with_capacity(ent_count);
-    for i in 0..ent_count {
-        let start = ent_off + i * ENTRY_SIZE;
-        entries.push(Entry::from_le_bytes(&bytes[start..start + ENTRY_SIZE])?);
-    }
-
-    // 4. Strings (raw byte block from NB_STRINGS.offset to the next block's offset or end of header)
-    let str_off = header.block(BlockKind::Strings).offset as usize;
-    let str_end = next_block_offset(&header, str_off, total);
-    let strings_raw = if str_off <= str_end && str_end <= total {
-        bytes[str_off..str_end].to_vec()
-    } else if IS_UNICODE {
-        vec![0, 0]
-    } else {
-        vec![0]
-    };
-
-    // 5. LangTables
-    let lt_blk = header.block(BlockKind::LangTables);
-    let lt_count = lt_blk.num as usize;
-    let lt_off = lt_blk.offset as usize;
-    let lt_sz = header.langtable_size as usize;
-    let mut lang_tables = Vec::with_capacity(lt_count);
-    if lt_count > 0 {
-        if lt_sz < LANG_TABLE_HEADER_SIZE || !(lt_sz - LANG_TABLE_HEADER_SIZE).is_multiple_of(4) {
-            return Err(StubFormatError::InvalidCrc);
-        }
-        let lt_end = lt_off
-            .checked_add(lt_count.checked_mul(lt_sz).ok_or(StubFormatError::InvalidCrc)?)
-            .ok_or(StubFormatError::InvalidCrc)?;
-        if lt_end > total {
-            return Err(StubFormatError::InvalidCrc);
-        }
-        for i in 0..lt_count {
-            let start = lt_off + i * lt_sz;
-            lang_tables.push(LangTable::from_le_bytes(&bytes[start..start + lt_sz], lt_sz)?);
-        }
-    }
-
-    // 6. CtlColors
-    let cc_blk = header.block(BlockKind::CtlColors);
-    let cc_off = cc_blk.offset as usize;
-    let cc_end = next_block_offset(&header, cc_off, total);
-    let cc_sz = if cfg!(target_pointer_width = "64") {
-        CTLCOLORS_SIZE_64
-    } else {
-        CTLCOLORS_SIZE_32
-    };
-    let cc_count = if cc_blk.num > 0 {
-        cc_blk.num as usize
-    } else if cc_end > cc_off {
-        (cc_end - cc_off) / cc_sz
-    } else {
-        0
-    };
-    let mut ctl_colors = Vec::with_capacity(cc_count);
-    for i in 0..cc_count {
-        let start = cc_off + i * cc_sz;
-        if start + cc_sz > total {
-            return Err(StubFormatError::InvalidCrc);
-        }
-        let c = if cfg!(target_pointer_width = "64") {
-            CtlColors::from_le_bytes_64(&bytes[start..start + cc_sz])?
-        } else {
-            CtlColors::from_le_bytes(&bytes[start..start + cc_sz])?
-        };
-        ctl_colors.push(c);
-    }
-
-    // 7. BgFont
-    let bg_off = header.block(BlockKind::BgFont).offset as usize;
-    let bg_sz = BgFont::serialized_size(IS_UNICODE);
-    let bg_font = if header.has_bg_gradient() && bg_off + bg_sz <= total {
-        Some(BgFont::from_le_bytes(&bytes[bg_off..bg_off + bg_sz], IS_UNICODE)?)
-    } else {
-        None
-    };
-
-    Ok(ParsedHeaderBlocks {
-        header,
-        pages,
-        sections,
-        entries,
-        strings_raw,
-        lang_tables,
-        ctl_colors,
-        bg_font,
-    })
-}
-
-fn next_block_offset(header: &CommonHeader, cur_off: usize, total: usize) -> usize {
-    let mut best = total;
-    for kind in BlockKind::ALL {
-        if kind == BlockKind::Data {
-            continue;
-        }
-        let off = header.block(kind).offset as usize;
-        if off > cur_off && off < best {
-            best = off;
-        }
-    }
-    best
+    Ok(ParsedHeaderBlocks::parse(
+        bytes,
+        cfg!(target_pointer_width = "64"),
+        IS_UNICODE,
+    )?)
 }

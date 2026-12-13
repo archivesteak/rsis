@@ -6,6 +6,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 use super::exec_flags::EXEC_FLAGS_SIZE;
 
@@ -451,29 +452,18 @@ impl Entry {
     /// Serializes `Entry` into 28 little-endian bytes matching `entry_writer::write`.
     pub fn to_le_bytes(&self) -> [u8; ENTRY_SIZE] {
         let mut out = [0u8; ENTRY_SIZE];
-        out[0..4].copy_from_slice(&self.which.to_u32().to_le_bytes());
-        for (i, val) in self.offsets.into_iter().enumerate() {
-            let off = 4 + i * 4;
-            out[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        }
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.which.to_u32());
+        w.write_i32_slice(&self.offsets);
+        debug_assert_eq!(w.position(), ENTRY_SIZE);
         out
     }
 
     /// Deserializes `Entry` from at least 28 little-endian bytes.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < ENTRY_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: ENTRY_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let raw_op = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let which = Opcode::try_from(raw_op)?;
-        let mut offsets = [0i32; MAX_ENTRY_OFFSETS];
-        for (i, slot) in offsets.iter_mut().enumerate() {
-            let off = 4 + i * 4;
-            *slot = i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        }
+        let mut r = CursorReader::new(bytes, ENTRY_SIZE)?;
+        let which = Opcode::try_from(r.read_u32())?;
+        let offsets = r.read_i32_array::<MAX_ENTRY_OFFSETS>();
         Ok(Self { which, offsets })
     }
 }

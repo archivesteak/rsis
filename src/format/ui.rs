@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 
 /// Windows-1252 code points for byte range `0x80..=0x9F` (used when `encoding` feature is disabled).
@@ -89,30 +90,27 @@ impl CtlColors {
     /// Serializes `CtlColors` in 32-bit layout (24 bytes: `text, bkc, lb_style, bkb, bkmode, flags`).
     pub fn to_le_bytes(&self) -> [u8; CTLCOLORS_SIZE_32] {
         let mut out = [0u8; CTLCOLORS_SIZE_32];
-        out[0..4].copy_from_slice(&self.text.to_le_bytes());
-        out[4..8].copy_from_slice(&self.bkc.to_le_bytes());
-        out[8..12].copy_from_slice(&self.lb_style.to_le_bytes());
-        out[12..16].copy_from_slice(&self.bkb.to_le_bytes());
-        out[16..20].copy_from_slice(&self.bkmode.to_le_bytes());
-        out[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.text);
+        w.write_u32(self.bkc);
+        w.write_u32(self.lb_style);
+        w.write_i32(self.bkb);
+        w.write_i32(self.bkmode);
+        w.write_u32(self.flags);
+        debug_assert_eq!(w.position(), CTLCOLORS_SIZE_32);
         out
     }
 
     /// Deserializes `CtlColors` from at least 24 little-endian bytes (32-bit layout).
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < CTLCOLORS_SIZE_32 {
-            return Err(FormatError::BufferTooShort {
-                expected: CTLCOLORS_SIZE_32,
-                actual: bytes.len(),
-            });
-        }
+        let mut r = CursorReader::new(bytes, CTLCOLORS_SIZE_32)?;
         Ok(Self {
-            text: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            bkc: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            lb_style: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            bkb: i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            bkmode: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            flags: u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+            text: r.read_u32(),
+            bkc: r.read_u32(),
+            lb_style: r.read_u32(),
+            bkb: r.read_i32(),
+            bkmode: r.read_i32(),
+            flags: r.read_u32(),
         })
     }
 
@@ -120,34 +118,34 @@ impl CtlColors {
     /// matching `ctlcolors_writer::write` in `Source/fileform.cpp`.
     pub fn to_le_bytes_64(&self) -> [u8; CTLCOLORS_SIZE_64] {
         let mut out = [0u8; CTLCOLORS_SIZE_64];
-        out[0..4].copy_from_slice(&self.text.to_le_bytes());
-        out[4..8].copy_from_slice(&self.bkc.to_le_bytes());
-        out[8..16].copy_from_slice(&(self.bkb as i64).to_le_bytes());
-        out[16..20].copy_from_slice(&self.lb_style.to_le_bytes());
-        out[20..24].copy_from_slice(&self.bkmode.to_le_bytes());
-        out[24..28].copy_from_slice(&self.flags.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.text);
+        w.write_u32(self.bkc);
+        w.write_i64(self.bkb as i64);
+        w.write_u32(self.lb_style);
+        w.write_i32(self.bkmode);
+        w.write_u32(self.flags);
+        debug_assert_eq!(w.position(), CTLCOLORS_SIZE_64);
         out
     }
 
     /// Deserializes `CtlColors` from at least 28 little-endian bytes (64-bit layout).
     pub fn from_le_bytes_64(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < CTLCOLORS_SIZE_64 {
-            return Err(FormatError::BufferTooShort {
-                expected: CTLCOLORS_SIZE_64,
-                actual: bytes.len(),
-            });
-        }
-        let bkb64 = i64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
+        let mut r = CursorReader::new(bytes, CTLCOLORS_SIZE_64)?;
+        let text = r.read_u32();
+        let bkc = r.read_u32();
+        let bkb64 = r.read_i64();
         let bkb = i32::try_from(bkb64).map_err(|_| FormatError::BrushValueOverflow(bkb64))?;
+        let lb_style = r.read_u32();
+        let bkmode = r.read_i32();
+        let flags = r.read_u32();
         Ok(Self {
-            text: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            bkc: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            lb_style: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            text,
+            bkc,
+            lb_style,
             bkb,
-            bkmode: i32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
-            flags: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+            bkmode,
+            flags,
         })
     }
 }
@@ -229,65 +227,52 @@ impl BgFont {
         }
     }
 
-    fn write_prefix(&self, out: &mut [u8]) {
-        out[0..4].copy_from_slice(&self.height.to_le_bytes());
-        out[4..8].copy_from_slice(&self.width.to_le_bytes());
-        out[8..12].copy_from_slice(&self.escapement.to_le_bytes());
-        out[12..16].copy_from_slice(&self.orientation.to_le_bytes());
-        out[16..20].copy_from_slice(&self.weight.to_le_bytes());
-        out[20] = self.italic;
-        out[21] = self.underline;
-        out[22] = self.strike_out;
-        out[23] = self.char_set;
-        out[24] = self.out_precision;
-        out[25] = self.clip_precision;
-        out[26] = self.quality;
-        out[27] = self.pitch_and_family;
+    fn write_prefix(&self, w: &mut CursorWriter<'_>) {
+        w.write_i32(self.height);
+        w.write_i32(self.width);
+        w.write_i32(self.escapement);
+        w.write_i32(self.orientation);
+        w.write_i32(self.weight);
+        w.write_u8(self.italic);
+        w.write_u8(self.underline);
+        w.write_u8(self.strike_out);
+        w.write_u8(self.char_set);
+        w.write_u8(self.out_precision);
+        w.write_u8(self.clip_precision);
+        w.write_u8(self.quality);
+        w.write_u8(self.pitch_and_family);
+        debug_assert_eq!(w.position(), BGFONT_HEADER_SIZE);
     }
 
-    fn read_prefix(bytes: &[u8]) -> (i32, i32, i32, i32, i32, [u8; 8]) {
+    fn read_prefix(r: &mut CursorReader<'_>) -> (i32, i32, i32, i32, i32, [u8; 8]) {
         (
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            [
-                bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25], bytes[26],
-                bytes[27],
-            ],
+            r.read_i32(),
+            r.read_i32(),
+            r.read_i32(),
+            r.read_i32(),
+            r.read_i32(),
+            r.read_array::<8>(),
         )
     }
 
     /// Serializes `BgFont` as Win32 `LOGFONTW` (92 bytes).
     pub fn to_le_bytes_unicode(&self) -> [u8; BGFONT_SIZE_UNICODE] {
         let mut out = [0u8; BGFONT_SIZE_UNICODE];
-        self.write_prefix(&mut out);
-        for (i, cu) in self
-            .face_name
-            .encode_utf16()
-            .take(LF_FACESIZE - 1)
-            .enumerate()
-        {
-            let off = BGFONT_HEADER_SIZE + i * 2;
-            out[off..off + 2].copy_from_slice(&cu.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        self.write_prefix(&mut w);
+        for cu in self.face_name.encode_utf16().take(LF_FACESIZE - 1) {
+            w.write_u16(cu);
         }
         out
     }
 
     /// Deserializes `BgFont` from at least 92 bytes (`LOGFONTW`).
     pub fn from_le_bytes_unicode(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < BGFONT_SIZE_UNICODE {
-            return Err(FormatError::BufferTooShort {
-                expected: BGFONT_SIZE_UNICODE,
-                actual: bytes.len(),
-            });
-        }
-        let (height, width, escapement, orientation, weight, flags) = Self::read_prefix(bytes);
+        let mut r = CursorReader::new(bytes, BGFONT_SIZE_UNICODE)?;
+        let (height, width, escapement, orientation, weight, flags) = Self::read_prefix(&mut r);
         let mut units = Vec::with_capacity(LF_FACESIZE);
-        for i in 0..LF_FACESIZE {
-            let off = BGFONT_HEADER_SIZE + i * 2;
-            let cu = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        for _ in 0..LF_FACESIZE {
+            let cu = r.read_u16();
             if cu == 0 {
                 break;
             }
@@ -315,18 +300,18 @@ impl BgFont {
     /// Serializes `BgFont` as Win32 `LOGFONTA` (60 bytes, Windows-1252 face name).
     pub fn to_le_bytes_ansi(&self) -> [u8; BGFONT_SIZE_ANSI] {
         let mut out = [0u8; BGFONT_SIZE_ANSI];
-        self.write_prefix(&mut out);
+        let mut w = CursorWriter::new(&mut out);
+        self.write_prefix(&mut w);
         #[cfg(feature = "encoding")]
         {
             let (encoded, _, _) = encoding_rs::WINDOWS_1252.encode(&self.face_name);
             let copy_len = encoded.len().min(LF_FACESIZE - 1);
-            out[BGFONT_HEADER_SIZE..BGFONT_HEADER_SIZE + copy_len]
-                .copy_from_slice(&encoded[..copy_len]);
+            w.write_bytes(&encoded[..copy_len]);
         }
         #[cfg(not(feature = "encoding"))]
         {
-            for (i, ch) in self.face_name.chars().take(LF_FACESIZE - 1).enumerate() {
-                out[BGFONT_HEADER_SIZE + i] = cp1252_encode_char(ch).unwrap_or(b'?');
+            for ch in self.face_name.chars().take(LF_FACESIZE - 1) {
+                w.write_u8(cp1252_encode_char(ch).unwrap_or(b'?'));
             }
         }
         out
@@ -334,14 +319,9 @@ impl BgFont {
 
     /// Deserializes `BgFont` from at least 60 bytes (`LOGFONTA`, Windows-1252 face name).
     pub fn from_le_bytes_ansi(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < BGFONT_SIZE_ANSI {
-            return Err(FormatError::BufferTooShort {
-                expected: BGFONT_SIZE_ANSI,
-                actual: bytes.len(),
-            });
-        }
-        let (height, width, escapement, orientation, weight, flags) = Self::read_prefix(bytes);
-        let face_slice = &bytes[BGFONT_HEADER_SIZE..BGFONT_SIZE_ANSI];
+        let mut r = CursorReader::new(bytes, BGFONT_SIZE_ANSI)?;
+        let (height, width, escapement, orientation, weight, flags) = Self::read_prefix(&mut r);
+        let face_slice = r.read_slice(LF_FACESIZE);
         let end = face_slice
             .iter()
             .position(|&b| b == 0)

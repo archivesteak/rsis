@@ -629,6 +629,30 @@ impl DialogTemplate {
         None
     }
 
+    /// Converts pixel dimensions `(px_x, px_y)` to Win32 dialog units (DLUs) for this
+    /// dialog's font, matching MS Shell Dlg 8pt (`baseunit_x = 6`, `baseunit_y = 13`) scaled
+    /// proportionally by the dialog's `font_size` (defaulting to 8pt when unset).
+    ///
+    /// Uses the Win32 DLU formulas `dlu_x = round(px_x * 4 / baseunit_x)` and
+    /// `dlu_y = round(px_y * 8 / baseunit_y)`.
+    pub fn pixels_to_dlg_units(&self, px_x: i16, px_y: i16) -> (i16, i16) {
+        let font_pt = if self.font_size > 0 {
+            self.font_size as f64
+        } else {
+            8.0
+        };
+        let scale = font_pt / 8.0;
+        let baseunit_x = 6.0 * scale;
+        let baseunit_y = 13.0 * scale;
+        let dlu_x = ((px_x as f64) * 4.0 / baseunit_x)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        let dlu_y = ((px_y as f64) * 8.0 / baseunit_y)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+        (dlu_x, dlu_y)
+    }
+
     /// Adds a branding image static control to `IDD_INST` using dialog units,
     /// matching NSIS `TOK_ADDBRANDINGIMAGE` (`script.cpp` lines 2114-2140).
     pub fn add_branding_image(

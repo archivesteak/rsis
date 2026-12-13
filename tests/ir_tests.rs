@@ -10,24 +10,29 @@ use std::path::PathBuf;
 
 use rsis::compress::CompressionMethod;
 use rsis::format::exec_flags::ExecFlagId;
-use rsis::format::header::{CallbackKind, CH_FLAGS_AUTO_CLOSE, NSIS_MAX_INST_TYPES};
+use rsis::format::header::{
+    CallbackKind, CH_FLAGS_AUTO_CLOSE, CH_FLAGS_NO_ROOT_DIR, NSIS_MAX_INST_TYPES,
+};
 use rsis::format::opcode::{Opcode, CS_II_MAX};
+use rsis::format::page::PageWndProc;
 use rsis::format::section::{SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED};
 use rsis::format::strings::INST_BASE_VARS_NUM;
 use rsis::format::ui::BgFont;
 use rsis::ir::{
-    colorref_from_nsis_rgb, colorref_rgb, BrandingTrimMode, BuiltinVar, CallTarget, CompressMode,
-    CrcCheckMode, CtlColorsIr, DatablockRef, DelRegAction, DetailsPrintMode, DirVerifyMode,
-    DllCallMode, FileAttributes, FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue,
-    FrontendInput, FrontendKind, FrontendOptions, FunctionRef, GetOsInfoOp, ImageControlTarget,
-    ImageId, ImageType, IniWriteAction, InstTypeSetMode, InstallColorsSpec, InstallerFrontend,
-    InstallerIr, InstallerIrBuilder, IntCmpWidth, IntFmtMode, IntOpKind, IrError, IrInstruction,
-    IrJsonFrontend, IrStmt, JumpTarget, LicenseBgColor, LicenseData, MessageBoxFlags,
-    MessageBoxReturn, OverwriteMode, PageBuilder, PageKind, PluginSpec, PushPopOp, RegBinaryData,
-    RegRoot, RegView, RegWriteValue, SectionIr, SectionRef, SectionSetMode, SendMessageParam,
-    ShellVarContext, ShowDetailsMode, ShowWindowCmd, ShowWindowState, SilentInstallMode,
-    SpaceTexts, StringExpr, SupportedOsSpec, TargetArch, UiDialogTarget, VarRef, VarScope,
-    VersionInfoSpec, WinVerField,
+    colorref_from_nsis_rgb, colorref_rgb, is_shell_constant, AddResourceMode, BrandingImageSpec,
+    BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode, CtlColorsIr,
+    DatablockRef, DatablockSource, DelRegAction, DetailsPrintMode, DirVerifyMode, DllCallMode,
+    FileAttributes, FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue,
+    FrontendInput, FrontendKind, FrontendOptions, FunctionIr, FunctionRef, GetOsInfoOp,
+    ImageControlTarget, ImageId, ImageType, IniWriteAction, InstTypeSetMode, InstallColorsSpec,
+    InstallerConfig, InstallerFrontend, InstallerIr, InstallerIrBuilder, IntCmpWidth, IntFmtMode,
+    IntOpKind, IrError, IrInstruction, IrJsonFrontend, IrStmt, JumpTarget, LayoutUnit,
+    LicenseBgColor, LicenseData, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PageBuilder,
+    PageIr, PageKind, PluginSpec, ProgramIr, PushPopOp, RegBinaryData, RegRoot, RegView,
+    RegWriteValue, ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr, SectionRef,
+    SectionSetMode, SendMessageParam, ShellVarContext, ShowDetailsMode, ShowWindowCmd,
+    ShowWindowState, SilentInstallMode, SpaceTexts, StringExpr, SupportedOsSpec, TargetArch,
+    UiDialogTarget, UserVarDecl, VarRef, VarScope, VariableTable, VersionInfoSpec, WinVerField,
 };
 use rsis::lang::{NlfStringId, ProgrammaticLanguageSource};
 use rsis::pe::{BrandingPosition, DpiAware, ExecutionLevel, LongPathAware, SupportedOs};
@@ -122,6 +127,7 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
                 low: 0x1234_5678,
                 high: 0x01DB_0001,
             }),
+            add_size: true,
         },
         // 21: DeleteFile
         IrInstruction::DeleteFile {
@@ -265,6 +271,7 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             show_cmd: ShowWindowCmd::ShowNormal,
             wait: false,
             see_mask_flags: 0,
+            allow_error_ui: false,
         },
         // 41: Execute
         IrInstruction::Execute {
@@ -877,7 +884,9 @@ fn ir_json_frontend_roundtrip_memory_and_disk() {
     let loaded_disk = frontend
         .load_default(&ir_path)
         .expect("load IR from disk");
-    assert_eq!(loaded_disk, original);
+    let mut expected_disk = original.clone();
+    expected_disk.resources.ui_dialog_overrides[0].ui_file = tmp.path().join("ui/modern.exe");
+    assert_eq!(loaded_disk, expected_disk);
 
     // Test out_file_override option
     let opts = FrontendOptions {
@@ -925,6 +934,7 @@ fn validation_catches_invalid_ir_errors() {
             overwrite: OverwriteMode::On,
             allow_skip_files: true,
             timestamp: None,
+            add_size: true,
         }));
     ir.install.sections.push(sec);
     assert!(matches!(
@@ -1207,4 +1217,730 @@ fn helper_encodings_match_nsis_semantics() {
         expr.referenced_lang_strings(),
         vec!["Welcome".to_string(), "^Name".to_string()]
     );
+}
+
+#[test]
+fn config_and_section_semantic_fixes() {
+    // 1. compress_options(): solid == true preserves codec even when compress_mode == Off
+    let mut cfg = InstallerConfig {
+        compression: CompressionMethod::Lzma,
+        compress_mode: CompressMode::Off,
+        solid: false,
+        ..Default::default()
+    };
+    assert_eq!(cfg.compress_options().method, CompressionMethod::None);
+
+    cfg.solid = true;
+    assert_eq!(cfg.compress_options().method, CompressionMethod::Lzma);
+
+    cfg.compress_mode = CompressMode::Auto;
+    cfg.solid = false;
+    assert_eq!(cfg.compress_options().method, CompressionMethod::Lzma);
+
+    // 2. effective_common_flags(is_uninstall):
+    //    CH_FLAGS_AUTO_CLOSE only on installer; CH_FLAGS_NO_ROOT_DIR on BOTH installer & uninstaller.
+    let mut cfg = InstallerConfig {
+        auto_close: true,
+        allow_root_dir: false,
+        ..Default::default()
+    };
+    let inst_flags = cfg.effective_common_flags(false);
+    let uninst_flags = cfg.effective_common_flags(true);
+    assert_ne!(inst_flags & CH_FLAGS_AUTO_CLOSE, 0);
+    assert_eq!(uninst_flags & CH_FLAGS_AUTO_CLOSE, 0);
+    assert_ne!(inst_flags & CH_FLAGS_NO_ROOT_DIR, 0);
+    assert_ne!(uninst_flags & CH_FLAGS_NO_ROOT_DIR, 0);
+
+    cfg.allow_root_dir = true;
+    assert_eq!(cfg.effective_common_flags(false) & CH_FLAGS_NO_ROOT_DIR, 0);
+    assert_eq!(cfg.effective_common_flags(true) & CH_FLAGS_NO_ROOT_DIR, 0);
+
+    // 3. SectionIr::group_end() and SectionIr::hidden() flags + inst_types_mask
+    let end = SectionIr::group_end();
+    assert_eq!(end.flags, SF_SELECTED | SF_SECGRPEND);
+    assert_eq!(end.inst_types_mask, u32::MAX);
+
+    let hidden = SectionIr::hidden();
+    assert_eq!(hidden.name, "");
+    assert_eq!(hidden.flags, SF_SELECTED);
+    assert_eq!(hidden.inst_types_mask, u32::MAX);
+
+    // ProgramBuilder::hidden_section() matches SectionIr::hidden()
+    let mut b = InstallerIrBuilder::new("HiddenTest", "out.exe");
+    b.install(|p| {
+        p.hidden_section(|s| {
+            s.body(|c| {
+                c.nop();
+            });
+        });
+    });
+    let ir = b.build_validated().expect("hidden section validates");
+    assert_eq!(ir.install.sections[0].inst_types_mask, u32::MAX);
+    assert_eq!(ir.install.sections[0].flags, SF_SELECTED);
+}
+
+#[test]
+fn ir_expressiveness_additions_and_serde_defaults() {
+    // 1. ExtractFile::add_size defaults to true when omitted and roundtrips false
+    let extract_no_size = IrInstruction::ExtractFile {
+        output_name: "$PLUGINSDIR\\System.dll".into(),
+        asset: DatablockRef(0),
+        overwrite: OverwriteMode::On,
+        allow_skip_files: false,
+        timestamp: None,
+        add_size: false,
+    };
+    let json = serde_json::to_string(&extract_no_size).unwrap();
+    let decoded: IrInstruction = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, extract_no_size);
+
+    let legacy_extract_json = r#"{
+        "ExtractFile": {
+            "output_name": "app.exe",
+            "asset": 0
+        }
+    }"#;
+    let decoded_default: IrInstruction = serde_json::from_str(legacy_extract_json).unwrap();
+    assert!(matches!(
+        decoded_default,
+        IrInstruction::ExtractFile {
+            add_size: true,
+            allow_skip_files: true,
+            ..
+        }
+    ));
+
+    // 2. ShellExec::allow_error_ui defaults to false and roundtrips true
+    let shell_with_ui = IrInstruction::ShellExec {
+        verb: "open".into(),
+        file: "readme.txt".into(),
+        parameters: None,
+        show_cmd: ShowWindowCmd::ShowNormal,
+        wait: false,
+        see_mask_flags: 0,
+        allow_error_ui: true,
+    };
+    let json = serde_json::to_string(&shell_with_ui).unwrap();
+    let decoded: IrInstruction = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, shell_with_ui);
+
+    let legacy_shell_json = r#"{
+        "ShellExec": {
+            "verb": "open",
+            "file": "https://example.com"
+        }
+    }"#;
+    let decoded_shell: IrInstruction = serde_json::from_str(legacy_shell_json).unwrap();
+    assert!(matches!(
+        decoded_shell,
+        IrInstruction::ShellExec {
+            allow_error_ui: false,
+            ..
+        }
+    ));
+
+    // 3. CallTarget::Relative(i32) validates cleanly and roundtrips
+    let mut b = InstallerIrBuilder::new("RelCall", "out.exe");
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|c| {
+                c.call_relative(2).nop().call_relative(-1).ret();
+            });
+        });
+    });
+    let ir = b.build_validated().expect("relative calls validate");
+    assert_eq!(
+        ir.install.sections[0].body[0],
+        IrStmt::Instruction(IrInstruction::Call {
+            target: CallTarget::Relative(2),
+        })
+    );
+    let json = IrJsonFrontend::to_json_pretty(&ir).unwrap();
+    let reloaded = IrJsonFrontend::from_json(&json).unwrap();
+    assert_eq!(reloaded, ir);
+
+    // 4. LayoutUnit + BrandingImageSpec::unit
+    let branding_dlu = BrandingImageSpec {
+        position: BrandingPosition::Top,
+        size: 40,
+        padding: Some(2),
+        unit: LayoutUnit::DialogUnits,
+    };
+    let json = serde_json::to_string(&branding_dlu).unwrap();
+    assert_eq!(
+        serde_json::from_str::<BrandingImageSpec>(&json).unwrap(),
+        branding_dlu
+    );
+    let legacy_branding_json = r#"{"position":"Left","size":120}"#;
+    let decoded_branding: BrandingImageSpec = serde_json::from_str(legacy_branding_json).unwrap();
+    assert_eq!(decoded_branding.unit, LayoutUnit::Pixels);
+
+    // 5. AddResourceMode on ResourcePatch::Add (all variants + default Overwrite)
+    for mode in [
+        AddResourceMode::FailIfExists,
+        AddResourceMode::ReplaceOnly,
+        AddResourceMode::Overwrite,
+    ] {
+        let patch = ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(10),
+            res_name: ResourcePatchId::Name("BLOB".into()),
+            lang_id: 1033,
+            data: ResourcePatchData::Bytes(vec![1, 2, 3]),
+            mode,
+        };
+        let j = serde_json::to_string(&patch).unwrap();
+        assert_eq!(serde_json::from_str::<ResourcePatch>(&j).unwrap(), patch);
+    }
+    let omitted_mode_json = r#"{
+        "Add": {
+            "res_type": {"Id": 10},
+            "res_name": {"Name": "BLOB"},
+            "lang_id": 1033,
+            "data": {"Bytes": [4, 5]}
+        }
+    }"#;
+    let decoded_patch: ResourcePatch = serde_json::from_str(omitted_mode_json).unwrap();
+    assert!(matches!(
+        decoded_patch,
+        ResourcePatch::Add {
+            mode: AddResourceMode::Overwrite,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ir_json_frontend_resolves_relative_paths_and_arch_override() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let project_dir = tmp.path().join("project");
+    let override_base = tmp.path().join("custom_base");
+    let abs_dir = tmp.path().join("absolute_assets");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let abs_icon = abs_dir.join("abs.ico");
+
+    let mut b = InstallerIrBuilder::new("PathResolve", "dist/out.exe")
+        .unicode(false)
+        .target_arch(TargetArch::X86)
+        .icon("assets/app.ico")
+        .uninstall_icon(&abs_icon)
+        .check_bitmap("assets/checks.bmp")
+        .ui_file("ui/default.exe")
+        .change_ui(UiDialogTarget::DialogId(105), "ui/inst.exe")
+        .license_file("docs/LICENSE.txt")
+        .extra_icon(200, "assets/extra.ico", None)
+        .resource_patch(ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(10),
+            res_name: ResourcePatchId::Name("DATA".into()),
+            lang_id: 1033,
+            data: ResourcePatchData::File(PathBuf::from("res/blob.bin")),
+            mode: AddResourceMode::FailIfExists,
+        });
+    let rel_asset = b.add_asset_path("payload/app.exe");
+    let abs_asset_path = abs_dir.join("shared.dll");
+    let _abs_asset = b.add_asset_path(&abs_asset_path);
+    b.add_plugin(PluginSpec {
+        name: "MyPlugin".into(),
+        dll_path: Some(PathBuf::from("plugins/MyPlugin.dll")),
+        target_arch: None,
+        unicode: None,
+        datablock_asset: None,
+        functions: vec![],
+    });
+    b.install(|p| {
+        p.page(PageBuilder::license().license_data(LicenseData::File(PathBuf::from(
+            "docs/page_license.rtf",
+        ))))
+        .section("Main", |s| {
+            s.body(|c| {
+                c.extract_file("app.exe", rel_asset, OverwriteMode::On);
+            });
+        });
+    });
+
+    let ir = b.build_validated().expect("initial IR valid");
+    let ir_path = project_dir.join("installer.ir.json");
+    let frontend = IrJsonFrontend::new();
+    frontend.save(&ir, &ir_path).unwrap();
+
+    // 1. Default load resolves relative paths against `.ir.json` parent dir, leaving absolute paths and out_file intact
+    let loaded = frontend.load_default(&ir_path).unwrap();
+    assert_eq!(loaded.config.out_file, PathBuf::from("dist/out.exe"));
+    assert_eq!(
+        loaded.datablock[0].source,
+        DatablockSource::FilePath(project_dir.join("payload/app.exe"))
+    );
+    assert_eq!(
+        loaded.datablock[1].source,
+        DatablockSource::FilePath(abs_asset_path.clone())
+    );
+    assert_eq!(loaded.resources.icon, Some(project_dir.join("assets/app.ico")));
+    assert_eq!(loaded.resources.uninstall_icon, Some(abs_icon.clone()));
+    assert_eq!(
+        loaded.resources.check_bitmap,
+        Some(project_dir.join("assets/checks.bmp"))
+    );
+    assert_eq!(
+        loaded.resources.ui_file,
+        Some(project_dir.join("ui/default.exe"))
+    );
+    assert_eq!(
+        loaded.resources.ui_dialog_overrides[0].ui_file,
+        project_dir.join("ui/inst.exe")
+    );
+    assert_eq!(
+        loaded.resources.license_data,
+        Some(LicenseData::File(project_dir.join("docs/LICENSE.txt")))
+    );
+    assert_eq!(
+        loaded.resources.extra_icons[0].path,
+        project_dir.join("assets/extra.ico")
+    );
+    assert!(matches!(
+        &loaded.resources.resource_patches[0],
+        ResourcePatch::Add {
+            data: ResourcePatchData::File(p),
+            ..
+        } if *p == project_dir.join("res/blob.bin")
+    ));
+    assert_eq!(
+        loaded.install.pages[0].license_data,
+        Some(LicenseData::File(project_dir.join("docs/page_license.rtf")))
+    );
+    assert_eq!(
+        loaded.plugins[0].dll_path,
+        Some(project_dir.join("plugins/MyPlugin.dll"))
+    );
+
+    // 2. Explicit `options.base_dir` overrides `.ir.json` parent dir, and `target_arch_override: X64` promotes to Unicode X64
+    let opts = FrontendOptions {
+        base_dir: Some(override_base.clone()),
+        target_arch_override: Some(TargetArch::X64),
+        ..Default::default()
+    };
+    let loaded_custom = frontend.load(&ir_path, &opts).unwrap();
+    assert_eq!(loaded_custom.config.target_arch, TargetArch::X64);
+    assert!(loaded_custom.config.unicode);
+    assert_eq!(
+        loaded_custom.resources.icon,
+        Some(override_base.join("assets/app.ico"))
+    );
+    assert_eq!(
+        loaded_custom.datablock[0].source,
+        DatablockSource::FilePath(override_base.join("payload/app.exe"))
+    );
+}
+
+#[test]
+fn strict_validation_readonly_vars_and_instruction_rules() {
+    let make_with_inst = |inst: IrInstruction| {
+        let mut ir = InstallerIr::new("Test", "out.exe");
+        let mut sec = SectionIr::new("Main");
+        sec.body.push(IrStmt::Label("lbl".into()));
+        sec.body.push(IrStmt::Instruction(inst));
+        ir.install.sections.push(sec);
+        ir.install.functions.insert("Fn".into(), FunctionIr::new("Fn"));
+        ir
+    };
+
+    // Read-only built-in writes rejected across instruction families
+    let readonly_cases: Vec<IrInstruction> = vec![
+        IrInstruction::AssignVar {
+            target: VarRef::temp(),
+            value: "x".into(),
+            max_len: None,
+            start_offset: None,
+            unsafe_write: false,
+        },
+        // Even if encoded as VarRef::User("TEMP"), it resolves to BuiltinVar::Temp and is rejected!
+        IrInstruction::AssignVar {
+            target: VarRef::User("TEMP".into()),
+            value: "x".into(),
+            max_len: None,
+            start_offset: None,
+            unsafe_write: false,
+        },
+        IrInstruction::StrLen {
+            output: VarRef::plugins_dir(),
+            input: "abc".into(),
+        },
+        IrInstruction::IntOp {
+            output: VarRef::exe_path(),
+            lhs: "1".into(),
+            rhs: Some("2".into()),
+            op: IntOpKind::Add,
+        },
+        IrInstruction::IntFmt {
+            output: VarRef::exe_file(),
+            format: "%d".into(),
+            input: "1".into(),
+            mode: IntFmtMode::Int32,
+        },
+        IrInstruction::ReadRegStr {
+            output: VarRef::hwnd_parent(),
+            root: RegRoot::Hkcu,
+            subkey: "Software\\A".into(),
+            value_name: "V".into(),
+            as_dword: false,
+        },
+        IrInstruction::ReadIniStr {
+            output: VarRef::click(),
+            ini_file: "a.ini".into(),
+            section: "S".into(),
+            key: "K".into(),
+        },
+        IrInstruction::ReadEnvStr {
+            output: VarRef::temp(),
+            input: "PATH".into(),
+            fail_if_unexpanded: true,
+        },
+        IrInstruction::ReadEnvStr {
+            output: VarRef::temp(),
+            input: "%PATH%".into(),
+            fail_if_unexpanded: false,
+        },
+        IrInstruction::PushPop(PushPopOp::Pop(VarRef::temp())),
+        IrInstruction::PushPop(PushPopOp::ExchVar(VarRef::plugins_dir())),
+        IrInstruction::FindFirst {
+            handle_output: VarRef::temp(),
+            filename_output: VarRef::r0(),
+            filespec: "*.*".into(),
+        },
+        IrInstruction::FindNext {
+            handle: VarRef::r0(),
+            filename_output: VarRef::temp(),
+        },
+        IrInstruction::FileOpen {
+            handle_output: VarRef::temp(),
+            path: "a.txt".into(),
+            mode: FileOpenMode::Read,
+        },
+        IrInstruction::FileRead {
+            handle: VarRef::r0(),
+            output: VarRef::temp(),
+            max_len: None,
+            read_byte: false,
+        },
+        IrInstruction::FileReadUtf16Le {
+            handle: VarRef::r0(),
+            output: VarRef::temp(),
+            max_len: None,
+            read_word: false,
+        },
+        IrInstruction::FileSeek {
+            handle: VarRef::r0(),
+            offset: "0".into(),
+            origin: FileSeekOrigin::Set,
+            position_output: Some(VarRef::temp()),
+        },
+        IrInstruction::GetFullPathName {
+            output: VarRef::temp(),
+            input: ".".into(),
+            short_name: false,
+        },
+        IrInstruction::SearchPath {
+            output: VarRef::temp(),
+            filename: "cmd.exe".into(),
+        },
+        IrInstruction::GetTempFileName {
+            output: VarRef::temp(),
+            base_dir: "$TEMP".into(),
+        },
+        IrInstruction::GetFileTime {
+            file: "a.exe".into(),
+            high_output: VarRef::r0(),
+            low_output: VarRef::temp(),
+        },
+        IrInstruction::GetDllVersion {
+            file: "a.dll".into(),
+            high_output: VarRef::temp(),
+            low_output: VarRef::r0(),
+            product_version: false,
+        },
+        IrInstruction::GetLabelAddr {
+            output: VarRef::temp(),
+            target: JumpTarget::Relative(0),
+        },
+        IrInstruction::GetFunctionAddr {
+            output: VarRef::temp(),
+            function: FunctionRef::new("Fn"),
+        },
+        IrInstruction::SectionSet {
+            section: SectionRef::Index(0),
+            mode: SectionSetMode::GetFlags(VarRef::temp()),
+        },
+        IrInstruction::InstTypeSet {
+            mode: InstTypeSetMode::GetText {
+                index: "0".into(),
+                output: VarRef::temp(),
+            },
+        },
+        IrInstruction::GetOsInfo {
+            output: VarRef::temp(),
+            op: GetOsInfoOp::WinVer(WinVerField::Major),
+        },
+        IrInstruction::GetFlag {
+            output: VarRef::temp(),
+            flag: ExecFlagId::ErrLvl,
+        },
+        IrInstruction::Execute {
+            command_line: "cmd.exe".into(),
+            wait: true,
+            exit_code_output: Some(VarRef::temp()),
+        },
+    ];
+
+    for inst in readonly_cases {
+        let ir = make_with_inst(inst.clone());
+        assert!(
+            matches!(ir.validate(), Err(IrError::ReadOnlyVariable { .. })),
+            "expected ReadOnlyVariable for {inst:?}, got {:?}",
+            ir.validate()
+        );
+    }
+
+    // UnsafeStrCpy (unsafe_write: true) IS permitted on read-only built-ins!
+    let unsafe_ok = make_with_inst(IrInstruction::AssignVar {
+        target: VarRef::temp(),
+        value: "C:\\Temp".into(),
+        max_len: None,
+        start_offset: None,
+        unsafe_write: true,
+    });
+    assert!(unsafe_ok.validate().is_ok());
+
+    // Read-only built-in used as READ operand (e.g. FileClose, Goto $var, Call $var) IS permitted!
+    assert!(make_with_inst(IrInstruction::FileClose {
+        handle: VarRef::temp(),
+    })
+    .validate()
+    .is_ok());
+    assert!(make_with_inst(IrInstruction::Goto {
+        target: JumpTarget::Var(VarRef::hwnd_parent()),
+    })
+    .validate()
+    .is_ok());
+    assert!(make_with_inst(IrInstruction::Call {
+        target: CallTarget::Var(VarRef::hwnd_parent()),
+    })
+    .validate()
+    .is_ok());
+
+    // DirVar (config & page) rejects read-only built-in
+    let mut bad_cfg_dir = InstallerIr::new("Test", "out.exe");
+    bad_cfg_dir.config.dir_var = Some(VarRef::temp());
+    assert!(matches!(
+        bad_cfg_dir.validate(),
+        Err(IrError::ReadOnlyVariable { .. })
+    ));
+
+    let mut bad_page_dir = InstallerIr::new("Test", "out.exe");
+    bad_page_dir
+        .install
+        .pages
+        .push(PageBuilder::directory().dir_var(VarRef::plugins_dir()).build());
+    assert!(matches!(
+        bad_page_dir.validate(),
+        Err(IrError::ReadOnlyVariable { .. })
+    ));
+
+    // Binary IntOp without rhs is rejected; unary IntOp without rhs is accepted
+    let bad_intop = make_with_inst(IrInstruction::IntOp {
+        output: VarRef::r0(),
+        lhs: "1".into(),
+        rhs: None,
+        op: IntOpKind::Add,
+    });
+    assert!(matches!(
+        bad_intop.validate(),
+        Err(IrError::InvalidInstruction {
+            opcode: "EW_INTOP",
+            ..
+        })
+    ));
+
+    for unary in [IntOpKind::LogicalNot, IntOpKind::BitNot] {
+        let ok_unary = make_with_inst(IrInstruction::IntOp {
+            output: VarRef::r0(),
+            lhs: "1".into(),
+            rhs: None,
+            op: unary,
+        });
+        assert!(ok_unary.validate().is_ok());
+    }
+
+    // InvalidOpcode is rejected
+    let bad_op = make_with_inst(IrInstruction::InvalidOpcode);
+    assert!(matches!(
+        bad_op.validate(),
+        Err(IrError::InvalidInstruction {
+            opcode: "EW_INVALID_OPCODE",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
+    // 1. dict_size_mb bounds: x86 1..=128, x64 1..=256
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    ir.config.target_arch = TargetArch::X86;
+    ir.config.dict_size_mb = 0;
+    assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(0))));
+    ir.config.dict_size_mb = 128;
+    assert!(ir.validate().is_ok());
+    ir.config.dict_size_mb = 129;
+    assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(129))));
+
+    ir.config.target_arch = TargetArch::X64;
+    ir.config.unicode = true;
+    ir.config.dict_size_mb = 129;
+    assert!(ir.validate().is_ok());
+    ir.config.dict_size_mb = 256;
+    assert!(ir.validate().is_ok());
+    ir.config.dict_size_mb = 257;
+    assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(257))));
+
+    // 2. Duplicate function names (case-insensitive)
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    ir.install
+        .functions
+        .insert("Helper".into(), FunctionIr::new("Helper"));
+    ir.install
+        .functions
+        .insert("helper".into(), FunctionIr::new("helper"));
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::DuplicateFunction { .. })
+    ));
+
+    // 3. Function map key != FunctionIr::name (including case mismatch)
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    ir.install
+        .functions
+        .insert("Helper".into(), FunctionIr::new("helper"));
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::FunctionNameMismatch { .. })
+    ));
+
+    // 4. Duplicate callbacks (explicit + implicit, and uninstaller alias)
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    ir.install
+        .functions
+        .insert(".onInit".into(), FunctionIr::new(".onInit"));
+    let mut custom_cb = FunctionIr::new("MyInit");
+    custom_cb.callback = Some(CallbackKind::OnInit);
+    ir.install.functions.insert("MyInit".into(), custom_cb);
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::DuplicateCallback { .. })
+    ));
+
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    let mut uninst = ProgramIr::new();
+    uninst
+        .functions
+        .insert("un.onUninstSuccess".into(), FunctionIr::new("un.onUninstSuccess"));
+    uninst
+        .functions
+        .insert("un.onInstSuccess".into(), FunctionIr::new("un.onInstSuccess"));
+    ir.uninstall = Some(uninst);
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::DuplicateCallback { .. })
+    ));
+
+    // 5. UserVarDecl names: empty, leading '$', whitespace, NUL, shell constants, duplicates
+    assert!(is_shell_constant("PROGRAMFILES"));
+    assert!(is_shell_constant("$desktop"));
+    assert!(!is_shell_constant("MyCustomVar"));
+
+    for bad_name in ["", "$BadVar", "has space", "has\ttab", "has\0nul", "PROGRAMFILES", "desktop", "INSTDIR"] {
+        let mut ir = InstallerIr::new("Test", "out.exe");
+        ir.variables.user_vars.push(UserVarDecl {
+            name: bad_name.into(),
+            scope: VarScope::Global,
+        });
+        assert!(
+            matches!(ir.validate(), Err(IrError::InvalidVariableDecl { .. })),
+            "expected InvalidVariableDecl for '{bad_name}'"
+        );
+    }
+
+    // VariableTable::declare rejects shell constants, whitespace, NUL, and duplicates
+    let mut vt = VariableTable::new();
+    assert!(matches!(
+        vt.declare("PROGRAMFILES", VarScope::Global),
+        Err(IrError::InvalidVariableDecl { .. })
+    ));
+    assert!(matches!(
+        vt.declare("has space", VarScope::Global),
+        Err(IrError::InvalidVariableDecl { .. })
+    ));
+    assert!(matches!(
+        vt.declare("has\0nul", VarScope::Global),
+        Err(IrError::InvalidVariableDecl { .. })
+    ));
+    assert!(vt.declare("GoodVar", VarScope::Global).is_ok());
+    assert!(matches!(
+        vt.declare("goodvar", VarScope::Global),
+        Err(IrError::InvalidVariableDecl { .. })
+    ));
+
+    // 6. Empty labels ("", ".")
+    for empty_lbl in ["", "."] {
+        let mut ir = InstallerIr::new("Test", "out.exe");
+        let mut sec = SectionIr::new("Main");
+        sec.body.push(IrStmt::Label(empty_lbl.into()));
+        ir.install.sections.push(sec);
+        assert!(
+            matches!(ir.validate(), Err(IrError::InvalidLabel { .. })),
+            "expected InvalidLabel for definition '{empty_lbl}'"
+        );
+    }
+
+    // 7. Non-empty SectionGroup / SectionGroupEnd bodies
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    let mut grp = SectionIr::group_start("Grp", true);
+    grp.body.push(IrStmt::Instruction(IrInstruction::Nop));
+    ir.install.sections.push(grp);
+    ir.install.sections.push(SectionIr::group_end());
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::InvalidSectionConfig { .. })
+    ));
+
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    ir.install.sections.push(SectionIr::group_start("Grp", true));
+    let mut end = SectionIr::group_end();
+    end.body.push(IrStmt::Instruction(IrInstruction::Nop));
+    ir.install.sections.push(end);
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::InvalidSectionConfig { .. })
+    ));
+
+    // 8. WriteUninstaller when uninstall is Some(ProgramIr) with zero sections
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    let mut sec = SectionIr::new("Main");
+    sec.body
+        .push(IrStmt::Instruction(IrInstruction::WriteUninstaller {
+            path: "$INSTDIR\\Uninstall.exe".into(),
+        }));
+    ir.install.sections.push(sec);
+    ir.uninstall = Some(ProgramIr::new());
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::MissingUninstallerProgram { .. })
+    ));
+
+    // 9. PageIr::kind contradicting wndproc_id triggers IrError::InvalidPageConfig
+    let mut ir = InstallerIr::new("Test", "out.exe");
+    let mut bad_page = PageIr::new(PageKind::License);
+    bad_page.wndproc_id = PageWndProc::Dir;
+    ir.install.pages.push(bad_page);
+    assert!(matches!(
+        ir.validate(),
+        Err(IrError::InvalidPageConfig { .. })
+    ));
 }

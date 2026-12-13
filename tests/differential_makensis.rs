@@ -5,15 +5,21 @@
 
 mod common;
 
-use rsis::format::CallbackKind;
+use std::fs;
+use std::path::Path;
+
+use rsis::format::{CallbackKind, Opcode, SF_EXPAND, SF_SECGRP, SF_SECGRPEND};
 use rsis::pe::{IDD_INST, RT_DIALOG};
 use common::{
     compile_nsi_file_with_makensis, compile_nsi_file_with_rsis, nsis_example, ParsedInstaller,
 };
 use tempfile::TempDir;
 
-fn verify_differential_example(rel_path: &str) {
-    let script = nsis_example(rel_path);
+fn verify_differential_script(
+    label: &str,
+    script: &Path,
+    mk_unicode_override: Option<bool>,
+) -> (ParsedInstaller, ParsedInstaller) {
     let tmp = TempDir::new().expect("create tempdir");
     let stem = script
         .file_stem()
@@ -23,32 +29,35 @@ fn verify_differential_example(rel_path: &str) {
     let makensis_out = tmp.path().join(format!("{stem}_makensis.exe"));
 
     // 1. Compile with RSIS (using genuine Rust stub from target/stubs)
-    let (ir, report) = compile_nsi_file_with_rsis(&script, &rsis_out);
+    let (ir, report) = compile_nsi_file_with_rsis(script, &rsis_out);
 
     // 2. Compile with reference D:\NSIS\makensis.exe
-    let _mk_output = compile_nsi_file_with_makensis(&script, &makensis_out);
+    let _mk_output = compile_nsi_file_with_makensis(script, &makensis_out);
 
     let method = ir.config.compression;
     let solid = ir.config.solid;
     let unicode = ir.config.unicode;
+    let mk_unicode = mk_unicode_override.unwrap_or(unicode);
     let is_64bit = ir.config.target_arch.is_64bit();
 
     // 3. Parse BOTH executables (PE, .rsrc, overlay, CRC32, decompression, header blocks)
     let rsis_parsed = ParsedInstaller::from_file(&rsis_out, method, solid, unicode, is_64bit)
         .unwrap_or_else(|e| {
             panic!(
-                "[{rel_path}] failed to parse RSIS output '{}' (stub={}): {e}",
+                "[{label}] failed to parse RSIS output '{}' (stub={}): {e}",
                 rsis_out.display(),
                 report.stub_source
             )
         });
-    let mk_parsed = ParsedInstaller::from_file(&makensis_out, method, solid, unicode, is_64bit)
+    let mk_parsed = ParsedInstaller::from_file(&makensis_out, method, solid, mk_unicode, is_64bit)
         .unwrap_or_else(|e| {
             panic!(
-                "[{rel_path}] failed to parse makensis output '{}': {e}",
+                "[{label}] failed to parse makensis output '{}': {e}",
                 makensis_out.display()
             )
         });
+
+    let rel_path = label;
 
     // 4. CRC32 & FirstHeader flags
     assert!(
@@ -145,16 +154,18 @@ fn verify_differential_example(rel_path: &str) {
         rsis_parsed.sections.len(),
         mk_parsed.sections.len()
     );
-    let rsis_sec_flags: Vec<(u32, u32)> = rsis_parsed
-        .sections
-        .iter()
-        .map(|s| (s.flags, s.install_types))
-        .collect();
-    let mk_sec_flags: Vec<(u32, u32)> = mk_parsed
-        .sections
-        .iter()
-        .map(|s| (s.flags, s.install_types))
-        .collect();
+    let normalize_sec = |s: &rsis::format::Section| -> (u32, u32) {
+        if (s.flags & SF_SECGRPEND) != 0 {
+            // `SectionGroupEnd` is a closing sentinel: upstream `build.cpp:1280-1332` leaves
+            // `name = "\x1F"` so `install_types = 0` (and `PrepareInstTypes` clears `SF_SELECTED`),
+            // whereas `SectionIr::group_end()` sets `u32::MAX`. Compare the sentinel marker bit.
+            (SF_SECGRPEND, 0)
+        } else {
+            (s.flags, s.install_types)
+        }
+    };
+    let rsis_sec_flags: Vec<(u32, u32)> = rsis_parsed.sections.iter().map(normalize_sec).collect();
+    let mk_sec_flags: Vec<(u32, u32)> = mk_parsed.sections.iter().map(normalize_sec).collect();
     assert_eq!(
         rsis_sec_flags, mk_sec_flags,
         "[{rel_path}] section (flags, install_types) mismatch"
@@ -276,6 +287,36 @@ fn verify_differential_example(rel_path: &str) {
         rsis_parsed.has_group_icon(),
         "[{rel_path}] expected RT_GROUP_ICON in compiled RSIS executable"
     );
+
+    // 10. CtlColors & BgFont parity, plus non-negative NB_LANGTABLES entries
+    assert_eq!(
+        rsis_parsed.ctl_colors.len(),
+        mk_parsed.ctl_colors.len(),
+        "[{rel_path}] CtlColors count mismatch (rsis={}, makensis={})",
+        rsis_parsed.ctl_colors.len(),
+        mk_parsed.ctl_colors.len()
+    );
+    assert_eq!(
+        rsis_parsed.bg_font.is_some(),
+        mk_parsed.bg_font.is_some(),
+        "[{rel_path}] BgFont presence mismatch"
+    );
+    for lt in &rsis_parsed.lang_tables {
+        for (slot_idx, &off) in lt.strings.iter().enumerate() {
+            assert!(
+                off >= 0,
+                "[{rel_path}] RSIS LANGID {} slot #{slot_idx} has unresolved negative offset {off}",
+                lt.lang_id
+            );
+        }
+    }
+
+    (rsis_parsed, mk_parsed)
+}
+
+fn verify_differential_example(rel_path: &str) {
+    let script = nsis_example(rel_path);
+    let _ = verify_differential_script(rel_path, &script, None);
 }
 
 #[test]
@@ -321,4 +362,125 @@ fn diff_modern_ui_basic() {
 #[test]
 fn diff_modern_ui_welcome_finish() {
     verify_differential_example(r"Modern UI\WelcomeFinish.nsi");
+}
+
+#[test]
+fn diff_bigtest() {
+    let script = nsis_example("bigtest.nsi");
+    let (rsis_parsed, mk_parsed) = verify_differential_script("bigtest.nsi", &script, None);
+
+    // Verify SectionGroup flags (`SectionGroup /e SectionGroup1`, `SectionGroup Group2`) & InstTypes
+    assert!(
+        rsis_parsed
+            .sections
+            .iter()
+            .any(|s| (s.flags & (SF_SECGRP | SF_EXPAND)) == (SF_SECGRP | SF_EXPAND)),
+        "bigtest.nsi should contain an expanded SectionGroup"
+    );
+    assert!(
+        rsis_parsed
+            .sections
+            .iter()
+            .any(|s| (s.flags & SF_SECGRPEND) != 0),
+        "bigtest.nsi should contain SectionGroupEnd markers"
+    );
+
+    // Verify BringToFront single-expansion parity with makensis.exe
+    let rsis_btf = rsis_parsed
+        .entries
+        .iter()
+        .filter(|e| e.which == Opcode::BringToFront)
+        .count();
+    let mk_btf = mk_parsed
+        .entries
+        .iter()
+        .filter(|e| e.which == Opcode::BringToFront)
+        .count();
+    assert_eq!(rsis_btf, mk_btf, "bigtest.nsi BringToFront opcode count mismatch");
+    assert_eq!(
+        rsis_btf, 2,
+        "bigtest.nsi contains 2 BringToFront commands and must emit exactly 2 opcodes (single expansion)"
+    );
+}
+
+#[test]
+fn diff_section_group_insttype_nameda_and_single_expansion() {
+    let tmp = TempDir::new().expect("create tempdir");
+    let script = tmp.path().join("secgrp_parity.nsi");
+    fs::write(
+        &script,
+        r#"
+Unicode True
+Name "Alpha & Beta"
+OutFile "secgrp_parity.exe"
+RequestExecutionLevel user
+BGGradient 000080 000000 FFFFFF
+BGFont "Arial" 18 700
+
+InstType "Full"
+InstType "Minimal"
+
+Page components
+Page directory
+Page instfiles
+
+Section "Core"
+  SectionIn 1 2 RO
+  Nop
+SectionEnd
+
+SectionGroup /e "Extras"
+  Section "Docs"
+    SectionIn 1
+    Nop
+  SectionEnd
+
+  Section /o "Tools"
+    SectionIn 1
+    Goto done_ops
+    BringToFront
+    Reboot
+  done_ops:
+    DetailPrint "$(^NameDA)"
+  SectionEnd
+SectionGroupEnd
+"#,
+    )
+    .expect("write secgrp_parity.nsi");
+
+    let (rsis_parsed, mk_parsed) =
+        verify_differential_script("secgrp_parity.nsi", &script, Some(true));
+
+    assert_eq!(
+        rsis_parsed
+            .entries
+            .iter()
+            .filter(|e| e.which == Opcode::BringToFront)
+            .count(),
+        1
+    );
+    assert_eq!(
+        mk_parsed
+            .entries
+            .iter()
+            .filter(|e| e.which == Opcode::BringToFront)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rsis_parsed
+            .entries
+            .iter()
+            .filter(|e| e.which == Opcode::Reboot)
+            .count(),
+        1
+    );
+    assert_eq!(
+        mk_parsed
+            .entries
+            .iter()
+            .filter(|e| e.which == Opcode::Reboot)
+            .count(),
+        1
+    );
 }

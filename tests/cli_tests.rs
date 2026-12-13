@@ -67,14 +67,29 @@ fn makensis_version_hdrinfo_and_cmdhelp() {
     assert!(all_text.contains("File [/nonfatal]"));
     assert!(all_text.contains("!define [/ifndef | /redef]"));
 
-    // 4. /CMDHELP <specific command> (case-insensitive)
+    // 4. /CMDHELP <specific command> (case-insensitive) + default logo on verbosity 4
     let file_help = Command::new(rsis_bin())
         .args(["/CMDHELP", "file"])
         .output()
         .expect("run /CMDHELP file");
     assert_success(&file_help, "/CMDHELP file");
     let file_text = String::from_utf8_lossy(&file_help.stdout);
-    assert!(file_text.starts_with("Usage: File "));
+    assert!(
+        file_text.contains("MakeNSIS v3.12"),
+        "expected default MakeNSIS logo in stdout, got:\n{file_text}"
+    );
+    assert!(
+        file_text.contains("Usage: File "),
+        "expected Usage: File in stdout, got:\n{file_text}"
+    );
+
+    // 4b. /CMDHELP followed by another option switch must NOT greedily consume the switch
+    let cmdhelp_opt = Command::new(rsis_bin())
+        .args(["/CMDHELP", "/V3"])
+        .output()
+        .expect("run /CMDHELP /V3");
+    assert_success(&cmdhelp_opt, "/CMDHELP /V3");
+    assert!(String::from_utf8_lossy(&cmdhelp_opt.stdout).contains("OutFile install_output.exe"));
 
     // 5. /CMDHELP <invalid> -> non-zero exit
     let bad_help = Command::new(rsis_bin())
@@ -645,6 +660,19 @@ SectionEnd
         "expected CRC error, got:\n{bad_err}"
     );
 
+    // 2b. `rsis inspect --ignore-crc --json` inspects corrupted exe and reports crc_verified=false
+    let inspect_ignored = Command::new(rsis_bin())
+        .args(["inspect", "--ignore-crc", "--json"])
+        .arg(&corrupt_exe)
+        .output()
+        .expect("inspect --ignore-crc corrupt exe");
+    assert_success(&inspect_ignored, "inspect --ignore-crc corrupt exe");
+    let iv: Value = serde_json::from_slice(&inspect_ignored.stdout).unwrap();
+    assert_eq!(iv["overlay"]["crc_enabled"], true);
+    assert_eq!(iv["overlay"]["crc_verified"], false);
+    assert_eq!(iv["header"]["target"], "x86-ansi");
+    assert_eq!(iv["compression"]["codec"], "bzip2");
+
     // 3. Verify `--frontend auto` on `.ir.json` and `--lang-source auto` on `.json`
     let ir_path = tmp.path().join("auto.ir.json");
     let dump = Command::new(rsis_bin())
@@ -757,6 +785,10 @@ fn makensis_verbosity_wx_charsets_pause_and_build_stubs_validation() {
     assert_success(&pause_out, "/PAUSE /VERSION");
     let pause_str = String::from_utf8_lossy(&pause_out.stdout);
     assert!(pause_str.contains("v3.12"));
+    assert!(
+        pause_str.contains("MakeNSIS done - hit enter to close..."),
+        "expected /PAUSE prompt in stdout, got:\n{pause_str}"
+    );
 
     // 5. `rsis build-stubs` rejects invalid architecture cleanly
     let bad_arch = Command::new(rsis_bin())
@@ -765,4 +797,330 @@ fn makensis_verbosity_wx_charsets_pause_and_build_stubs_validation() {
         .expect("run build-stubs invalid arch");
     assert!(!bad_arch.status.success());
     assert!(String::from_utf8_lossy(&bad_arch.stderr).contains("unsupported stub architecture"));
+}
+
+#[test]
+fn build_arch_x64_sets_nsis_ptr_size_8_and_prints_solid_setcompress_off_warning() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    fs::write(tmp.path().join("data.txt"), b"x64 arch override test").expect("write data.txt");
+    let script_path = tmp.path().join("check_x64_arch.nsi");
+    fs::write(
+        &script_path,
+        r#"
+!if ${NSIS_PTR_SIZE} != 8
+  !error "expected NSIS_PTR_SIZE=8 when --arch x64 is passed"
+!endif
+!if "${NSIS_CPU}" != "amd64"
+  !error "expected NSIS_CPU=amd64 when --arch x64 is passed"
+!endif
+
+SetCompressor /SOLID zlib
+SetCompress off
+Name "PtrSize=${NSIS_PTR_SIZE}"
+OutFile "ignored.exe"
+Page instfiles
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "data.txt"
+SectionEnd
+"#,
+    )
+    .expect("write check_x64_arch.nsi");
+
+    let out_exe = tmp.path().join("arch_x64.exe");
+    let out = Command::new(rsis_bin())
+        .arg("build")
+        .arg(&script_path)
+        .args(["--arch", "x64"])
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&out_exe)
+        .output()
+        .expect("run rsis build --arch x64");
+    assert_success(&out, "rsis build --arch x64");
+    assert!(out_exe.is_file());
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("SetCompress off") && stderr.contains("whole compression"),
+        "expected SetCompress off + solid warning in stderr, got:\n{stderr}"
+    );
+
+    let inspect = Command::new(rsis_bin())
+        .args(["inspect", "--json"])
+        .arg(&out_exe)
+        .output()
+        .expect("inspect arch_x64.exe");
+    assert_success(&inspect, "inspect arch_x64.exe");
+    let v: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(v["header"]["target"], "amd64-unicode");
+    assert_eq!(v["blocks"]["lang_tables"][0]["name"], "PtrSize=8");
+}
+
+#[test]
+fn makensis_ppo_safeppo_post_script_switches_nsisconfdir_and_escaped_defines() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. /SAFEPPO blocks `!system` without executing it and emits preprocessed lines cleanly
+    let side_effect = tmp.path().join("safeppo_blocked.txt");
+    let safe_script = tmp.path().join("safe_ppo.nsi");
+    fs::write(
+        &safe_script,
+        format!(
+            r#"
+!define APP_TITLE "SafePpoApp"
+!if 1
+  Name "${{APP_TITLE}}"
+!else
+  Name "DeadBranch"
+!endif
+!system 'cmd /c echo SHOULD_NOT_RUN > "{}"'
+OutFile "never_built.exe"
+Section "Main"
+  DetailPrint "Hello ${{APP_TITLE}}"
+SectionEnd
+"#,
+            side_effect.display()
+        ),
+    )
+    .expect("write safe_ppo.nsi");
+
+    let safe_res = Command::new(rsis_bin())
+        .current_dir(tmp.path())
+        .args(["/NOCONFIG", "/SAFEPPO"])
+        .arg(&safe_script)
+        .output()
+        .expect("run /SAFEPPO");
+    assert_success(&safe_res, "/SAFEPPO");
+    assert!(
+        !side_effect.exists(),
+        "/SAFEPPO must NOT execute !system (created '{}')",
+        side_effect.display()
+    );
+    assert!(
+        !tmp.path().join("never_built.exe").exists(),
+        "/SAFEPPO must not build an output executable"
+    );
+    let safe_stdout = String::from_utf8_lossy(&safe_res.stdout);
+    assert!(
+        !safe_stdout.contains("MakeNSIS v3.12"),
+        "/SAFEPPO must suppress logo banner, got:\n{safe_stdout}"
+    );
+    assert!(safe_stdout.contains("Name \"SafePpoApp\""));
+    assert!(safe_stdout.contains("DetailPrint \"Hello SafePpoApp\""));
+    assert!(!safe_stdout.contains("DeadBranch"));
+    assert!(safe_stdout.contains("!system"));
+
+    // 2. /PPO executes safe + unsafe preprocessor directives and emits preprocessed lines
+    let ppo_marker = tmp.path().join("ppo_executed.txt");
+    let full_ppo_script = tmp.path().join("full_ppo.nsi");
+    fs::write(
+        &full_ppo_script,
+        format!(
+            r#"
+!define GREETING "FullPpoOk"
+!appendfile "{}" "ran"
+Name "${{GREETING}}"
+OutFile "never_built_ppo.exe"
+Section "Main"
+  DetailPrint "${{GREETING}}"
+SectionEnd
+"#,
+            ppo_marker.display()
+        ),
+    )
+    .expect("write full_ppo.nsi");
+
+    let ppo_res = Command::new(rsis_bin())
+        .current_dir(tmp.path())
+        .args(["/NOCONFIG", "/PPO"])
+        .arg(&full_ppo_script)
+        .output()
+        .expect("run /PPO");
+    assert_success(&ppo_res, "/PPO");
+    assert!(ppo_marker.is_file(), "/PPO should execute !appendfile");
+    assert!(!tmp.path().join("never_built_ppo.exe").exists());
+    let ppo_stdout = String::from_utf8_lossy(&ppo_res.stdout);
+    assert!(ppo_stdout.contains("Name \"FullPpoOk\""));
+    assert!(ppo_stdout.contains("DetailPrint \"FullPpoOk\""));
+    assert!(!ppo_stdout.contains("!appendfile"));
+
+    // 3. Post-script /WX and /O<log> (switches AFTER script path!)
+    let warn_script = tmp.path().join("post_warn.nsi");
+    fs::write(
+        &warn_script,
+        "!warning \"post-script wx test\"\nName \"PostSw\"\nOutFile \"post_sw.exe\"\nSection \"S\"\n  Nop\nSectionEnd\n",
+    )
+    .expect("write post_warn.nsi");
+    let post_log = tmp.path().join("post_switches.log");
+    let post_res = Command::new(rsis_bin())
+        .current_dir(tmp.path())
+        .env("RSIS_STUBS_DIR", &stubs_dir)
+        .arg("/NOCONFIG")
+        .arg(&warn_script)
+        .arg("/WX")
+        .arg(format!("/O{}", post_log.display()))
+        .output()
+        .expect("run post-script /WX /O");
+    assert!(
+        !post_res.status.success(),
+        "post-script /WX should fail build on !warning"
+    );
+    let post_log_text = fs::read_to_string(&post_log).expect("read post_switches.log");
+    assert!(
+        post_log_text.contains("post-script wx test"),
+        "expected warning in post-script /O log, got:\n{post_log_text}"
+    );
+
+    // 4. NSISCONFDIR single-load (no `/redef` -> would error if loaded twice!)
+    let conf_dir = tmp.path().join("custom_conf");
+    fs::create_dir_all(&conf_dir).expect("mkdir custom_conf");
+    fs::write(
+        conf_dir.join("nsisconf.nsh"),
+        "!define ONLY_DEFINED_ONCE \"SINGLE_LOAD_OK\"\n",
+    )
+    .expect("write custom nsisconf.nsh");
+    let conf_check_script = tmp.path().join("conf_once.nsi");
+    fs::write(
+        &conf_check_script,
+        r#"
+!ifndef ONLY_DEFINED_ONCE
+  !error "NSISCONFDIR/nsisconf.nsh was not loaded"
+!endif
+Name "${ONLY_DEFINED_ONCE}"
+Section "S"
+  Nop
+SectionEnd
+"#,
+    )
+    .expect("write conf_once.nsi");
+    let conf_exe = tmp.path().join("conf_once.exe");
+    let conf_res = Command::new(rsis_bin())
+        .env("RSIS_STUBS_DIR", &stubs_dir)
+        .env("NSISCONFDIR", &conf_dir)
+        .arg(format!("/XOutFile \"{}\"", conf_exe.display()))
+        .arg(&conf_check_script)
+        .output()
+        .expect("run with NSISCONFDIR");
+    assert_success(&conf_res, "NSISCONFDIR single-load");
+
+    // 5. Escaped `$` in synthesized driver `/D` value (after `/X` so it goes through driver script)
+    let esc_script = tmp.path().join("esc_def.nsi");
+    fs::write(
+        &esc_script,
+        "Name \"${RAW_DOLLAR}\"\nSection \"S\"\n  Nop\nSectionEnd\n",
+    )
+    .expect("write esc_def.nsi");
+    let esc_exe = tmp.path().join("esc_def.exe");
+    let esc_res = Command::new(rsis_bin())
+        .env("RSIS_STUBS_DIR", &stubs_dir)
+        .arg("/NOCONFIG")
+        .arg(format!("/XOutFile \"{}\"", esc_exe.display()))
+        .arg("/DRAW_DOLLAR=Cost $100 ${LITERAL}")
+        .arg(&esc_script)
+        .output()
+        .expect("run escaped /D in driver");
+    assert_success(&esc_res, "escaped /D in driver");
+    let esc_inspect = Command::new(rsis_bin())
+        .args(["inspect", "--json"])
+        .arg(&esc_exe)
+        .output()
+        .expect("inspect esc_def.exe");
+    assert_success(&esc_inspect, "inspect esc_def.exe");
+    let ev: Value = serde_json::from_slice(&esc_inspect.stdout).unwrap();
+    assert_eq!(ev["blocks"]["lang_tables"][0]["name"], "Cost $100 ${LITERAL}");
+}
+
+#[test]
+fn inspect_uninstaller_reports_un_callback_names() {
+    let stubs_dir = workspace_stubs_dir();
+    let tmp = TempDir::new().expect("tempdir");
+
+    let script = tmp.path().join("un_cbs.nsi");
+    fs::write(
+        &script,
+        r#"
+Name "UninstCallbackInspect"
+OutFile "inst.exe"
+RequestExecutionLevel user
+
+Function un.onInit
+  Nop
+FunctionEnd
+
+Function un.onUninstSuccess
+  Nop
+FunctionEnd
+
+Function un.onUninstFailed
+  Nop
+FunctionEnd
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  Nop
+SectionEnd
+"#,
+    )
+    .expect("write un_cbs.nsi");
+
+    let inst_exe = tmp.path().join("un_cbs_inst.exe");
+    let build = Command::new(rsis_bin())
+        .arg("build")
+        .arg(&script)
+        .arg("--stub-dir")
+        .arg(&stubs_dir)
+        .arg("--no-config")
+        .arg("-o")
+        .arg(&inst_exe)
+        .output()
+        .expect("build un_cbs");
+    assert_success(&build, "build un_cbs");
+
+    let install_dir = tmp.path().join("inst_out");
+    let mut cmd = Command::new(&inst_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/S /D={}", install_dir.display()));
+    }
+    let run = cmd.output().expect("run un_cbs_inst.exe");
+    assert_success(&run, "run un_cbs_inst.exe");
+
+    let uninst_exe = install_dir.join("Uninstall.exe");
+    assert!(uninst_exe.is_file(), "Uninstall.exe not generated");
+
+    let inspect = Command::new(rsis_bin())
+        .args(["inspect", "--json"])
+        .arg(&uninst_exe)
+        .output()
+        .expect("inspect Uninstall.exe");
+    assert_success(&inspect, "inspect Uninstall.exe");
+
+    let v: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(v["overlay"]["is_uninstall"], true);
+    let cbs = v["header"]["callbacks"]
+        .as_object()
+        .expect("callbacks object");
+    assert!(cbs.contains_key("un.onInit"), "missing un.onInit: {cbs:?}");
+    assert!(
+        cbs.contains_key("un.onUninstSuccess"),
+        "missing un.onUninstSuccess: {cbs:?}"
+    );
+    assert!(
+        cbs.contains_key("un.onUninstFailed"),
+        "missing un.onUninstFailed: {cbs:?}"
+    );
+    assert!(!cbs.contains_key(".onInit"));
+    assert!(!cbs.contains_key(".onInstSuccess"));
 }

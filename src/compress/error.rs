@@ -60,5 +60,17 @@ impl From<std::io::Error> for CompressError {
     }
 }
 
+/// Maps an [`std::io::Error`] returned while reading from a compressed stream into a
+/// structured [`CompressError`].
+pub(crate) fn map_read_error(err: std::io::Error) -> CompressError {
+    match err.kind() {
+        std::io::ErrorKind::UnexpectedEof => CompressError::UnexpectedEof,
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput => {
+            CompressError::InvalidData(err.to_string())
+        }
+        _ => CompressError::Io(err),
+    }
+}
+
 /// Result alias for compression operations.
 pub type Result<T> = std::result::Result<T, CompressError>;

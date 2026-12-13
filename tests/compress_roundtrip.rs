@@ -399,3 +399,118 @@ fn serde_roundtrip_types() {
     assert_eq!(CompressionMethod::Lzma.as_str(), "lzma");
     assert_eq!(CompressionMethod::None.as_str(), "none");
 }
+
+#[test]
+fn rejects_31bit_signed_offset_and_payload_overflow() {
+    // 1. NonSolidReader::read_chunk_at rejects offsets > i32::MAX (0x7FFF_FFFF).
+    let mut reader = NonSolidReader::new(Cursor::new(&[][..]), CompressionMethod::None);
+    assert!(matches!(
+        reader.read_chunk_at(0x8000_0000),
+        Err(CompressError::SizeOverflow(_))
+    ));
+    assert!(matches!(
+        reader.read_chunk_at(u64::MAX),
+        Err(CompressError::SizeOverflow(_))
+    ));
+
+    // 2. decompress_chunk rejects chunk whose framed length (4 + len) exceeds 0x7FFF_FFFF.
+    let max_len_prefix = 0x7FFF_FFFFu32.to_le_bytes();
+    assert!(matches!(
+        decompress_chunk(&max_len_prefix, CompressionMethod::None),
+        Err(CompressError::SizeOverflow(_))
+    ));
+
+    // 3. NonSolidReader::read_chunk rejects cumulative 31-bit payload overflow BEFORE allocating.
+    let mut ns_overflow = Vec::new();
+    ns_overflow.extend_from_slice(&4u32.to_le_bytes());
+    ns_overflow.extend_from_slice(b"hdr!");
+    ns_overflow.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    let mut ns_reader = NonSolidReader::new(Cursor::new(&ns_overflow), CompressionMethod::None);
+    assert_eq!(ns_reader.read_chunk_required().unwrap(), b"hdr!");
+    assert!(matches!(
+        ns_reader.read_chunk(),
+        Err(CompressError::SizeOverflow(_))
+    ));
+
+    // 4. SolidStreamReader::read_entry rejects cumulative 31-bit uncompressed overflow BEFORE allocating.
+    let mut solid_overflow = Vec::new();
+    solid_overflow.extend_from_slice(&4u32.to_le_bytes());
+    solid_overflow.extend_from_slice(b"hdr!");
+    solid_overflow.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    let mut sr = SolidStreamReader::new(Cursor::new(&solid_overflow), CompressionMethod::None)
+        .expect("solid reader");
+    assert_eq!(sr.read_header().unwrap(), b"hdr!");
+    assert!(matches!(sr.read_entry(), Err(CompressError::SizeOverflow(_))));
+
+    // 5. SolidStreamWriter rejects crossing 0x7FFF_FFFF on write_entry (fast with io::sink()).
+    let one_mib = vec![0u8; 1 << 20];
+    let mut sw = SolidStreamWriter::new(std::io::sink(), CompressOptions::none()).unwrap();
+    sw.write_header(b"hdr").unwrap();
+    let mut saw_overflow = false;
+    for _ in 0..2050 {
+        match sw.write_entry(&one_mib) {
+            Ok(off) => assert!(off <= 0x7FFF_FFFF),
+            Err(CompressError::SizeOverflow(_)) => {
+                saw_overflow = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert!(
+        saw_overflow,
+        "SolidStreamWriter must reject crossing 31-bit NSIS limit"
+    );
+}
+
+#[test]
+fn lzma_max_encode_dict_size_cap_is_256_mib() {
+    assert_eq!(lzma::MAX_ENCODE_DICT_SIZE, 256 * 1024 * 1024);
+    assert!(matches!(
+        lzma::compress(b"hello", 1, lzma::MAX_ENCODE_DICT_SIZE + 1),
+        Err(CompressError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        lzma::compress(b"hello", 1, 0),
+        Err(CompressError::InvalidParameter(_))
+    ));
+}
+
+#[test]
+fn nsis_decoder_dynamic_dispatch_mut_dyn_read_all_methods() {
+    let data = repetitive_bytes(10_000);
+    for opts in all_methods_fast_opts() {
+        let compressed = compress_raw(&data, &opts).expect("compress_raw");
+
+        // Dynamic dispatch via `&mut dyn Read` avoids monomorphizing codecs in stub builds.
+        let mut cursor = Cursor::new(compressed.as_slice());
+        let dyn_reader: &mut dyn Read = &mut cursor;
+        let mut decoder: NsisDecoder<&mut dyn Read> =
+            NsisDecoder::new(dyn_reader, opts.method).expect("NsisDecoder<&mut dyn Read>");
+
+        let mut decoded = Vec::new();
+        let mut buf = [0u8; 257];
+        loop {
+            let n = decoder.read(&mut buf).expect("read from dyn decoder");
+            if n == 0 {
+                break;
+            }
+            decoded.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(decoded, data, "dyn Read mismatch for {:?}", opts.method);
+
+        // Also verify SolidStreamReader<&mut dyn Read> with the same dynamic dispatch pattern.
+        let mut sw = SolidStreamWriter::new(Vec::new(), opts).expect("solid writer");
+        sw.write_header(b"header-bytes").unwrap();
+        sw.write_entry(&data).unwrap();
+        let solid_bytes = sw.finish().unwrap();
+
+        let mut solid_cur = Cursor::new(solid_bytes.as_slice());
+        let solid_dyn: &mut dyn Read = &mut solid_cur;
+        let mut sr: SolidStreamReader<&mut dyn Read> =
+            SolidStreamReader::new(solid_dyn, opts.method).expect("SolidStreamReader<&mut dyn Read>");
+        assert_eq!(sr.read_header().unwrap(), b"header-bytes");
+        assert_eq!(sr.read_entry().unwrap().as_deref(), Some(data.as_slice()));
+        assert_eq!(sr.read_entry().unwrap(), None);
+    }
+}

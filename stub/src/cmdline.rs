@@ -143,7 +143,10 @@ pub fn parse_command_line(raw_cmdline: &str) -> ParsedCmdLine {
 /// Searches backwards in `cmdline` for `" _?="` (exact port of `Main.c` lines 331-343).
 /// If found, returns `Some((prefix_before_space, dir_after_eq))`.
 pub fn extract_uninstaller_orig_dir(cmdline: &str) -> Option<(&str, &str)> {
-    let pos = cmdline.rfind(" _?=")?;
+    let pos = cmdline
+        .as_bytes()
+        .windows(4)
+        .rposition(|w| w == b" _?=")?;
     let prefix = &cmdline[..pos];
     let dir = &cmdline[pos + 4..];
     Some((prefix, dir))

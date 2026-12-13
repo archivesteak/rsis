@@ -784,3 +784,438 @@ fn parse_installer_overlay_synthetic_cases() {
         Err(FormatError::InvalidOverlayLength { .. })
     ));
 }
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_header_buffer(
+    is_64bit: bool,
+    unicode: bool,
+    mut header: CommonHeader,
+    pages: &[Page],
+    sections: &[Section],
+    entries: &[Entry],
+    strings_raw: &[u8],
+    lang_tables: &[LangTable],
+    ctl_colors: &[CtlColors],
+    emit_ctlcolors_num: bool,
+    bg_font: Option<&BgFont>,
+) -> Vec<u8> {
+    let hdr_size = if is_64bit {
+        COMMON_HEADER_SIZE_64
+    } else {
+        COMMON_HEADER_SIZE
+    };
+    let mut blocks_buf = Vec::new();
+
+    *header.block_mut(BlockKind::Pages) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: pages.len() as u32,
+    };
+    for p in pages {
+        blocks_buf.extend_from_slice(&p.to_le_bytes());
+    }
+
+    *header.block_mut(BlockKind::Sections) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: sections.len() as u32,
+    };
+    for s in sections {
+        blocks_buf.extend_from_slice(&s.to_le_bytes(unicode));
+    }
+
+    *header.block_mut(BlockKind::Entries) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: entries.len() as u32,
+    };
+    for e in entries {
+        blocks_buf.extend_from_slice(&e.to_le_bytes());
+    }
+
+    *header.block_mut(BlockKind::Strings) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: 0,
+    };
+    blocks_buf.extend_from_slice(strings_raw);
+
+    *header.block_mut(BlockKind::LangTables) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: lang_tables.len() as u32,
+    };
+    if let Some(first) = lang_tables.first() {
+        header.langtable_size = first.byte_size() as u32;
+    }
+    for lt in lang_tables {
+        blocks_buf.extend_from_slice(&lt.to_le_bytes());
+    }
+
+    *header.block_mut(BlockKind::CtlColors) = BlockHeader {
+        offset: (hdr_size + blocks_buf.len()) as u32,
+        num: if emit_ctlcolors_num {
+            ctl_colors.len() as u32
+        } else {
+            0
+        },
+    };
+    for cc in ctl_colors {
+        if is_64bit {
+            blocks_buf.extend_from_slice(&cc.to_le_bytes_64());
+        } else {
+            blocks_buf.extend_from_slice(&cc.to_le_bytes());
+        }
+    }
+
+    if let Some(font) = bg_font {
+        *header.block_mut(BlockKind::BgFont) = BlockHeader {
+            offset: (hdr_size + blocks_buf.len()) as u32,
+            num: 0,
+        };
+        blocks_buf.extend_from_slice(&font.to_le_bytes(unicode));
+    }
+
+    let mut out = Vec::with_capacity(hdr_size + blocks_buf.len());
+    if is_64bit {
+        out.extend_from_slice(&header.to_le_bytes_64());
+    } else {
+        out.extend_from_slice(&header.to_le_bytes());
+    }
+    out.extend_from_slice(&blocks_buf);
+    out
+}
+
+#[test]
+fn parsed_header_blocks_64bit_bggradient_with_zero_ctlcolors_num() {
+    // Regression test for Review A C3:
+    // Upstream makensis.exe emits `NB_CTLCOLORS.num == 0` and sets
+    // `NB_CTLCOLORS.offset == NB_BGFONT.offset` when BGGradient is enabled without SetCtlColors.
+    // On 64-bit targets, misreading `LOGFONTW` bytes as `ctlcolors64` previously panicked or failed
+    // with `FormatError::BrushValueOverflow` because bytes 8..16 (`escapement`/`orientation`) were
+    // interpreted as a 64-bit `bkb` handle.
+    let mut hdr = CommonHeader::installer_default();
+    hdr.bg_color1 = 0x0080_0000;
+    hdr.bg_color2 = 0x0000_0000;
+    hdr.bg_textcolor = 0x00FF_FFFF;
+
+    let page = Page {
+        dlg_id: 103,
+        wndproc_id: PWP_DIR,
+        flags: PF_NEXT_ENABLE | PF_CANCEL_ENABLE,
+        ..Page::default()
+    };
+    let section = Section {
+        name_ptr: 1,
+        install_types: 1,
+        flags: SF_SELECTED,
+        code: 0,
+        code_size: 2,
+        size_kb: 4,
+    };
+    let entries = vec![
+        Entry::new(Opcode::Nop, [0; 6]),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+    let mut st = StringTable::new(true);
+    let _ = st.add_tokens(&[NsisToken::Literal("Core".into())]).unwrap();
+    let lt = LangTable {
+        lang_id: NSIS_DEFAULT_LANG,
+        dlg_offset: 0,
+        rtl: 0,
+        strings: vec![0, 1, 1],
+    };
+    // Give `orientation = 1` so `i64::from_le_bytes(logfont[8..16]) = 1 << 32 > i32::MAX`,
+    // guaranteeing `BrushValueOverflow` if `LOGFONTW` were mistakenly parsed as `CtlColors`.
+    let font = BgFont {
+        height: 24,
+        width: 0,
+        escapement: 0,
+        orientation: 1,
+        weight: FW_BOLD,
+        italic: 1,
+        face_name: "Segoe UI".into(),
+        ..BgFont::default()
+    };
+
+    let buf = build_synthetic_header_buffer(
+        true,
+        true,
+        hdr.clone(),
+        &[page],
+        &[section],
+        &entries,
+        st.as_bytes(),
+        std::slice::from_ref(&lt),
+        &[],
+        false, // makensis-style NB_CTLCOLORS.num == 0
+        Some(&font),
+    );
+
+    let parsed = ParsedHeaderBlocks::parse(&buf, true, true).unwrap();
+    assert_eq!(
+        parsed.header.block(BlockKind::CtlColors).num,
+        0,
+        "expected makensis-style num == 0"
+    );
+    assert_eq!(
+        parsed.header.block(BlockKind::CtlColors).offset,
+        parsed.header.block(BlockKind::BgFont).offset
+    );
+    assert!(parsed.ctl_colors.is_empty());
+    assert_eq!(parsed.bg_font.as_ref(), Some(&font));
+    assert_eq!(parsed.pages, vec![page]);
+    assert_eq!(parsed.sections, vec![section]);
+    assert_eq!(parsed.entries, entries);
+    assert_eq!(parsed.strings_raw, st.as_bytes());
+    assert_eq!(parsed.lang_tables, vec![lt.clone()]);
+
+    // Also verify 64-bit BGGradient WITH 2 SetCtlColors and `NB_CTLCOLORS.num == 0` (makensis)
+    // AND `NB_CTLCOLORS.num == 2` (RSIS).
+    let colors = vec![
+        CtlColors {
+            text: 0x00FF_0000,
+            bkc: 0x0000_FFFF,
+            lb_style: BS_SOLID,
+            bkb: 0,
+            bkmode: OPAQUE,
+            flags: CC_TEXT | CC_BK | CC_BKB,
+        },
+        CtlColors {
+            text: 0x0000_FF00,
+            bkc: 0x0010_2030,
+            lb_style: BS_NULL,
+            bkb: 0,
+            bkmode: TRANSPARENT,
+            flags: CC_TEXT,
+        },
+    ];
+    for emit_num in [false, true] {
+        let buf_cc = build_synthetic_header_buffer(
+            true,
+            true,
+            hdr.clone(),
+            &[page],
+            &[section],
+            &entries,
+            st.as_bytes(),
+            std::slice::from_ref(&lt),
+            &colors,
+            emit_num,
+            Some(&font),
+        );
+        let parsed_cc = ParsedHeaderBlocks::parse(&buf_cc, true, true).unwrap();
+        assert_eq!(parsed_cc.ctl_colors, colors);
+        assert_eq!(parsed_cc.bg_font.as_ref(), Some(&font));
+    }
+
+    // Verify guard `bg_off >= min_hdr_size`: when `has_bg_gradient()` is true but
+    // `NB_BGFONT.offset == 0`, `bg_font` must be `None` (never parse CommonHeader bytes as BgFont).
+    let buf_no_bgfont = build_synthetic_header_buffer(
+        true,
+        true,
+        hdr,
+        &[page],
+        &[section],
+        &entries,
+        st.as_bytes(),
+        &[lt],
+        &[],
+        false,
+        None,
+    );
+    let parsed_no_bgfont = ParsedHeaderBlocks::parse(&buf_no_bgfont, true, true).unwrap();
+    assert_eq!(parsed_no_bgfont.header.block(BlockKind::BgFont).offset, 0);
+    assert_eq!(parsed_no_bgfont.bg_font, None);
+    assert!(parsed_no_bgfont.ctl_colors.is_empty());
+}
+
+#[test]
+fn parsed_header_blocks_rejects_corrupt_and_truncated_headers_without_panicking() {
+    // 1. Empty / too-short buffers
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&[], false, true),
+        Err(FormatError::BufferTooShort {
+            expected: COMMON_HEADER_SIZE,
+            actual: 0
+        })
+    ));
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&vec![0u8; COMMON_HEADER_SIZE_64 - 1], true, true),
+        Err(FormatError::BufferTooShort {
+            expected: COMMON_HEADER_SIZE_64,
+            actual: 331
+        })
+    ));
+
+    // 2. Block offset past end of buffer
+    let mut hdr = CommonHeader::installer_default();
+    hdr.block_mut(BlockKind::Pages).offset = 9999;
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&hdr.to_le_bytes(), false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::Pages,
+            ..
+        })
+    ));
+
+    // 3. Block offset inside CommonHeader (`0 < offset < min_hdr_size`)
+    let mut hdr_inside = CommonHeader::installer_default();
+    hdr_inside.block_mut(BlockKind::Strings).offset = 16;
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&hdr_inside.to_le_bytes(), false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::Strings,
+            ..
+        })
+    ));
+    // 32-bit header offset (300) rejected when parsed as 64-bit (min_hdr_size = 332)
+    let mut hdr_300 = CommonHeader::installer_default();
+    hdr_300.block_mut(BlockKind::Pages).offset = COMMON_HEADER_SIZE as u32;
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&hdr_300.to_le_bytes_64(), true, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::Pages,
+            ..
+        })
+    ));
+
+    // 4. Huge `num = u32::MAX` (must fail with checked arithmetic before any Vec allocation!)
+    for kind in [
+        BlockKind::Pages,
+        BlockKind::Sections,
+        BlockKind::Entries,
+        BlockKind::LangTables,
+        BlockKind::CtlColors,
+    ] {
+        let mut h = CommonHeader::installer_default();
+        h.langtable_size = LANG_TABLE_HEADER_SIZE as u32;
+        *h.block_mut(kind) = BlockHeader {
+            offset: COMMON_HEADER_SIZE as u32,
+            num: u32::MAX,
+        };
+        assert!(
+            matches!(
+                ParsedHeaderBlocks::parse(&h.to_le_bytes(), false, true),
+                Err(FormatError::InvalidBlockBounds { block, .. }) if block == kind
+            ),
+            "expected InvalidBlockBounds for {kind:?} with num=u32::MAX"
+        );
+    }
+
+    // 5. `num > 0` with `offset == 0`
+    let mut hdr_zero_off = CommonHeader::installer_default();
+    *hdr_zero_off.block_mut(BlockKind::Entries) = BlockHeader { offset: 0, num: 1 };
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&hdr_zero_off.to_le_bytes(), false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::Entries,
+            ..
+        })
+    ));
+
+    // 6. Invalid `langtable_size` when `NB_LANGTABLES.num > 0`
+    let mut hdr_bad_lt = CommonHeader::installer_default();
+    hdr_bad_lt.langtable_size = 12; // not 10 + 4*k
+    *hdr_bad_lt.block_mut(BlockKind::LangTables) = BlockHeader {
+        offset: COMMON_HEADER_SIZE as u32,
+        num: 1,
+    };
+    let mut buf_bad_lt = hdr_bad_lt.to_le_bytes().to_vec();
+    buf_bad_lt.extend_from_slice(&[0u8; 32]);
+    assert_eq!(
+        ParsedHeaderBlocks::parse(&buf_bad_lt, false, true),
+        Err(FormatError::InvalidLangTableSize(12))
+    );
+
+    // 7. Truncated BgFont when BGGradient is active
+    let mut hdr_trunc_bg = CommonHeader::installer_default();
+    hdr_trunc_bg.bg_color1 = 0x0011_2233;
+    *hdr_trunc_bg.block_mut(BlockKind::CtlColors) = BlockHeader {
+        offset: COMMON_HEADER_SIZE as u32,
+        num: 0,
+    };
+    *hdr_trunc_bg.block_mut(BlockKind::BgFont) = BlockHeader {
+        offset: COMMON_HEADER_SIZE as u32,
+        num: 0,
+    };
+    let mut buf_trunc_bg = hdr_trunc_bg.to_le_bytes().to_vec();
+    buf_trunc_bg.extend_from_slice(&[0u8; BGFONT_SIZE_UNICODE - 1]);
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&buf_trunc_bg, false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::BgFont,
+            ..
+        })
+    ));
+
+    // 8. Truncated/misaligned CtlColors block with `num == 0`
+    let mut hdr_trunc_cc = CommonHeader::installer_default();
+    *hdr_trunc_cc.block_mut(BlockKind::CtlColors) = BlockHeader {
+        offset: COMMON_HEADER_SIZE as u32,
+        num: 0,
+    };
+    let mut buf_trunc_cc = hdr_trunc_cc.to_le_bytes().to_vec();
+    buf_trunc_cc.extend_from_slice(&[0u8; CTLCOLORS_SIZE_32 - 4]);
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&buf_trunc_cc, false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::CtlColors,
+            ..
+        })
+    ));
+
+    // 9. Out-of-order `NB_BGFONT.offset < NB_CTLCOLORS.offset` when BGGradient is active
+    let mut hdr_ooo = CommonHeader::installer_default();
+    hdr_ooo.bg_color1 = 0x0011_2233;
+    *hdr_ooo.block_mut(BlockKind::BgFont) = BlockHeader {
+        offset: COMMON_HEADER_SIZE as u32,
+        num: 0,
+    };
+    *hdr_ooo.block_mut(BlockKind::CtlColors) = BlockHeader {
+        offset: (COMMON_HEADER_SIZE + BGFONT_SIZE_UNICODE) as u32,
+        num: 0,
+    };
+    let mut buf_ooo = hdr_ooo.to_le_bytes().to_vec();
+    buf_ooo.extend_from_slice(&BgFont::default().to_le_bytes_unicode());
+    assert!(matches!(
+        ParsedHeaderBlocks::parse(&buf_ooo, false, true),
+        Err(FormatError::InvalidBlockBounds {
+            block: BlockKind::BgFont,
+            ..
+        })
+    ));
+
+    // 10. Truncated valid header at every prefix length must never panic
+    let mut full_hdr = CommonHeader::installer_default();
+    full_hdr.bg_color1 = 0x0080_0000;
+    let st = StringTable::new(true);
+    let lt = LangTable {
+        lang_id: NSIS_DEFAULT_LANG,
+        dlg_offset: 0,
+        rtl: 0,
+        strings: vec![0, 0],
+    };
+    let full_buf = build_synthetic_header_buffer(
+        false,
+        true,
+        full_hdr,
+        &[Page::default()],
+        &[Section::default()],
+        &[Entry::new(Opcode::Ret, [0; 6])],
+        st.as_bytes(),
+        &[lt],
+        &[CtlColors::default()],
+        true,
+        Some(&BgFont::default()),
+    );
+    assert!(ParsedHeaderBlocks::parse(&full_buf, false, true).is_ok());
+    for trunc_len in [
+        0,
+        1,
+        COMMON_HEADER_SIZE - 1,
+        COMMON_HEADER_SIZE,
+        COMMON_HEADER_SIZE + PAGE_SIZE - 1,
+        full_buf.len() - 1,
+    ] {
+        assert!(
+            ParsedHeaderBlocks::parse(&full_buf[..trunc_len], false, true).is_err(),
+            "expected Err for truncated length {trunc_len}"
+        );
+    }
+}

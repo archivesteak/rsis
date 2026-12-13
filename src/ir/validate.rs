@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::format::header::NSIS_MAX_INST_TYPES;
+use crate::format::header::{CallbackKind, NSIS_MAX_INST_TYPES};
 use crate::format::opcode::CS_II_MAX;
 use crate::format::section::{SF_SECGRP, SF_SECGRPEND};
 
@@ -12,9 +12,9 @@ use crate::ir::instruction::{
     CallTarget, DatablockRef, FunctionRef, InstTypeSetMode, IntCmpWidth, IntFmtMode, IrInstruction,
     IrStmt, JumpTarget, PushPopOp, RegBinaryData, RegWriteValue, SectionRef, SectionSetMode,
 };
-use crate::ir::program::{InstallerIr, ProgramIr};
+use crate::ir::program::{callback_name, detect_callback_kind, InstallerIr, ProgramIr};
 use crate::ir::resource::LicenseData;
-use crate::ir::variable::{BuiltinVar, VarRef, MAX_USER_VARS};
+use crate::ir::variable::{validate_user_var_name, BuiltinVar, VarRef, MAX_USER_VARS};
 
 impl InstallerIr {
     /// Validate this IR for structural and semantic correctness, returning the first error found.
@@ -62,7 +62,11 @@ impl InstallerIr {
         if self.config.compress_level > 9 {
             errors.push(IrError::InvalidCompressionLevel(self.config.compress_level));
         }
-        if self.config.dict_size_mb == 0 {
+        let max_dict_mb = match self.config.target_arch {
+            TargetArch::X86 => 128,
+            TargetArch::X64 => 256,
+        };
+        if self.config.dict_size_mb == 0 || self.config.dict_size_mb > max_dict_mb {
             errors.push(IrError::InvalidDictSize(self.config.dict_size_mb));
         }
         if !self.config.unicode {
@@ -71,7 +75,7 @@ impl InstallerIr {
             }
         }
         if let Some(ref dir_var) = self.config.dir_var {
-            self.check_var(dir_var, "config.dir_var", errors);
+            self.check_writable_var(dir_var, "config.dir_var", errors);
         }
     }
 
@@ -102,18 +106,12 @@ impl InstallerIr {
 
         let mut seen = HashSet::new();
         for decl in &self.variables.user_vars {
-            if decl.name.is_empty() {
+            if let Err(reason) = validate_user_var_name(&decl.name) {
                 errors.push(IrError::InvalidVariableDecl {
                     name: decl.name.clone(),
-                    reason: "variable name cannot be empty".into(),
+                    reason: reason.into(),
                 });
                 continue;
-            }
-            if BuiltinVar::from_name(&decl.name).is_some() {
-                errors.push(IrError::InvalidVariableDecl {
-                    name: decl.name.clone(),
-                    reason: "name collides with a built-in NSIS variable".into(),
-                });
             }
             let lower = decl.name.to_ascii_lowercase();
             if !seen.insert(lower) {
@@ -174,8 +172,24 @@ impl InstallerIr {
                     reason: "section cannot have both SF_SECGRP and SF_SECGRPEND flags".into(),
                 });
             } else if is_start {
+                if !sec.body.is_empty() {
+                    errors.push(IrError::InvalidSectionConfig {
+                        program: prog_name.into(),
+                        index: idx,
+                        name: sec.name.clone(),
+                        reason: "SectionGroup marker must have an empty body".into(),
+                    });
+                }
                 group_depth += 1;
             } else if is_end {
+                if !sec.body.is_empty() {
+                    errors.push(IrError::InvalidSectionConfig {
+                        program: prog_name.into(),
+                        index: idx,
+                        name: sec.name.clone(),
+                        reason: "SectionGroupEnd marker must have an empty body".into(),
+                    });
+                }
                 if group_depth == 0 {
                     errors.push(IrError::UnbalancedSectionGroup {
                         program: prog_name.into(),
@@ -195,9 +209,67 @@ impl InstallerIr {
             });
         }
 
+        // Validate function map keys, case-insensitive uniqueness, and callback uniqueness
+        let mut seen_fn_names = HashSet::new();
+        let mut seen_callbacks: HashSet<CallbackKind> = HashSet::new();
+        for (map_key, func) in &program.functions {
+            if map_key.is_empty() || func.name.is_empty() {
+                errors.push(IrError::InvalidFunction {
+                    function: func.name.clone(),
+                    context: format!("{prog_name} functions (empty function name)"),
+                });
+                continue;
+            }
+            if map_key != &func.name {
+                errors.push(IrError::FunctionNameMismatch {
+                    key: map_key.clone(),
+                    name: func.name.clone(),
+                    program: prog_name.into(),
+                });
+            }
+            let lower = map_key.to_ascii_lowercase();
+            if !seen_fn_names.insert(lower) {
+                errors.push(IrError::DuplicateFunction {
+                    function: map_key.clone(),
+                    program: prog_name.into(),
+                });
+            }
+            let detected_cb = detect_callback_kind(&func.name, is_uninstall);
+            if let (Some(explicit), Some(detected)) = (func.callback, detected_cb) {
+                if explicit != detected {
+                    errors.push(IrError::InvalidFunction {
+                        function: func.name.clone(),
+                        context: format!(
+                            "{prog_name} function '{}' declares callback {explicit:?} contradicting its name ({detected:?})",
+                            func.name
+                        ),
+                    });
+                }
+            }
+            if let Some(cb) = func.callback.or(detected_cb) {
+                if !seen_callbacks.insert(cb) {
+                    errors.push(IrError::DuplicateCallback {
+                        callback: callback_name(cb, is_uninstall).to_string(),
+                        program: prog_name.into(),
+                    });
+                }
+            }
+        }
+
         // Validate pages
         for (idx, page) in program.pages.iter().enumerate() {
             let ctx = format!("{prog_name} page #{idx} ({:?})", page.kind);
+            let expected_wndproc = page.kind.default_wndproc();
+            if page.wndproc_id != expected_wndproc {
+                errors.push(IrError::InvalidPageConfig {
+                    program: prog_name.into(),
+                    index: idx,
+                    reason: format!(
+                        "page kind {:?} requires wndproc_id {:?}, found {:?}",
+                        page.kind, expected_wndproc, page.wndproc_id
+                    ),
+                });
+            }
             if let Some(ref f) = page.pre_func {
                 self.check_function(program, f, &format!("{ctx} pre_func"), errors);
             }
@@ -208,7 +280,7 @@ impl InstallerIr {
                 self.check_function(program, f, &format!("{ctx} leave_func"), errors);
             }
             if let Some(ref v) = page.dir_verify_var {
-                self.check_var(v, &format!("{ctx} dir_verify_var"), errors);
+                self.check_writable_var(v, &format!("{ctx} dir_verify_var"), errors);
             }
             if let Some(ref license) = page.license_data {
                 self.check_license_data(license, errors);
@@ -265,7 +337,12 @@ impl InstallerIr {
         let mut local_labels = HashSet::new();
         for stmt in body {
             if let IrStmt::Label(label) = stmt {
-                if !label.starts_with('.') {
+                if label.is_empty() {
+                    errors.push(IrError::InvalidLabel {
+                        label: label.clone(),
+                        context: ctx.to_string(),
+                    });
+                } else if !label.starts_with('.') {
                     let lower = label.to_ascii_lowercase();
                     if !local_labels.insert(lower) {
                         errors.push(IrError::DuplicateLabel {
@@ -313,8 +390,16 @@ impl InstallerIr {
         }
 
         match inst {
-            IrInstruction::InvalidOpcode
-            | IrInstruction::Ret
+            IrInstruction::InvalidOpcode => {
+                errors.push(IrError::InvalidInstruction {
+                    opcode: opcode.nsis_name(),
+                    reason: "EW_INVALID_OPCODE is a sentinel and cannot appear in a valid program"
+                        .into(),
+                    context: ctx.to_string(),
+                });
+            }
+
+            IrInstruction::Ret
             | IrInstruction::Nop
             | IrInstruction::Abort { .. }
             | IrInstruction::Quit
@@ -347,6 +432,7 @@ impl InstallerIr {
                 CallTarget::Label(label) => {
                     self.check_label(label, local_labels, global_labels, ctx, errors);
                 }
+                CallTarget::Relative(_) => {}
                 CallTarget::Var(var) => self.check_var(var, ctx, errors),
             },
 
@@ -372,7 +458,6 @@ impl InstallerIr {
             | IrInstruction::GetTempFileName { output, .. }
             | IrInstruction::StrLen { output, .. }
             | IrInstruction::ReadEnvStr { output, .. }
-            | IrInstruction::IntOp { output, .. }
             | IrInstruction::FindWindow { output, .. }
             | IrInstruction::GetDlgItem { output, .. }
             | IrInstruction::CreateFont { output, .. }
@@ -380,7 +465,22 @@ impl InstallerIr {
             | IrInstruction::ReadRegStr { output, .. }
             | IrInstruction::RegEnum { output, .. }
             | IrInstruction::GetOsInfo { output, .. } => {
-                self.check_var(output, ctx, errors);
+                self.check_writable_var(output, ctx, errors);
+            }
+
+            IrInstruction::IntOp {
+                output, rhs, op, ..
+            } => {
+                self.check_writable_var(output, ctx, errors);
+                if !op.is_unary() && rhs.is_none() {
+                    errors.push(IrError::InvalidInstruction {
+                        opcode: opcode.nsis_name(),
+                        reason: format!(
+                            "binary IntOp::{op:?} requires a right-hand operand (`rhs`)"
+                        ),
+                        context: ctx.to_string(),
+                    });
+                }
             }
 
             IrInstruction::ExtractFile { asset, .. } => {
@@ -400,8 +500,16 @@ impl InstallerIr {
                 }
             }
 
-            IrInstruction::AssignVar { target, .. } => {
-                self.check_var(target, ctx, errors);
+            IrInstruction::AssignVar {
+                target,
+                unsafe_write,
+                ..
+            } => {
+                if *unsafe_write {
+                    self.check_var(target, ctx, errors);
+                } else {
+                    self.check_writable_var(target, ctx, errors);
+                }
             }
 
             IrInstruction::StrCmp {
@@ -436,18 +544,20 @@ impl InstallerIr {
                         context: ctx.to_string(),
                     });
                 }
-                self.check_var(output, ctx, errors);
+                self.check_writable_var(output, ctx, errors);
             }
 
             IrInstruction::PushPop(op) => match op {
                 PushPopOp::Push(_) | PushPopOp::ExchStack(_) => {}
-                PushPopOp::Pop(var) | PushPopOp::ExchVar(var) => self.check_var(var, ctx, errors),
+                PushPopOp::Pop(var) | PushPopOp::ExchVar(var) => {
+                    self.check_writable_var(var, ctx, errors);
+                }
             },
 
             IrInstruction::SendMessage { output, .. }
             | IrInstruction::LoadAndSetImage { output, .. } => {
                 if let Some(var) = output {
-                    self.check_var(var, ctx, errors);
+                    self.check_writable_var(var, ctx, errors);
                 }
             }
 
@@ -474,7 +584,7 @@ impl InstallerIr {
                 exit_code_output, ..
             } => {
                 if let Some(var) = exit_code_output {
-                    self.check_var(var, ctx, errors);
+                    self.check_writable_var(var, ctx, errors);
                 }
             }
 
@@ -488,8 +598,8 @@ impl InstallerIr {
                 low_output,
                 ..
             } => {
-                self.check_var(high_output, ctx, errors);
-                self.check_var(low_output, ctx, errors);
+                self.check_writable_var(high_output, ctx, errors);
+                self.check_writable_var(low_output, ctx, errors);
             }
 
             IrInstruction::CreateShortcut { icon_index, .. } => {
@@ -524,13 +634,13 @@ impl InstallerIr {
             }
 
             IrInstruction::FileOpen { handle_output, .. } => {
-                self.check_var(handle_output, ctx, errors);
+                self.check_writable_var(handle_output, ctx, errors);
             }
 
             IrInstruction::FileRead { handle, output, .. }
             | IrInstruction::FileReadUtf16Le { handle, output, .. } => {
                 self.check_var(handle, ctx, errors);
-                self.check_var(output, ctx, errors);
+                self.check_writable_var(output, ctx, errors);
             }
 
             IrInstruction::FileSeek {
@@ -540,7 +650,7 @@ impl InstallerIr {
             } => {
                 self.check_var(handle, ctx, errors);
                 if let Some(var) = position_output {
-                    self.check_var(var, ctx, errors);
+                    self.check_writable_var(var, ctx, errors);
                 }
             }
 
@@ -549,7 +659,7 @@ impl InstallerIr {
                 filename_output,
             } => {
                 self.check_var(handle, ctx, errors);
-                self.check_var(filename_output, ctx, errors);
+                self.check_writable_var(filename_output, ctx, errors);
             }
 
             IrInstruction::FindFirst {
@@ -557,8 +667,8 @@ impl InstallerIr {
                 filename_output,
                 ..
             } => {
-                self.check_var(handle_output, ctx, errors);
-                self.check_var(filename_output, ctx, errors);
+                self.check_writable_var(handle_output, ctx, errors);
+                self.check_writable_var(filename_output, ctx, errors);
             }
 
             IrInstruction::WriteUninstaller { .. } => {
@@ -566,10 +676,17 @@ impl InstallerIr {
                     errors.push(IrError::WriteUninstallerInUninstaller {
                         context: ctx.to_string(),
                     });
-                } else if self.uninstall.is_none() {
-                    errors.push(IrError::MissingUninstallerProgram {
-                        context: ctx.to_string(),
+                } else {
+                    let has_uninst_section = self.uninstall.as_ref().is_some_and(|u| {
+                        u.sections
+                            .iter()
+                            .any(|s| !s.is_group_start() && !s.is_group_end())
                     });
+                    if !has_uninst_section {
+                        errors.push(IrError::MissingUninstallerProgram {
+                            context: ctx.to_string(),
+                        });
+                    }
                 }
             }
 
@@ -579,7 +696,7 @@ impl InstallerIr {
                     SectionSetMode::GetText(v)
                     | SectionSetMode::GetFlags(v)
                     | SectionSetMode::GetInstTypes(v)
-                    | SectionSetMode::GetSize(v) => self.check_var(v, ctx, errors),
+                    | SectionSetMode::GetSize(v) => self.check_writable_var(v, ctx, errors),
                     SectionSetMode::SetText(_)
                     | SectionSetMode::SetFlags(_)
                     | SectionSetMode::SetInstTypes(_)
@@ -589,17 +706,19 @@ impl InstallerIr {
 
             IrInstruction::InstTypeSet { mode } => match mode {
                 InstTypeSetMode::GetText { output, .. }
-                | InstTypeSetMode::GetCurrent { output } => self.check_var(output, ctx, errors),
+                | InstTypeSetMode::GetCurrent { output } => {
+                    self.check_writable_var(output, ctx, errors);
+                }
                 InstTypeSetMode::SetText { .. } | InstTypeSetMode::SetCurrent { .. } => {}
             },
 
             IrInstruction::GetLabelAddr { output, target } => {
-                self.check_var(output, ctx, errors);
+                self.check_writable_var(output, ctx, errors);
                 self.check_jump(target, local_labels, global_labels, ctx, errors);
             }
 
             IrInstruction::GetFunctionAddr { output, function } => {
-                self.check_var(output, ctx, errors);
+                self.check_writable_var(output, ctx, errors);
                 self.check_function(program, function, ctx, errors);
             }
         }
@@ -611,6 +730,24 @@ impl InstallerIr {
                 name: var.to_nsis_token(),
                 context: ctx.to_string(),
             });
+        }
+    }
+
+    fn check_writable_var(&self, var: &VarRef, ctx: &str, errors: &mut Vec<IrError>) {
+        let Some(idx) = self.variables.resolve(var) else {
+            errors.push(IrError::InvalidVariable {
+                name: var.to_nsis_token(),
+                context: ctx.to_string(),
+            });
+            return;
+        };
+        if let Some(builtin) = BuiltinVar::from_index(idx) {
+            if !builtin.is_writable() {
+                errors.push(IrError::ReadOnlyVariable {
+                    name: var.to_nsis_token(),
+                    context: ctx.to_string(),
+                });
+            }
         }
     }
 
@@ -639,6 +776,13 @@ impl InstallerIr {
         ctx: &str,
         errors: &mut Vec<IrError>,
     ) {
+        if label.is_empty() || label == "." {
+            errors.push(IrError::InvalidLabel {
+                label: label.to_string(),
+                context: ctx.to_string(),
+            });
+            return;
+        }
         let lower = label.to_ascii_lowercase();
         let found = if label.starts_with('.') {
             global_labels.contains(&lower)
@@ -723,7 +867,12 @@ fn collect_global_labels(
 ) {
     for stmt in body {
         if let IrStmt::Label(label) = stmt {
-            if label.starts_with('.') {
+            if label == "." {
+                errors.push(IrError::InvalidLabel {
+                    label: label.clone(),
+                    context: ctx.to_string(),
+                });
+            } else if label.starts_with('.') {
                 let lower = label.to_ascii_lowercase();
                 if !global_labels.insert(lower) {
                     errors.push(IrError::DuplicateLabel {

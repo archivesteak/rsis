@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::CursorReader;
 use super::error::FormatError;
 
 /// Fixed prefix size of a serialized language table (`LANGID(2) + dlg_offset(4) + rtl(4) = 10` bytes).
@@ -96,25 +97,14 @@ impl LangTable {
         {
             return Err(FormatError::InvalidLangTableSize(table_size));
         }
-        if bytes.len() < table_size {
-            return Err(FormatError::BufferTooShort {
-                expected: table_size,
-                actual: bytes.len(),
-            });
-        }
-        let lang_id = u16::from_le_bytes([bytes[0], bytes[1]]);
-        let dlg_offset = i32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-        let rtl = i32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+        let mut r = CursorReader::new(bytes, table_size)?;
+        let lang_id = r.read_u16();
+        let dlg_offset = r.read_i32();
+        let rtl = r.read_i32();
         let count = (table_size - LANG_TABLE_HEADER_SIZE) / 4;
         let mut strings = Vec::with_capacity(count);
-        for i in 0..count {
-            let off = LANG_TABLE_HEADER_SIZE + i * 4;
-            strings.push(i32::from_le_bytes([
-                bytes[off],
-                bytes[off + 1],
-                bytes[off + 2],
-                bytes[off + 3],
-            ]));
+        for _ in 0..count {
+            strings.push(r.read_i32());
         }
         Ok(Self {
             lang_id,

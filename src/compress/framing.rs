@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::bzip2::Bzip2Reader;
 #[cfg(all(feature = "encode", feature = "codec-bzip2"))]
 use super::bzip2::Bzip2Writer;
-use super::error::{CompressError, Result};
+use super::error::{map_read_error, CompressError, Result};
 #[cfg(feature = "codec-lzma")]
 use super::lzma::LzmaStreamReader;
 #[cfg(all(feature = "encode", feature = "codec-lzma"))]
@@ -317,6 +317,7 @@ pub fn compress_chunk_with_policy(
         };
         if use_compressed {
             let comp_len = check_nsis_u31_len(compressed.len(), "chunk compressed size")?;
+            check_nsis_u31_offset(4u64 + comp_len as u64, "framed chunk total length")?;
             let prefix = ChunkHeader {
                 compressed: true,
                 len: comp_len,
@@ -329,6 +330,7 @@ pub fn compress_chunk_with_policy(
         }
     }
 
+    check_nsis_u31_offset(4u64 + raw_len as u64, "framed chunk total length")?;
     let prefix = ChunkHeader {
         compressed: false,
         len: raw_len,
@@ -355,9 +357,10 @@ pub fn decompress_chunk_with_consumed(
     method: CompressionMethod,
 ) -> Result<(Vec<u8>, usize)> {
     let header = parse_chunk_header(chunk)?;
-    let total = 4usize
-        .checked_add(header.len as usize)
+    let total_u64 = 4u64
+        .checked_add(header.len as u64)
         .ok_or_else(|| CompressError::SizeOverflow("chunk length overflow".into()))?;
+    let total = check_nsis_u31_offset(total_u64, "framed chunk total length")? as usize;
     if chunk.len() < total {
         return Err(CompressError::UnexpectedEof);
     }
@@ -370,7 +373,9 @@ pub fn decompress_chunk_with_consumed(
                     .into(),
             ));
         }
-        decompress_raw(payload, method)?
+        let decoded = decompress_raw(payload, method)?;
+        check_nsis_u31_len(decoded.len(), "decompressed chunk size")?;
+        decoded
     } else {
         payload.to_vec()
     };
@@ -413,8 +418,13 @@ impl<W: Write> NonSolidWriter<W> {
     /// Returns the total encoded byte length written (`4 + payload_len`).
     pub fn write_header(&mut self, header: &[u8]) -> Result<usize> {
         let encoded = compress_chunk_with_policy(header, &self.options, self.policy)?;
+        let new_written = self
+            .bytes_written
+            .checked_add(encoded.len() as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("non-solid payload length overflow".into()))?;
+        check_nsis_u31_offset(new_written, "non-solid payload length")?;
         self.inner.write_all(&encoded)?;
-        self.bytes_written += encoded.len() as u64;
+        self.bytes_written = new_written;
         self.datablock_start = self.bytes_written;
         Ok(encoded.len())
     }
@@ -423,18 +433,30 @@ impl<W: Write> NonSolidWriter<W> {
     /// the datablock (matches `CEXEBuild::add_db_data` return value).
     pub fn write_entry(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.bytes_written - self.datablock_start;
+        check_nsis_u31_offset(offset, "non-solid datablock chunk offset")?;
         let encoded = compress_chunk_with_policy(data, &self.options, self.policy)?;
+        let new_written = self
+            .bytes_written
+            .checked_add(encoded.len() as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("non-solid payload length overflow".into()))?;
+        check_nsis_u31_offset(new_written, "non-solid payload length")?;
         self.inner.write_all(&encoded)?;
-        self.bytes_written += encoded.len() as u64;
+        self.bytes_written = new_written;
         Ok(offset)
     }
 
     /// Write a single framed chunk and return its byte offset from the start of the stream.
     pub fn write_chunk(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.bytes_written;
+        check_nsis_u31_offset(offset, "non-solid chunk offset")?;
         let encoded = compress_chunk_with_policy(data, &self.options, self.policy)?;
+        let new_written = self
+            .bytes_written
+            .checked_add(encoded.len() as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("non-solid payload length overflow".into()))?;
+        check_nsis_u31_offset(new_written, "non-solid payload length")?;
         self.inner.write_all(&encoded)?;
-        self.bytes_written += encoded.len() as u64;
+        self.bytes_written = new_written;
         Ok(offset)
     }
 
@@ -479,16 +501,30 @@ impl<R: Read> NonSolidReader<R> {
 
     /// Read and decompress the next framed chunk, returning `Ok(None)` at clean EOF.
     pub fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        self.read_chunk_inner(None)
+    }
+
+    fn read_chunk_inner(&mut self, explicit_offset: Option<u64>) -> Result<Option<Vec<u8>>> {
         let raw_prefix = match read_u32_le_opt(&mut self.inner)? {
             Some(v) => v,
             None => return Ok(None),
         };
         let header = ChunkHeader::from_u32(raw_prefix);
         let payload_len = header.len as usize;
+        let chunk_total = 4u64
+            .checked_add(header.len as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("chunk length overflow".into()))?;
+        let base = explicit_offset.unwrap_or(self.bytes_read);
+        let end_pos = base
+            .checked_add(chunk_total)
+            .ok_or_else(|| CompressError::SizeOverflow("non-solid payload offset overflow".into()))?;
+        check_nsis_u31_offset(end_pos, "non-solid payload length")?;
 
         let mut payload = vec![0u8; payload_len];
         read_exact_mapped(&mut self.inner, &mut payload)?;
-        self.bytes_read += 4 + payload_len as u64;
+        if explicit_offset.is_none() {
+            self.bytes_read = end_pos;
+        }
 
         let decoded = if header.compressed {
             if self.method == CompressionMethod::None {
@@ -497,7 +533,9 @@ impl<R: Read> NonSolidReader<R> {
                         .into(),
                 ));
             }
-            decompress_raw(&payload, self.method)?
+            let decoded = decompress_raw(&payload, self.method)?;
+            check_nsis_u31_len(decoded.len(), "decompressed chunk size")?;
+            decoded
         } else {
             payload
         };
@@ -524,8 +562,10 @@ impl<R: Read> NonSolidReader<R> {
 impl<R: Read + Seek> NonSolidReader<R> {
     /// Seek to `offset` and decompress the chunk located there (mirrors `_dodecomp(offset, ...)`).
     pub fn read_chunk_at(&mut self, offset: u64) -> Result<Vec<u8>> {
+        check_nsis_u31_offset(offset, "datablock chunk offset")?;
         self.inner.seek(SeekFrom::Start(offset))?;
-        self.read_chunk_required()
+        self.read_chunk_inner(Some(offset))?
+            .ok_or(CompressError::UnexpectedEof)
     }
 }
 
@@ -558,9 +598,17 @@ impl<W: Write> SolidStreamWriter<W> {
     /// [`Self::write_entry`] calls return datablock-relative offsets matching `EW_EXTRACTFILE`.
     pub fn write_header(&mut self, header: &[u8]) -> Result<()> {
         let len = check_nsis_u31_len(header.len(), "solid header size")?;
+        let chunk_total = 4u64 + len as u64;
+        let new_written = self
+            .uncompressed_written
+            .checked_add(chunk_total)
+            .ok_or_else(|| {
+                CompressError::SizeOverflow("solid stream uncompressed length overflow".into())
+            })?;
+        check_nsis_u31_offset(new_written, "solid stream uncompressed length")?;
         self.encoder.write_all(&len.to_le_bytes())?;
         self.encoder.write_all(header)?;
-        self.uncompressed_written += 4 + header.len() as u64;
+        self.uncompressed_written = new_written;
         self.datablock_start = self.uncompressed_written;
         Ok(())
     }
@@ -569,10 +617,19 @@ impl<W: Write> SolidStreamWriter<W> {
     /// uncompressed offset relative to the start of the datablock.
     pub fn write_entry(&mut self, data: &[u8]) -> Result<u64> {
         let offset = self.uncompressed_written - self.datablock_start;
+        check_nsis_u31_offset(offset, "solid datablock entry offset")?;
         let len = check_nsis_u31_len(data.len(), "solid entry size")?;
+        let chunk_total = 4u64 + len as u64;
+        let new_written = self
+            .uncompressed_written
+            .checked_add(chunk_total)
+            .ok_or_else(|| {
+                CompressError::SizeOverflow("solid stream uncompressed length overflow".into())
+            })?;
+        check_nsis_u31_offset(new_written, "solid stream uncompressed length")?;
         self.encoder.write_all(&len.to_le_bytes())?;
         self.encoder.write_all(data)?;
-        self.uncompressed_written += 4 + data.len() as u64;
+        self.uncompressed_written = new_written;
         Ok(offset)
     }
 
@@ -595,7 +652,18 @@ impl<W: Write> SolidStreamWriter<W> {
 #[cfg(feature = "encode")]
 impl<W: Write> Write for SolidStreamWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.encoder.write(buf)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = (CHUNK_SIZE_MASK as u64).saturating_sub(self.uncompressed_written);
+        if remaining == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "solid stream uncompressed length exceeds 31-bit signed NSIS maximum",
+            ));
+        }
+        let allowed = (buf.len() as u64).min(remaining) as usize;
+        let n = self.encoder.write(&buf[..allowed])?;
         self.uncompressed_written += n as u64;
         Ok(n)
     }
@@ -638,10 +706,19 @@ impl<R: Read> SolidStreamReader<R> {
                 "invalid length prefix 0x{raw_len:08X} inside solid stream (bit 31 must be clear)"
             )));
         }
+        let entry_total = 4u64
+            .checked_add(raw_len as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("solid entry size overflow".into()))?;
+        let next_pos = self
+            .uncompressed_read
+            .checked_add(entry_total)
+            .ok_or_else(|| CompressError::SizeOverflow("solid stream offset overflow".into()))?;
+        check_nsis_u31_offset(next_pos, "solid stream uncompressed length")?;
+
         let len = raw_len as usize;
         let mut buf = vec![0u8; len];
         read_exact_mapped(&mut self.decoder, &mut buf)?;
-        self.uncompressed_read += 4 + len as u64;
+        self.uncompressed_read = next_pos;
         Ok(Some(buf))
     }
 
@@ -651,8 +728,13 @@ impl<R: Read> SolidStreamReader<R> {
         let n = self
             .decoder
             .read_to_end(&mut out)
-            .map_err(map_io_to_compress_error)?;
-        self.uncompressed_read += n as u64;
+            .map_err(map_read_error)?;
+        let next_pos = self
+            .uncompressed_read
+            .checked_add(n as u64)
+            .ok_or_else(|| CompressError::SizeOverflow("solid stream offset overflow".into()))?;
+        check_nsis_u31_offset(next_pos, "solid stream uncompressed length")?;
+        self.uncompressed_read = next_pos;
         Ok(out)
     }
 
@@ -716,6 +798,8 @@ pub fn decompress_nsis_payload(
     method: CompressionMethod,
     solid: bool,
 ) -> Result<NsisPayload> {
+    check_nsis_u31_len(payload.len(), "NSIS payload length")?;
+
     if solid {
         let mut reader = SolidStreamReader::new(payload, method)?;
         let header = reader.read_header()?;
@@ -726,9 +810,7 @@ pub fn decompress_nsis_payload(
             let offset = reader.uncompressed_bytes_read() - datablock_start;
             match reader.read_entry()? {
                 Some(data) => {
-                    let offset_u32 = u32::try_from(offset).map_err(|_| {
-                        CompressError::SizeOverflow("datablock entry offset exceeds u32".into())
-                    })?;
+                    let offset_u32 = check_nsis_u31_offset(offset, "solid datablock entry offset")?;
                     entries.push(DatablockEntry {
                         offset: offset_u32,
                         data,
@@ -746,9 +828,8 @@ pub fn decompress_nsis_payload(
         let mut entries = Vec::new();
 
         while cursor < datablock.len() {
-            let offset_u32 = u32::try_from(cursor).map_err(|_| {
-                CompressError::SizeOverflow("datablock entry offset exceeds u32".into())
-            })?;
+            let offset_u32 =
+                check_nsis_u31_offset(cursor as u64, "non-solid datablock entry offset")?;
             let (data, consumed) = decompress_chunk_with_consumed(&datablock[cursor..], method)?;
             entries.push(DatablockEntry {
                 offset: offset_u32,
@@ -777,37 +858,44 @@ pub fn compress_nsis_payload(
         writer.write_header(header)?;
         for entry in entries {
             let offset = writer.write_entry(entry)?;
-            let offset_u32 = u32::try_from(offset).map_err(|_| {
-                CompressError::SizeOverflow("datablock entry offset exceeds u32".into())
-            })?;
+            let offset_u32 = check_nsis_u31_offset(offset, "solid datablock entry offset")?;
             offsets.push(offset_u32);
         }
         let encoded = writer.finish()?;
+        check_nsis_u31_len(encoded.len(), "compressed solid payload length")?;
         Ok((encoded, offsets))
     } else {
         let mut writer = NonSolidWriter::new(Vec::new(), *options);
         writer.write_header(header)?;
         for entry in entries {
             let offset = writer.write_entry(entry)?;
-            let offset_u32 = u32::try_from(offset).map_err(|_| {
-                CompressError::SizeOverflow("datablock entry offset exceeds u32".into())
-            })?;
+            let offset_u32 = check_nsis_u31_offset(offset, "non-solid datablock entry offset")?;
             offsets.push(offset_u32);
         }
         let encoded = writer.finish()?;
+        check_nsis_u31_len(encoded.len(), "non-solid payload length")?;
         Ok((encoded, offsets))
     }
 }
 
-#[cfg(feature = "encode")]
 #[inline]
 fn check_nsis_u31_len(len: usize, label: &str) -> Result<u32> {
     if len > CHUNK_SIZE_MASK as usize {
         return Err(CompressError::SizeOverflow(format!(
-            "{label} ({len} bytes) exceeds 31-bit NSIS maximum ({CHUNK_SIZE_MASK})"
+            "{label} ({len} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
         )));
     }
     Ok(len as u32)
+}
+
+#[inline]
+fn check_nsis_u31_offset(offset: u64, label: &str) -> Result<u32> {
+    if offset > CHUNK_SIZE_MASK as u64 {
+        return Err(CompressError::SizeOverflow(format!(
+            "{label} ({offset} bytes) exceeds 31-bit signed NSIS maximum ({CHUNK_SIZE_MASK})"
+        )));
+    }
+    Ok(offset as u32)
 }
 
 fn read_u32_le_opt<R: Read>(reader: &mut R) -> Result<Option<u32>> {
@@ -823,7 +911,7 @@ fn read_u32_le_opt<R: Read>(reader: &mut R) -> Result<Option<u32>> {
             }
             Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(map_io_to_compress_error(e)),
+            Err(e) => return Err(map_read_error(e)),
         }
     }
     Ok(Some(u32::from_le_bytes(buf)))
@@ -838,18 +926,114 @@ fn read_exact_mapped<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> Result<()> 
                 buf = &mut tmp[n..];
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(map_io_to_compress_error(e)),
+            Err(e) => return Err(map_read_error(e)),
         }
     }
     Ok(())
 }
 
-fn map_io_to_compress_error(err: io::Error) -> CompressError {
-    match err.kind() {
-        io::ErrorKind::UnexpectedEof => CompressError::UnexpectedEof,
-        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
-            CompressError::InvalidData(err.to_string())
-        }
-        _ => CompressError::Io(err),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn decode_via_dyn_read(data: &[u8], method: CompressionMethod) -> Result<Vec<u8>> {
+        let mut cursor = Cursor::new(data);
+        let reader: &mut dyn Read = &mut cursor;
+        let mut dec: NsisDecoder<&mut dyn Read> = NsisDecoder::new(reader, method)?;
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).map_err(map_read_error)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn nsis_decoder_dyn_read_none() {
+        assert_eq!(
+            decode_via_dyn_read(b"hello dyn", CompressionMethod::None).unwrap(),
+            b"hello dyn"
+        );
+    }
+
+    #[cfg(feature = "codec-zlib")]
+    #[test]
+    fn nsis_decoder_dyn_read_zlib() {
+        // Raw DEFLATE stream for "hello"
+        let raw_deflate = [0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00];
+        assert_eq!(
+            decode_via_dyn_read(&raw_deflate, CompressionMethod::Zlib).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[cfg(feature = "codec-bzip2")]
+    #[test]
+    fn nsis_decoder_dyn_read_bzip2() {
+        // Empty NSIS BZip2 stream (single EOS marker 0x17)
+        let empty_bz = [super::super::bzip2::EOS_MARKER];
+        assert_eq!(
+            decode_via_dyn_read(&empty_bz, CompressionMethod::Bzip2).unwrap(),
+            b""
+        );
+    }
+
+    #[cfg(feature = "codec-lzma")]
+    #[test]
+    fn nsis_decoder_dyn_read_lzma() {
+        // Compile-time + runtime check that `NsisDecoder<&mut dyn Read>` works with `LzmaStreamReader`.
+        // Valid 5-byte NSIS LZMA header + truncated payload must cleanly return UnexpectedEof.
+        let truncated_lzma = [0x5D, 0x00, 0x10, 0x00, 0x00];
+        assert!(matches!(
+            decode_via_dyn_read(&truncated_lzma, CompressionMethod::Lzma),
+            Err(CompressError::UnexpectedEof)
+        ));
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn writers_reject_31bit_offset_and_length_overflow() {
+        // NonSolidWriter at exact i32::MAX boundary
+        let mut nsw = NonSolidWriter::new(io::sink(), CompressOptions::none());
+        nsw.bytes_written = CHUNK_SIZE_MASK as u64 - 4;
+        nsw.datablock_start = 0;
+        // Writing 1 byte needs 5 bytes (4 prefix + 1 payload) -> exceeds 0x7FFF_FFFF.
+        assert!(matches!(
+            nsw.write_entry(b"a"),
+            Err(CompressError::SizeOverflow(_))
+        ));
+        assert!(matches!(
+            nsw.write_chunk(b"a"),
+            Err(CompressError::SizeOverflow(_))
+        ));
+        // Writing 0 bytes needs 4 bytes -> lands exactly at 0x7FFF_FFFF (succeeds),
+        // then next offset is 0x7FFF_FFFF and writing 0 bytes exceeds 0x7FFF_FFFF.
+        assert_eq!(nsw.write_entry(b"").unwrap(), CHUNK_SIZE_MASK as u64 - 4);
+        assert!(matches!(
+            nsw.write_entry(b""),
+            Err(CompressError::SizeOverflow(_))
+        ));
+
+        // NonSolidWriter offset already past 0x7FFF_FFFF
+        nsw.bytes_written = CHUNK_SIZE_MASK as u64 + 1;
+        assert!(matches!(
+            nsw.write_entry(b""),
+            Err(CompressError::SizeOverflow(_))
+        ));
+
+        // SolidStreamWriter at exact i32::MAX boundary
+        let mut sw = SolidStreamWriter::new(io::sink(), CompressOptions::none()).unwrap();
+        sw.uncompressed_written = CHUNK_SIZE_MASK as u64 - 4;
+        sw.datablock_start = 0;
+        assert!(matches!(
+            sw.write_entry(b"a"),
+            Err(CompressError::SizeOverflow(_))
+        ));
+        assert_eq!(sw.write_entry(b"").unwrap(), CHUNK_SIZE_MASK as u64 - 4);
+        assert!(matches!(
+            sw.write_entry(b""),
+            Err(CompressError::SizeOverflow(_))
+        ));
+        // Raw Write past 0x7FFF_FFFF fails with InvalidInput.
+        let io_err = sw.write(b"x").unwrap_err();
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
     }
 }

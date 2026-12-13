@@ -153,14 +153,11 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
         )
     })?;
     let manifest_path = workspace_root.join("Cargo.toml");
-    let cargo_target_dir = env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"));
+    let cargo_target_dir = resolve_cargo_target_dir(&workspace_root, &manifest_path);
 
     let out_dir = args
         .out_dir
-        .unwrap_or_else(|| workspace_root.join("target").join("stubs"));
+        .unwrap_or_else(|| cargo_target_dir.join("stubs"));
     fs::create_dir_all(&out_dir).map_err(|err| {
         CliError::io(
             format!("creating stub output directory '{}'", out_dir.display()),
@@ -174,6 +171,12 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
 
     for arch in arches {
         let triple = select_target_triple(arch, preferred_env, &installed_targets);
+        if !installed_targets.is_empty() && !installed_targets.iter().any(|t| t == &triple) {
+            return Err(CliError::BuildStubs(format!(
+                "Rust target '{triple}' is not installed. Install it with:\n  rustup target add {triple}"
+            )));
+        }
+
         let variants = match arch {
             StubArch::X86 => X86_VARIANTS,
             StubArch::X64 => X64_VARIANTS,
@@ -182,9 +185,12 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
         println!("Building stub ({}, target {})...", arch.label(), triple);
 
         for variant in variants {
-            println!("  cargo build --profile release-stub --features {}", variant.features);
-            let status = Command::new("cargo")
-                .arg("build")
+            println!(
+                "  cargo build --profile release-stub --features {}",
+                variant.features
+            );
+            let mut cmd = Command::new("cargo");
+            cmd.arg("build")
                 .arg("--manifest-path")
                 .arg(&manifest_path)
                 .arg("-p")
@@ -195,15 +201,17 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
                 .arg(&triple)
                 .arg("--no-default-features")
                 .arg("--features")
-                .arg(variant.features)
-                .status()
-                .map_err(|err| {
-                    CliError::BuildStubs(format!("failed to execute cargo build: {err}"))
-                })?;
+                .arg(variant.features);
+            apply_static_crt_rustflags(&mut cmd);
+
+            let status = cmd.status().map_err(|err| {
+                CliError::BuildStubs(format!("failed to execute cargo build: {err}"))
+            })?;
 
             if !status.success() {
                 return Err(CliError::BuildStubs(format!(
-                    "cargo build -p stub --profile release-stub --target {triple} --features {} failed with {status}",
+                    "cargo build -p stub --profile release-stub --target {triple} --features {} failed with {status}\n\
+                     hint: ensure the Rust target is installed with `rustup target add {triple}`",
                     variant.features
                 )));
             }
@@ -236,14 +244,20 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
         }
     }
 
-    // Ensure default `uninst.ico` is present in `out_dir` if available
+    // Ensure default `uninst.ico` is copied into `out_dir` if available
     let uninst_ico_dst = out_dir.join("uninst.ico");
-    if !uninst_ico_dst.is_file() {
-        if let Some(src_ico) = find_default_uninst_icon(&workspace_root) {
-            if fs::copy(&src_ico, &uninst_ico_dst).is_ok() {
-                copied_files.push(clean_path(&uninst_ico_dst));
-            }
-        }
+    if let Some(src_ico) = find_default_uninst_icon(&workspace_root) {
+        fs::copy(&src_ico, &uninst_ico_dst).map_err(|err| {
+            CliError::io(
+                format!(
+                    "copying '{}' to '{}'",
+                    src_ico.display(),
+                    uninst_ico_dst.display()
+                ),
+                err,
+            )
+        })?;
+        copied_files.push(clean_path(&uninst_ico_dst));
     }
 
     println!(
@@ -263,6 +277,53 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_cargo_target_dir(workspace_root: &Path, manifest_path: &Path) -> PathBuf {
+    if let Ok(out) = Command::new("cargo")
+        .args(["metadata", "--manifest-path"])
+        .arg(manifest_path)
+        .args(["--no-deps", "--format-version", "1"])
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(dir) = meta.get("target_directory").and_then(|v| v.as_str()) {
+                    if !dir.is_empty() {
+                        return PathBuf::from(dir);
+                    }
+                }
+            }
+        }
+    }
+    env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target"))
+}
+
+fn apply_static_crt_rustflags(cmd: &mut Command) {
+    if let Ok(encoded) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        if !encoded.is_empty() {
+            let next = if encoded.contains("+crt-static") {
+                encoded
+            } else {
+                format!("{encoded}\x1f-C\x1ftarget-feature=+crt-static")
+            };
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", next);
+            return;
+        }
+    }
+
+    let existing = env::var("RUSTFLAGS").unwrap_or_default();
+    let next = if existing.contains("+crt-static") {
+        existing
+    } else if existing.trim().is_empty() {
+        "-C target-feature=+crt-static".to_string()
+    } else {
+        format!("{existing} -C target-feature=+crt-static")
+    };
+    cmd.env("RUSTFLAGS", next);
 }
 
 fn detect_host_windows_env() -> &'static str {
@@ -310,20 +371,22 @@ fn select_target_triple(arch: StubArch, preferred_env: &str, installed: &[String
         StubArch::X86 => "i686",
         StubArch::X64 => "x86_64",
     };
+    let msvc = format!("{cpu}-pc-windows-msvc");
+    let gnu = format!("{cpu}-pc-windows-gnu");
+
+    // Prefer MSVC targets when installed so `-C target-feature=+crt-static` produces
+    // self-contained Win32 stubs with zero dynamic CRT or MinGW runtime dependencies.
+    if installed.iter().any(|t| t == &msvc) {
+        return msvc;
+    }
     let primary = format!("{cpu}-pc-windows-{preferred_env}");
     if installed.is_empty() || installed.iter().any(|t| t == &primary) {
         return primary;
     }
-    let alt_env = if preferred_env == "gnu" {
-        "msvc"
-    } else {
-        "gnu"
-    };
-    let fallback = format!("{cpu}-pc-windows-{alt_env}");
-    if installed.iter().any(|t| t == &fallback) {
-        return fallback;
+    if installed.iter().any(|t| t == &gnu) {
+        return gnu;
     }
-    primary
+    msvc
 }
 
 fn find_default_uninst_icon(workspace_root: &Path) -> Option<PathBuf> {

@@ -7,6 +7,9 @@
 //!   `uninst_proc` (`IDD_UNINST`), `PWP_COMPLETED`, and custom plug-in pages (`PWP_CUSTOM`)
 //! - `WM_CTLCOLOR*` handling (`SetCtlColors`), `BGGradient`, `BrandingText`, RTL,
 //!   language selection, `InstallDirRegKey`, disk space checks, and clipboard copy
+//!
+//! Lock hygiene: NO `StubState` lock guard is ever held across a Win32 UI/messaging call or
+//! NSIS script/plug-in callback.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -17,8 +20,8 @@ use rsis::format::{
     CH_FLAGS_AUTO_CLOSE, CH_FLAGS_COMP_ONLY_ON_CUSTOM, CH_FLAGS_DETAILS_NEVERSHOW,
     CH_FLAGS_DETAILS_SHOWDETAILS, CH_FLAGS_NO_CUSTOM, CH_FLAGS_PROGRESS_COLORED, INST_CLICK,
     INST_INSTDIR, LANG_BRANDING, LANG_BYTE, LANG_CAPTION, LANG_COPYDETAILS, LANG_GIGA, LANG_KILO,
-    LANG_MEGA, LANG_SPACE_AVAIL, LANG_SPACE_REQ, NSISPIAPIVER_CURR, NSIS_MAX_INST_TYPES,
-    NSIS_MAX_STRLEN, NSIS_INSTDIR_INVALID, NSIS_INSTDIR_NOT_ENOUGH_SPACE, PF_BACK_ENABLE,
+    LANG_MEGA, LANG_SPACE_AVAIL, LANG_SPACE_REQ, NSISPIAPIVER_CURR, NSIS_INSTDIR_INVALID,
+    NSIS_INSTDIR_NOT_ENOUGH_SPACE, NSIS_MAX_INST_TYPES, NSIS_MAX_STRLEN, PF_BACK_ENABLE,
     PF_BACK_SHOW, PF_CANCEL_ENABLE, PF_DIR_NO_BTN_DISABLE, PF_LICENSE_FORCE_SELECTION,
     PF_LICENSE_SELECTED, PF_NEXT_ENABLE, PWP_COMPLETED, PWP_DIR, PWP_INSTFILES, PWP_LICENSE,
     PWP_SELCOM, PWP_UNINST, SF_BOLD, SF_EXPAND, SF_NAMECHG, SF_PSELECTED, SF_RO, SF_SECGRP,
@@ -29,8 +32,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateBrushIndirect, DeleteObject, GetSysColor, InvalidateRect, ScreenToClient, SetBkColor,
-    SetBkMode, SetTextColor, HDC, LOGBRUSH,
+    CreateBrushIndirect, DeleteObject, GetSysColor, ScreenToClient, SetBkColor, SetBkMode,
+    SetTextColor, HDC, LOGBRUSH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES,
@@ -38,6 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows_sys::Win32::System::Registry::HKEY;
 use windows_sys::Win32::System::Threading::CreateThread;
 use windows_sys::Win32::UI::Controls::{
     CheckDlgButton, ImageList_AddMasked, ImageList_Create, ImageList_Destroy, BST_CHECKED,
@@ -59,8 +63,10 @@ use windows_sys::Win32::UI::Shell::{
     BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
     SEE_MASK_FLAG_DDEWAIT, SEE_MASK_FLAG_NO_UI,
 };
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallWindowProcW, CreateDialogParamW, CreatePopupMenu, DestroyWindow,
+    AppendMenuW, CallWindowProcW, CreateDialogParamW, CreatePopupMenu, DestroyMenu, DestroyWindow,
     DialogBoxParamW, EnableMenuItem, EndDialog, GetClassInfoW, GetClientRect, GetDlgItem,
     GetDlgItemTextW, GetMessagePos, GetSystemMenu, GetSystemMetrics, GetWindowRect,
     IsWindowVisible, LoadCursorW, LoadImageW, RegisterClassW, SendMessageW, SetCursor,
@@ -87,7 +93,9 @@ extern "system" {
 }
 
 use crate::bgbg::create_bg_window;
-use crate::components::{get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type};
+use crate::components::{
+    get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type,
+};
 use crate::exec::{execute_callback_function, execute_code_segment};
 use crate::plugin::NSPIM_GUIUNLOAD;
 use crate::resource_ids::{
@@ -96,23 +104,27 @@ use crate::resource_ids::{
     IDC_CHILDRECT, IDC_COMBO1, IDC_DIR, IDC_EDIT1, IDC_INTROTEXT, IDC_LICENSEAGREE,
     IDC_LICENSEDISAGREE, IDC_LIST1, IDC_PROGRESS, IDC_SELDIRTEXT, IDC_SHOWDETAILS,
     IDC_SPACEAVAILABLE, IDC_SPACEREQUIRED, IDC_TEXT1, IDC_TEXT2, IDC_TREE1, IDC_UNINSTFROM,
-    IDC_VERSTR, IDB_BITMAP1, IDD_INST, IDI_ICON2, NOTIFY_BYE_BYE, SF_RTF, SF_TEXT, SF_UNICODE,
+    IDC_VERSTR, IDB_BITMAP1, IDD_INST, IDI_ICON2, NOTIFY_BYE_BYE, SF_RTF, SF_TEXT,
     WM_IN_UPDATEMSG, WM_NOTIFY_CUSTOM_READY, WM_NOTIFY_INIGO_MONTOYA, WM_NOTIFY_INSTPROC_DONE,
     WM_NOTIFY_INSTTYPE_CHANGED, WM_NOTIFY_OUTER_NEXT, WM_NOTIFY_SELCHANGE, WM_NOTIFY_START,
     WM_TREEVIEW_KEYHACK,
 };
-use crate::state::{active_state_ptr, with_active_state, RuntimeCtlColors, StubState};
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
+use crate::resource_ids::SF_UNICODE;
+use crate::state::{with_active_state, RuntimeCtlColors, StubState};
 use crate::string_eval::get_nsis_string;
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use crate::tchar::acp_bytes_to_str;
 use crate::tchar::{
-    add_trailing_slash, from_wide, myatoi, myitoa, str_to_acp_bytes, to_wide, trim_slash_to_end,
-    validate_filename_str, validpathspec, IS_UNICODE,
+    add_trailing_slash, from_wide, myatoi, myitoa, push_u32_dec, str_to_acp_bytes, to_wide,
+    trim_slash_to_end, tstr_eq_ignore_case, validate_filename_str, validpathspec, IS_UNICODE,
 };
 use crate::win32_util::{
     enable_sh_autocomplete, is_valid_instpath, load_system_library, my_reg_get_str,
     my_shell_execute_ex,
 };
 
-// ListView color messages (missing from minimal constants or explicit for clarity)
+// ListView color messages
 const LVM_SETBKCOLOR: u32 = 0x1001;
 const LVM_SETTEXTCOLOR: u32 = 0x1024;
 const LVM_SETTEXTBKCOLOR: u32 = 0x1026;
@@ -157,10 +169,18 @@ struct CharRange {
     cp_max: i32,
 }
 
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
 #[repr(C, packed(4))]
 struct TextRangeW {
     chrg: CharRange,
     lpstr_text: *mut u16,
+}
+
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+#[repr(C, packed(4))]
+struct TextRangeA {
+    chrg: CharRange,
+    lpstr_text: *mut u8,
 }
 
 type EditStreamCallback = unsafe extern "system" fn(usize, *mut u8, i32, *mut i32) -> u32;
@@ -300,10 +320,10 @@ fn set_window_text_w(hwnd: HWND, text: &str) {
 }
 
 fn set_next_def(state: &StubState) {
-    let btn = if state.exec_flags().abort != 0 {
-        state.hwnd_cancel
+    let btn = if state.exec_flags_snapshot().abort != 0 {
+        state.hwnd_cancel()
     } else {
-        state.hwnd_ok
+        state.hwnd_ok()
     };
     if !btn.is_null() {
         unsafe {
@@ -313,50 +333,54 @@ fn set_next_def(state: &StubState) {
 }
 
 fn enable_next(state: &StubState, enable: bool) {
-    if !state.hwnd_ok.is_null() {
+    let ok = state.hwnd_ok();
+    if !ok.is_null() {
         unsafe {
-            EnableWindow(state.hwnd_ok, if enable { 1 } else { 0 });
+            EnableWindow(ok, if enable { 1 } else { 0 });
         }
     }
 }
 
 fn set_active_ctl(state: &StubState, h_ctl: HWND) {
-    if !state.hwnd_parent.is_null() && !h_ctl.is_null() {
+    let parent = state.hwnd_parent();
+    if !parent.is_null() && !h_ctl.is_null() {
         unsafe {
-            SendMessageW(state.hwnd_parent, WM_NEXTDLGCTL, h_ctl as usize, 1);
+            SendMessageW(parent, WM_NEXTDLGCTL, h_ctl as usize, 1);
         }
     }
 }
 
 fn notify_cur_wnd(state: &StubState, msg: u32) {
-    if !state.hwnd_cur.is_null() {
+    let cur = state.hwnd_cur();
+    if !cur.is_null() {
         unsafe {
-            SendMessageW(state.hwnd_cur, msg, 0, 0);
+            SendMessageW(cur, msg, 0, 0);
         }
     }
 }
 
-fn outer_notify(state: &mut StubState, delta: isize) {
+fn outer_notify(state: &StubState, delta: isize) {
     if delta == NOTIFY_BYE_BYE {
-        state.quit_flag += 1;
+        state.inc_quit_flag();
     }
-    if !state.hwnd_parent.is_null() {
+    let parent = state.hwnd_parent();
+    if !parent.is_null() {
         unsafe {
-            SendMessageW(state.hwnd_parent, WM_NOTIFY_OUTER_NEXT, delta as usize, 0);
+            SendMessageW(parent, WM_NOTIFY_OUTER_NEXT, delta as usize, 0);
         }
     }
 }
 
 /// Exact port of `Ui.c::update_caption`.
-pub fn update_caption(state: &mut StubState) -> String {
+pub fn update_caption(state: &StubState) -> String {
     let cap = get_nsis_string(state, LANG_CAPTION);
-    state.caption = cap.clone();
-    set_window_text_w(state.hwnd_bg, &cap);
+    state.lock_core().caption = cap.clone();
+    set_window_text_w(state.hwnd_bg(), &cap);
     cap
 }
 
 /// Exact port of `Ui.c::set_language`.
-pub fn set_language(state: &mut StubState) {
+pub fn set_language(state: &StubState) {
     if state.lang_tables.is_empty() {
         return;
     }
@@ -380,50 +404,74 @@ pub fn set_language(state: &mut StubState) {
         }
     };
 
-    state.cur_lang_idx = selected_idx;
     let lt = &state.lang_tables[selected_idx];
-    state.dlg_offset = lt.dlg_offset;
+    let dlg_offset = lt.dlg_offset;
     let rtl = lt.rtl;
     let lang_id = lt.lang_id;
-    state.exec_flags_mut().rtl = rtl;
+
+    let sec_ptrs: Vec<i32> = {
+        let mut core = state.lock_core();
+        core.cur_lang_idx = selected_idx;
+        core.dlg_offset = dlg_offset;
+        core.sections.iter().map(|s| s.meta.name_ptr).collect()
+    };
+    state.with_exec_flags(|ef| ef.rtl = rtl);
     state.set_language_var(&myitoa(lang_id as i32));
 
     update_caption(state);
 
-    // Reload section names for the selected language
-    let sec_ptrs: Vec<i32> = state.sections.iter().map(|s| s.meta.name_ptr).collect();
+    // Reload section names for the selected language (evaluate outside core lock).
     for (i, ptr) in sec_ptrs.into_iter().enumerate() {
         if ptr != 0 {
             let name = get_nsis_string(state, ptr);
-            state.sections[i].name = name;
+            let mut core = state.lock_core();
+            if let Some(sec) = core.sections.get_mut(i) {
+                sec.name = name;
+            }
         }
     }
 }
 
 /// Exact port of `Ui.c::update_status_text`.
-pub fn update_status_text(state: &mut StubState, strtab: i32, text2: Option<&str>) {
-    let linsthwnd = state.hwnd_inst_list;
+pub fn update_status_text(state: &StubState, strtab: i32, text2: Option<&str>) {
+    let linsthwnd = state.hwnd_inst_list();
     if linsthwnd.is_null() {
         return;
     }
-    let updateflag = state.exec_flags().status_update;
+    let updateflag = state.exec_flags_snapshot().status_update;
 
-    if (updateflag & 1) == 0 {
-        state.status_tmp = get_nsis_string(state, strtab);
-    }
+    let fresh_base = if (updateflag & 1) == 0 {
+        Some(get_nsis_string(state, strtab))
+    } else {
+        None
+    };
 
-    let base_len = state.status_tmp.len();
-    if let Some(t2) = text2 {
-        if base_len + t2.len() >= NSIS_MAX_STRLEN * 2 {
-            return;
+    let display_w = {
+        let mut core = state.lock_core();
+        if let Some(base) = fresh_base {
+            core.status_tmp = base;
         }
-        state.status_tmp.push_str(t2);
-    }
-
-    let display_w = to_wide(&state.status_tmp);
+        let base_len = core.status_tmp.len();
+        if let Some(t2) = text2 {
+            if base_len + t2.len() >= NSIS_MAX_STRLEN * 2 {
+                return;
+            }
+            core.status_tmp.push_str(t2);
+        }
+        let w = to_wide(&core.status_tmp);
+        if (updateflag & 1) != 0 {
+            core.status_tmp.truncate(base_len);
+        }
+        w
+    };
 
     if (updateflag & 4) == 0 {
-        set_window_text_w(state.hwnd_inst_text, &state.status_tmp);
+        let inst_text = state.hwnd_inst_text();
+        if !inst_text.is_null() {
+            unsafe {
+                SetWindowTextW(inst_text, display_w.as_ptr());
+            }
+        }
     }
     if (updateflag & 2) == 0 {
         unsafe {
@@ -443,34 +491,40 @@ pub fn update_status_text(state: &mut StubState, strtab: i32, text2: Option<&str
             SendMessageW(linsthwnd, LVM_ENSUREVISIBLE, item.iItem as usize, 0);
         }
     }
-
-    if (updateflag & 1) != 0 {
-        state.status_tmp.truncate(base_len);
-    }
 }
 
 /// Exact port of `Ui.c::ui_doinstall`.
-pub fn ui_doinstall(state: &mut StubState) -> i32 {
+pub fn ui_doinstall(state: &StubState) -> i32 {
     // 1. Detect default UI language
     let ui_lang = unsafe { GetUserDefaultUILanguage() };
     state.set_language_var(&myitoa(ui_lang as i32));
     set_language(state);
 
     // 2. Initialize autoclose and plugin API version
-    let auto_close = (state.header.flags & CH_FLAGS_AUTO_CLOSE) as i32;
-    state.exec_flags_mut().autoclose = auto_close;
-    state.exec_flags_mut().plugin_api_version = NSISPIAPIVER_CURR;
+    let (hdr_flags, reg_rootkey, reg_key_ptr, reg_val_ptr, inst_dir_ptr) = {
+        let core = state.lock_core();
+        (
+            core.header.flags,
+            core.header.install_reg_rootkey,
+            core.header.install_reg_key_ptr,
+            core.header.install_reg_value_ptr,
+            core.header.install_directory_ptr,
+        )
+    };
+    state.with_exec_flags(|ef| {
+        ef.autoclose = (hdr_flags & CH_FLAGS_AUTO_CLOSE) as i32;
+        ef.plugin_api_version = NSISPIAPIVER_CURR;
+    });
 
     // 3. Read InstallDirRegKey if current $INSTDIR isn't valid
-    if !is_valid_instpath(state.header.flags, &state.instdir())
-        && state.header.install_reg_key_ptr != 0
-    {
-        let root = (state.header.install_reg_rootkey as usize) as _;
-        let sub = state.get_nsis_string_np(state.header.install_reg_key_ptr.max(0) as usize);
-        let val = state.get_nsis_string_np(state.header.install_reg_value_ptr.max(0) as usize);
+    if !is_valid_instpath(hdr_flags, &state.instdir()) && reg_key_ptr != 0 {
+        // Sign-extend predefined 32-bit HKEY_* constants on 64-bit targets (M2).
+        let root = (reg_rootkey as i32 as isize) as HKEY;
+        let sub = state.get_nsis_string_np(reg_key_ptr.max(0) as usize);
+        let val = state.get_nsis_string_np(reg_val_ptr.max(0) as usize);
         let reg_val = my_reg_get_str(
-            state.os_info(),
-            state.exec_flags().alter_reg_view,
+            &state.os_info(),
+            state.exec_flags_snapshot().alter_reg_view,
             root,
             &sub,
             &val,
@@ -479,16 +533,19 @@ pub fn ui_doinstall(state: &mut StubState) -> i32 {
         if !reg_val.is_empty() {
             let mut p = reg_val.as_str();
             if let Some(rest) = p.strip_prefix('"') {
-                p = rest.split('"').next().unwrap_or(rest);
+                p = match rest.as_bytes().iter().position(|&b| b == b'"') {
+                    Some(idx) => &rest[..idx],
+                    None => rest,
+                };
             }
-            let mut candidate = p.to_string();
-            if candidate.len() > 4 && candidate[candidate.len() - 4..].eq_ignore_ascii_case(".exe")
-            {
+            let mut candidate = String::from(p);
+            let bytes = candidate.as_bytes();
+            if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
                 let w = to_wide(&candidate);
                 let attr = unsafe { GetFileAttributesW(w.as_ptr()) };
                 if attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 {
-                    let (dir, _) = trim_slash_to_end(&candidate);
-                    candidate = dir.to_string();
+                    let dir_len = trim_slash_to_end(&candidate).0.len();
+                    candidate.truncate(dir_len);
                 }
             }
             add_trailing_slash(&mut candidate);
@@ -496,13 +553,13 @@ pub fn ui_doinstall(state: &mut StubState) -> i32 {
         }
     }
 
-    if !is_valid_instpath(state.header.flags, &state.instdir()) {
-        let default_dir = get_nsis_string(state, state.header.install_directory_ptr);
+    if !is_valid_instpath(hdr_flags, &state.instdir()) {
+        let default_dir = get_nsis_string(state, inst_dir_ptr);
         state.set_instdir(&default_dir);
     }
 
     // 4. Load main icon and create BGGradient window (if enabled)
-    state.hicon = unsafe {
+    let hicon = unsafe {
         LoadImageW(
             state.hinstance,
             IDI_ICON2 as usize as *const u16,
@@ -512,6 +569,7 @@ pub fn ui_doinstall(state: &mut StubState) -> i32 {
             LR_DEFAULTSIZE | LR_SHARED,
         )
     };
+    state.set_hicon(hicon);
     if !create_bg_window(state) {
         return 0;
     }
@@ -523,16 +581,17 @@ pub fn ui_doinstall(state: &mut StubState) -> i32 {
     set_language(state);
 
     // 6. GUI vs Silent execution
-    if state.exec_flags().silent == 0 {
-        if !state.hwnd_bg.is_null() {
+    if state.exec_flags_snapshot().silent == 0 {
+        let hwnd_bg = state.hwnd_bg();
+        if !hwnd_bg.is_null() {
             unsafe {
-                ShowWindow(state.hwnd_bg, SW_SHOW);
+                ShowWindow(hwnd_bg, SW_SHOW);
             }
         }
 
         load_richedit_library();
 
-        let dlg_id = (IDD_INST as i32 + state.dlg_offset) as u16;
+        let dlg_id = (IDD_INST as i32 + state.lock_core().dlg_offset) as u16;
         let ret = unsafe {
             DialogBoxParamW(
                 state.hinstance,
@@ -544,12 +603,12 @@ pub fn ui_doinstall(state: &mut StubState) -> i32 {
         };
 
         let _ = execute_callback_function(state, CallbackKind::OnGuiEnd);
-        state.plugins.send_msg_to_all(NSPIM_GUIUNLOAD);
+        state.send_plugin_msg(NSPIM_GUIUNLOAD);
         ret
     } else {
         let failed = run_sections_install(state, null_mut());
         if failed != 0 {
-            if state.quit_flag == 0 {
+            if state.quit_flag() == 0 {
                 let _ = execute_callback_function(state, CallbackKind::OnInstFailed);
             }
             2
@@ -592,58 +651,69 @@ unsafe extern "system" fn dialog_proc(
 ) -> isize {
     if u_msg == WM_INITDIALOG || u_msg == WM_NOTIFY_OUTER_NEXT {
         return with_active_state(|state| {
-            state.delta = w_param as i32;
+            state.lock_core().delta = w_param as i32;
 
             if u_msg == WM_INITDIALOG {
-                state.hwnd_parent = hwnd_dlg;
-                state.hwnd_ok = GetDlgItem(hwnd_dlg, IDOK);
-                state.hwnd_cancel = GetDlgItem(hwnd_dlg, IDCANCEL);
+                state.set_hwnd_parent(hwnd_dlg);
+                state.set_hwnd_ok(GetDlgItem(hwnd_dlg, IDOK));
+                state.set_hwnd_cancel(GetDlgItem(hwnd_dlg, IDCANCEL));
                 set_dlg_item_text_from_lang(state, hwnd_dlg, IDC_VERSTR, LANG_BRANDING);
-                set_class_long_ptr(hwnd_dlg, GCLP_HICON, state.hicon as isize);
-                state.quit_flag = execute_callback_function(state, CallbackKind::OnGuiInit);
-                state.delta = 1;
+                set_class_long_ptr(hwnd_dlg, GCLP_HICON, state.hicon() as isize);
+                let qf = execute_callback_function(state, CallbackKind::OnGuiInit);
+                state.set_quit_flag(qf);
+                state.lock_core().delta = 1;
             }
 
-            if state.cur_page >= 0 {
-                if let Some(prev_page) = state.pages.get(state.cur_page as usize).copied() {
-                    if state.delta == 1
-                        && execute_code_segment(state, prev_page.leavefunc, null_mut()) != 0
-                    {
-                        if !state.hwnd_cur.is_null() {
-                            SendMessageW(state.hwnd_cur, WM_IN_UPDATEMSG, 0, 1);
-                        }
-                        return if state.quit_flag == 0 { 1 } else { 0 };
+            let prev_info = {
+                let core = state.lock_core();
+                if core.cur_page >= 0 {
+                    core.pages
+                        .get(core.cur_page as usize)
+                        .copied()
+                        .map(|p| (p, core.delta))
+                } else {
+                    None
+                }
+            };
+            if let Some((prev_page, delta)) = prev_info {
+                if delta == 1 && execute_code_segment(state, prev_page.leavefunc, null_mut()) != 0 {
+                    let cur = state.hwnd_cur();
+                    if !cur.is_null() {
+                        SendMessageW(cur, WM_IN_UPDATEMSG, 0, 1);
                     }
-                    // Custom page: plugins handle WM_NOTIFY_OUTER_NEXT themselves
-                    if prev_page.dlg_id == 0 {
-                        return 0;
-                    }
+                    return if state.quit_flag() == 0 { 1 } else { 0 };
+                }
+                // Custom page: plugins handle WM_NOTIFY_OUTER_NEXT themselves
+                if prev_page.dlg_id == 0 {
+                    return 0;
                 }
             }
 
             notify_cur_wnd(state, WM_NOTIFY_INIGO_MONTOYA);
 
             loop {
-                state.cur_page += state.delta;
+                let (cur_page, pages_len) = {
+                    let mut core = state.lock_core();
+                    core.cur_page += core.delta;
+                    (core.cur_page, core.pages.len())
+                };
 
-                if state.cur_page == state.pages.len() as i32 {
+                if cur_page == pages_len as i32 {
                     let _ = execute_callback_function(state, CallbackKind::OnInstSuccess);
                 }
 
-                if state.quit_flag != 0
-                    || state.cur_page < 0
-                    || (state.cur_page as usize) >= state.pages.len()
-                {
-                    if !state.hwnd_cur.is_null() {
-                        DestroyWindow(state.hwnd_cur);
-                        state.hwnd_cur = null_mut();
+                if state.quit_flag() != 0 || cur_page < 0 || (cur_page as usize) >= pages_len {
+                    let old_cur = state.swap_hwnd_cur(null_mut());
+                    if !old_cur.is_null() {
+                        DestroyWindow(old_cur);
                     }
-                    state.hwnd_parent = null_mut();
-                    EndDialog(hwnd_dlg, state.retcode as isize);
+                    state.set_hwnd_parent(null_mut());
+                    let retcode = state.lock_core().retcode;
+                    EndDialog(hwnd_dlg, retcode as isize);
                     break;
                 }
 
-                let this_page = state.pages[state.cur_page as usize];
+                let this_page = state.lock_core().pages[cur_page as usize];
                 let mut pflags = this_page.flags;
 
                 let click_next = get_nsis_string(state, this_page.clicknext);
@@ -653,17 +723,21 @@ unsafe extern "system" fn dialog_proc(
                 set_dlg_item_text_from_lang(state, hwnd_dlg, IDCANCEL, this_page.cancel);
 
                 let hwnd_back = GetDlgItem(hwnd_dlg, IDC_BACK);
+                let aborted = state.exec_flags_snapshot().abort != 0;
 
-                if state.exec_flags().abort != 0 {
+                if aborted {
                     pflags &= !(PF_BACK_ENABLE | PF_NEXT_ENABLE);
                     pflags |= PF_CANCEL_ENABLE;
                 }
 
                 ShowWindow(hwnd_back, (pflags & PF_BACK_SHOW) as i32);
-                EnableWindow(hwnd_back, if (pflags & PF_BACK_ENABLE) != 0 { 1 } else { 0 });
+                EnableWindow(
+                    hwnd_back,
+                    if (pflags & PF_BACK_ENABLE) != 0 { 1 } else { 0 },
+                );
                 enable_next(state, (pflags & PF_NEXT_ENABLE) != 0);
                 EnableWindow(
-                    state.hwnd_cancel,
+                    state.hwnd_cancel(),
                     if (pflags & PF_CANCEL_ENABLE) != 0 { 1 } else { 0 },
                 );
 
@@ -677,16 +751,16 @@ unsafe extern "system" fn dialog_proc(
 
                 SendMessageW(hwnd_back, BM_SETSTYLE, BS_PUSHBUTTON as usize, 1);
 
-                if state.exec_flags().abort != 0 {
+                if aborted {
                     SendMessageW(hwnd_dlg, DM_SETDEFID, IDCANCEL as usize, 0);
-                    set_active_ctl(state, state.hwnd_cancel);
+                    set_active_ctl(state, state.hwnd_cancel());
                 } else {
-                    set_active_ctl(state, state.hwnd_ok);
+                    set_active_ctl(state, state.hwnd_ok());
                 }
 
-                let base_cap = update_caption(state);
+                let mut full_cap = update_caption(state);
                 let page_cap = get_nsis_string(state, this_page.caption);
-                let full_cap = format!("{base_cap}{page_cap}");
+                full_cap.push_str(&page_cap);
                 set_window_text_w(hwnd_dlg, &full_cap);
 
                 // Call prefunc (or custom page show function); Abort or custom page advances
@@ -697,12 +771,13 @@ unsafe extern "system" fn dialog_proc(
                 }
 
                 if this_page.wndproc_id != PWP_COMPLETED {
-                    if !state.hwnd_cur.is_null() {
-                        DestroyWindow(state.hwnd_cur);
-                        state.hwnd_cur = null_mut();
+                    let old_cur = state.swap_hwnd_cur(null_mut());
+                    if !old_cur.is_null() {
+                        DestroyWindow(old_cur);
                     }
                 } else {
-                    if state.exec_flags().abort == 0 && state.exec_flags().autoclose != 0 {
+                    let ef = state.exec_flags_snapshot();
+                    if ef.abort == 0 && ef.autoclose != 0 {
                         continue;
                     }
                     return 0;
@@ -710,15 +785,16 @@ unsafe extern "system" fn dialog_proc(
 
                 if this_page.dlg_id > 0 {
                     let proc = page_dlg_proc(this_page.wndproc_id);
-                    let child_id = (this_page.dlg_id + state.dlg_offset) as u16;
+                    let dlg_offset = state.lock_core().dlg_offset;
+                    let child_id = (this_page.dlg_id + dlg_offset) as u16;
                     let cur = CreateDialogParamW(
                         state.hinstance,
                         child_id as usize as *const u16,
                         hwnd_dlg,
                         proc,
-                        state.cur_page as LPARAM,
+                        cur_page as LPARAM,
                     );
-                    state.hwnd_cur = cur;
+                    state.set_hwnd_cur(cur);
                     if !cur.is_null() {
                         set_dlg_item_text_from_lang(state, cur, IDC_INTROTEXT, this_page.parms[0]);
 
@@ -740,7 +816,7 @@ unsafe extern "system" fn dialog_proc(
                         );
 
                         let _ = execute_code_segment(state, this_page.showfunc, null_mut());
-                        if state.quit_flag != 0 {
+                        if state.quit_flag() != 0 {
                             return 0;
                         }
                         ShowWindow(cur, SW_SHOWNA);
@@ -750,9 +826,9 @@ unsafe extern "system" fn dialog_proc(
                 break;
             }
 
-            if !state.ui_dlg_visible && !state.hwnd_cur.is_null() {
+            if !state.ui_dlg_visible() && !state.hwnd_cur().is_null() {
                 ShowWindow(hwnd_dlg, SW_SHOWDEFAULT);
-                state.ui_dlg_visible = true;
+                state.set_ui_dlg_visible(true);
             }
             0
         })
@@ -760,34 +836,32 @@ unsafe extern "system" fn dialog_proc(
     }
 
     if u_msg == WM_WINDOWPOSCHANGED {
-        let _ = with_active_state(|state| {
-            if !state.hwnd_bg.is_null() {
-                SetWindowPos(
-                    state.hwnd_bg,
-                    hwnd_dlg,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-            }
-        });
+        let bg = with_active_state(|s| s.hwnd_bg()).unwrap_or(null_mut());
+        if !bg.is_null() {
+            SetWindowPos(
+                bg,
+                hwnd_dlg,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
     }
 
     if u_msg == WM_SIZE {
-        let _ = with_active_state(|state| {
-            if !state.hwnd_bg.is_null() {
-                ShowWindow(
-                    state.hwnd_bg,
-                    if w_param == SIZE_MINIMIZED as usize {
-                        SW_HIDE
-                    } else {
-                        SW_SHOW
-                    },
-                );
-            }
-        });
+        let bg = with_active_state(|s| s.hwnd_bg()).unwrap_or(null_mut());
+        if !bg.is_null() {
+            ShowWindow(
+                bg,
+                if w_param == SIZE_MINIMIZED as usize {
+                    SW_HIDE
+                } else {
+                    SW_SHOW
+                },
+            );
+        }
         if w_param == SIZE_MAXIMIZED as usize {
             let style = get_window_long_ptr(hwnd_dlg, GWL_STYLE) as u32;
             let mask = WS_MAXIMIZEBOX | WS_MAXIMIZE | WS_MINIMIZE;
@@ -799,13 +873,14 @@ unsafe extern "system" fn dialog_proc(
 
     if u_msg == WM_NOTIFY_CUSTOM_READY {
         let _ = with_active_state(|state| {
-            if !state.hwnd_cur.is_null() {
-                DestroyWindow(state.hwnd_cur);
+            let new_cur = w_param as HWND;
+            let old_cur = state.swap_hwnd_cur(new_cur);
+            if !old_cur.is_null() {
+                DestroyWindow(old_cur);
             }
-            state.hwnd_cur = w_param as HWND;
-            if !state.ui_dlg_visible && !state.hwnd_cur.is_null() {
+            if !state.ui_dlg_visible() && !new_cur.is_null() {
                 ShowWindow(hwnd_dlg, SW_SHOWDEFAULT);
-                state.ui_dlg_visible = true;
+                state.set_ui_dlg_visible(true);
             }
         });
         return 0;
@@ -829,19 +904,22 @@ unsafe extern "system" fn dialog_proc(
 
             if id == IDOK {
                 outer_notify(state, 1);
-            } else if id == IDC_BACK && state.cur_page > 0 {
+            } else if id == IDC_BACK && state.lock_core().cur_page > 0 {
                 outer_notify(state, -1);
             } else if id == IDCANCEL {
-                if state.exec_flags().abort != 0 {
+                if state.exec_flags_snapshot().abort != 0 {
                     let _ = execute_callback_function(state, CallbackKind::OnInstFailed);
-                    state.retcode = 2;
+                    state.lock_core().retcode = 2;
                     outer_notify(state, NOTIFY_BYE_BYE);
                 } else if execute_callback_function(state, CallbackKind::OnUserAbort) == 0 {
-                    state.retcode = 1;
+                    state.lock_core().retcode = 1;
                     outer_notify(state, NOTIFY_BYE_BYE);
                 }
-            } else if !state.hwnd_cur.is_null() {
-                SendMessageW(state.hwnd_cur, WM_COMMAND, w_param, l_param);
+            } else {
+                let cur = state.hwnd_cur();
+                if !cur.is_null() {
+                    SendMessageW(cur, WM_COMMAND, w_param, l_param);
+                }
             }
             handle_static_bk_color(u_msg, w_param, l_param)
         })
@@ -875,15 +953,16 @@ unsafe extern "system" fn stream_license_cb(
     pcb: *mut i32,
 ) -> u32 {
     with_active_state(|state| {
-        let rem = state.lic_stream_bytes.len().saturating_sub(state.lic_stream_pos);
+        let mut core = state.lock_core();
+        let rem = core.lic_stream_bytes.len().saturating_sub(core.lic_stream_pos);
         let to_copy = rem.min(cb.max(0) as usize);
         if to_copy > 0 && !pb_buff.is_null() {
             std::ptr::copy_nonoverlapping(
-                state.lic_stream_bytes.as_ptr().add(state.lic_stream_pos),
+                core.lic_stream_bytes.as_ptr().add(core.lic_stream_pos),
                 pb_buff,
                 to_copy,
             );
-            state.lic_stream_pos += to_copy;
+            core.lic_stream_pos += to_copy;
         }
         if !pcb.is_null() {
             *pcb = to_copy as i32;
@@ -901,7 +980,13 @@ unsafe extern "system" fn license_proc(
     if u_msg == WM_INITDIALOG {
         let _ = with_active_state(|state| {
             let page_idx = l_param as usize;
-            let Some(page) = state.pages.get(page_idx).copied() else {
+            let Some((page, lbg)) = ({
+                let core = state.lock_core();
+                core.pages
+                    .get(page_idx)
+                    .copied()
+                    .map(|p| (p, core.header.license_bg))
+            }) else {
                 return;
             };
 
@@ -910,18 +995,33 @@ unsafe extern "system" fn license_proc(
             let lt = chars.next().map_or(SF_TEXT, |c| c as usize);
             let body: &str = chars.as_str();
 
-            let (stream_fmt, stream_bytes) = if lt == SF_RTF {
-                (SF_RTF, str_to_acp_bytes(body))
-            } else {
-                let mut bytes = Vec::with_capacity(body.len() * 2);
-                for cu in body.encode_utf16() {
-                    bytes.extend_from_slice(&cu.to_le_bytes());
+            #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+            let (stream_fmt, stream_bytes, text_units) = {
+                let units = body.encode_utf16().count();
+                if lt == SF_RTF {
+                    (SF_RTF, str_to_acp_bytes(body), units)
+                } else {
+                    let mut bytes = Vec::with_capacity(units * 2);
+                    for cu in body.encode_utf16() {
+                        bytes.extend_from_slice(&cu.to_le_bytes());
+                    }
+                    (SF_TEXT | SF_UNICODE, bytes, units)
                 }
-                (SF_TEXT | SF_UNICODE, bytes)
             };
 
-            state.lic_stream_bytes = stream_bytes;
-            state.lic_stream_pos = 0;
+            #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+            let (stream_fmt, stream_bytes, text_units) = {
+                let bytes = str_to_acp_bytes(body);
+                let units = bytes.len();
+                let fmt = if lt == SF_RTF { SF_RTF } else { SF_TEXT };
+                (fmt, bytes, units)
+            };
+
+            {
+                let mut core = state.lock_core();
+                core.lic_stream_bytes = stream_bytes;
+                core.lic_stream_pos = 0;
+            }
 
             let selected = (page.flags & PF_LICENSE_SELECTED) != 0
                 || (page.flags & PF_LICENSE_FORCE_SELECTION) == 0;
@@ -939,7 +1039,6 @@ unsafe extern "system" fn license_proc(
             let hw_lic = GetDlgItem(hwnd_dlg, IDC_EDIT1);
             set_active_ctl(state, hw_lic);
             SendMessageW(hw_lic, EM_AUTOURLDETECT, 1, 0);
-            let lbg = state.header.license_bg;
             let bg_color = if lbg >= 0 {
                 lbg as u32
             } else {
@@ -947,40 +1046,70 @@ unsafe extern "system" fn license_proc(
             };
             SendMessageW(hw_lic, EM_SETBKGNDCOLOR, 0, bg_color as LPARAM);
             SendMessageW(hw_lic, EM_SETEVENTMASK, 0, ENM_LINK | ENM_KEYEVENTS);
-            SendMessageW(hw_lic, EM_EXLIMITTEXT, 0, body.chars().count() as LPARAM);
+            SendMessageW(hw_lic, EM_EXLIMITTEXT, 0, text_units as LPARAM);
 
             let es = EditStream {
                 dw_cookie: 0,
                 dw_error: 0,
                 pfn_callback: stream_license_cb,
             };
-            SendMessageW(hw_lic, EM_STREAMIN, stream_fmt, &es as *const EditStream as LPARAM);
-            state.lic_ignore_wm_command = false;
+            #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+            SendMessageW(
+                hw_lic,
+                EM_STREAMIN,
+                stream_fmt,
+                &es as *const EditStream as LPARAM,
+            );
+            #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+            SendMessageA(
+                hw_lic,
+                EM_STREAMIN,
+                stream_fmt,
+                &es as *const EditStream as LPARAM,
+            );
+
+            state.lock_core().lic_ignore_wm_command = false;
         });
         return 0;
     }
 
     if u_msg == WM_COMMAND && hiword(w_param) as u32 == BN_CLICKED {
         let _ = with_active_state(|state| {
-            if !state.lic_ignore_wm_command {
-                if let Some(page) = state.pages.get_mut(state.cur_page as usize) {
-                    if (page.flags & PF_LICENSE_FORCE_SELECTION) != 0 {
-                        let checked = (SendMessageW(
-                            GetDlgItem(hwnd_dlg, IDC_LICENSEAGREE),
-                            BM_GETCHECK,
-                            0,
-                            0,
-                        ) as u32
-                            & BST_CHECKED)
-                            != 0;
+            let force_sel_page = {
+                let core = state.lock_core();
+                if core.lic_ignore_wm_command {
+                    None
+                } else {
+                    let idx = core.cur_page as usize;
+                    core.pages.get(idx).and_then(|p| {
+                        if (p.flags & PF_LICENSE_FORCE_SELECTION) != 0 {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            if let Some(page_idx) = force_sel_page {
+                let checked = (SendMessageW(
+                    GetDlgItem(hwnd_dlg, IDC_LICENSEAGREE),
+                    BM_GETCHECK,
+                    0,
+                    0,
+                ) as u32
+                    & BST_CHECKED)
+                    != 0;
+                {
+                    let mut core = state.lock_core();
+                    if let Some(page) = core.pages.get_mut(page_idx) {
                         page.flags &= !PF_LICENSE_SELECTED;
                         if checked {
                             page.flags |= PF_LICENSE_SELECTED;
                         }
-                        enable_next(state, checked);
-                        set_next_def(state);
                     }
                 }
+                enable_next(state, checked);
+                set_next_def(state);
             }
         });
     }
@@ -993,19 +1122,39 @@ unsafe extern "system" fn license_proc(
                 let cp_min = enlink.chrg.cp_min;
                 let cp_max = enlink.chrg.cp_max;
                 if cp_max > cp_min && ((cp_max - cp_min) as usize) < NSIS_MAX_STRLEN * 2 {
-                    let mut buf = vec![0u16; (cp_max - cp_min) as usize + 1];
-                    let tr = TextRangeW {
-                        chrg: CharRange { cp_min, cp_max },
-                        lpstr_text: buf.as_mut_ptr(),
-                    };
                     let hw_lic = GetDlgItem(hwnd_dlg, IDC_EDIT1);
-                    SendMessageW(
-                        hw_lic,
-                        EM_GETTEXTRANGE,
-                        0,
-                        &tr as *const TextRangeW as LPARAM,
-                    );
-                    let url = from_wide(&buf);
+                    let len = (cp_max - cp_min) as usize + 1;
+                    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+                    let url = {
+                        let mut buf = vec![0u16; len];
+                        let tr = TextRangeW {
+                            chrg: CharRange { cp_min, cp_max },
+                            lpstr_text: buf.as_mut_ptr(),
+                        };
+                        SendMessageW(
+                            hw_lic,
+                            EM_GETTEXTRANGE,
+                            0,
+                            &tr as *const TextRangeW as LPARAM,
+                        );
+                        from_wide(&buf)
+                    };
+                    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+                    let url = {
+                        let mut buf = vec![0u8; len];
+                        let tr = TextRangeA {
+                            chrg: CharRange { cp_min, cp_max },
+                            lpstr_text: buf.as_mut_ptr(),
+                        };
+                        SendMessageA(
+                            hw_lic,
+                            EM_GETTEXTRANGE,
+                            0,
+                            &tr as *const TextRangeA as LPARAM,
+                        );
+                        acp_bytes_to_str(&buf)
+                    };
+
                     SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
                     let _ = my_shell_execute_ex(
                         hwnd_dlg,
@@ -1023,7 +1172,7 @@ unsafe extern "system" fn license_proc(
             let mf = &*(l_param as *const MsgFilter);
             if mf.msg == WM_KEYDOWN {
                 let vk = mf.w_param as u16;
-                let parent = with_active_state(|s| s.hwnd_parent).unwrap_or(null_mut());
+                let parent = with_active_state(|s| s.hwnd_parent()).unwrap_or(null_mut());
                 if vk == VK_RETURN {
                     SendMessageW(parent, WM_COMMAND, IDOK as usize, 0);
                 } else if vk == VK_ESCAPE {
@@ -1036,7 +1185,7 @@ unsafe extern "system" fn license_proc(
 
     if u_msg == WM_NOTIFY_INIGO_MONTOYA {
         let _ = with_active_state(|state| {
-            state.lic_ignore_wm_command = true;
+            state.lock_core().lic_ignore_wm_command = true;
         });
     }
 
@@ -1055,7 +1204,8 @@ unsafe extern "system" fn uninst_proc(
 ) -> isize {
     if u_msg == WM_INITDIALOG {
         let _ = with_active_state(|state| {
-            if let Some(page) = state.pages.get(l_param as usize).copied() {
+            let page = state.lock_core().pages.get(l_param as usize).copied();
+            if let Some(page) = page {
                 set_dlg_item_text_from_lang(state, hwnd_dlg, IDC_UNINSTFROM, page.parms[1]);
                 let dir = state.get_var(page.parms[4].max(0) as usize);
                 set_dlg_item_text_w(hwnd_dlg, IDC_EDIT1, &dir);
@@ -1092,12 +1242,19 @@ fn set_size_text_kb(state: &StubState, dlg_item: i32, prefix_strtab: i32, kb: u6
     let prefix = get_nsis_string(state, prefix_strtab);
     let scale_str = get_nsis_string(state, scale_lang);
     let byte_str = get_nsis_string(state, LANG_BYTE);
-    let formatted = format!("{prefix}{intgr}.{fract}{scale_str}{byte_str}");
-    set_dlg_item_text_w(state.hwnd_cur, dlg_item, &formatted);
+    let mut formatted = String::with_capacity(prefix.len() + scale_str.len() + byte_str.len() + 16);
+    formatted.push_str(&prefix);
+    push_u32_dec(&mut formatted, intgr);
+    formatted.push('.');
+    push_u32_dec(&mut formatted, fract);
+    formatted.push_str(&scale_str);
+    formatted.push_str(&byte_str);
+    set_dlg_item_text_w(state.hwnd_cur(), dlg_item, &formatted);
 }
 
 fn sum_selected_size_kb(state: &StubState) -> u32 {
     state
+        .lock_core()
         .sections
         .iter()
         .filter(|s| (s.meta.flags & SF_SELECTED) != 0)
@@ -1107,6 +1264,7 @@ fn sum_selected_size_kb(state: &StubState) -> u32 {
 
 fn sum_selected_code_size(state: &StubState) -> i32 {
     state
+        .lock_core()
         .sections
         .iter()
         .filter(|s| (s.meta.flags & SF_SELECTED) != 0)
@@ -1127,7 +1285,7 @@ unsafe extern "system" fn browse_callback_proc(
     let var_idx = lp_data as usize;
     if u_msg == BFFM_INITIALIZED {
         let _ = with_active_state(|state| {
-            let cur = get_dlg_item_text_w(state.hwnd_cur, IDC_DIR);
+            let cur = get_dlg_item_text_w(state.hwnd_cur(), IDC_DIR);
             state.set_var(var_idx, &cur);
             let w = to_wide(&cur);
             SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, w.as_ptr() as LPARAM);
@@ -1157,7 +1315,11 @@ unsafe extern "system" fn dir_proc(
 ) -> isize {
     if u_msg == WM_NOTIFY_INIGO_MONTOYA {
         let _ = with_active_state(|state| {
-            if let Some(page) = state.pages.get(state.cur_page as usize).copied() {
+            let page = {
+                let core = state.lock_core();
+                core.pages.get(core.cur_page as usize).copied()
+            };
+            if let Some(page) = page {
                 let var_idx = page.parms[4].max(0) as usize;
                 let dir = validate_filename_str(&get_dlg_item_text_w(hwnd_dlg, IDC_DIR));
                 state.set_var(var_idx, &dir);
@@ -1167,7 +1329,8 @@ unsafe extern "system" fn dir_proc(
 
     if u_msg == WM_INITDIALOG {
         let _ = with_active_state(|state| {
-            if let Some(page) = state.pages.get(l_param as usize).copied() {
+            let page = state.lock_core().pages.get(l_param as usize).copied();
+            if let Some(page) = page {
                 let var_idx = page.parms[4].max(0) as usize;
                 let mut dir = state.get_var(var_idx);
                 if validpathspec(&dir) && crate::tchar::skip_root(&dir).is_none() {
@@ -1176,7 +1339,7 @@ unsafe extern "system" fn dir_proc(
                 }
 
                 // Ensure m_curwnd is up to date before SetWindowText triggers EN_CHANGE (bug #1209843)
-                state.hwnd_cur = hwnd_dlg;
+                state.set_hwnd_cur(hwnd_dlg);
 
                 let h_dir = GetDlgItem(hwnd_dlg, IDC_DIR);
                 set_window_text_w(h_dir, &dir);
@@ -1194,7 +1357,11 @@ unsafe extern "system" fn dir_proc(
             u_msg = WM_IN_UPDATEMSG;
         } else if id == IDC_BROWSE {
             let trigger_update = with_active_state(|state| {
-                let Some(page) = state.pages.get(state.cur_page as usize).copied() else {
+                let page = {
+                    let core = state.lock_core();
+                    core.pages.get(core.cur_page as usize).copied()
+                };
+                let Some(page) = page else {
                     return false;
                 };
                 let var_idx = page.parms[4].max(0) as usize;
@@ -1210,25 +1377,24 @@ unsafe extern "system" fn dir_proc(
                 bi.lpfn = Some(browse_callback_proc);
                 bi.lParam = var_idx as LPARAM;
 
+                // Called with ZERO locks held so `browse_callback_proc` can re-enter cleanly.
                 let idlist = SHBrowseForFolderW(&bi);
                 if !idlist.is_null() {
                     CoTaskMemFree(idlist as *const c_void);
                     let mut dir = state.get_var(var_idx);
                     add_trailing_slash(&mut dir);
 
-                    if state.header.install_directory_auto_append != 0
-                        && var_idx == INST_INSTDIR as usize
-                    {
-                        let post_str =
-                            get_nsis_string(state, state.header.install_directory_auto_append);
+                    let auto_append = state.lock_core().header.install_directory_auto_append;
+                    if auto_append != 0 && var_idx == INST_INSTDIR as usize {
+                        let post_str = get_nsis_string(state, auto_append);
                         let disp = from_wide(&display_buf);
-                        if !post_str.eq_ignore_ascii_case(&disp) {
+                        if !tstr_eq_ignore_case(&post_str, &disp) {
                             dir.push_str(&post_str);
                         }
                     }
 
                     state.set_var(var_idx, &dir);
-                    state.dir_dont_set_def_style = true;
+                    state.lock_core().dir_dont_set_def_style = true;
                     set_dlg_item_text_w(hwnd_dlg, IDC_DIR, &dir);
                     false
                 } else {
@@ -1244,14 +1410,18 @@ unsafe extern "system" fn dir_proc(
 
     if u_msg == WM_IN_UPDATEMSG || u_msg == WM_NOTIFY_START {
         let _ = with_active_state(|state| {
-            let Some(page) = state.pages.get(state.cur_page as usize).copied() else {
-                return;
+            let (page, hdr_flags) = {
+                let core = state.lock_core();
+                let Some(page) = core.pages.get(core.cur_page as usize).copied() else {
+                    return;
+                };
+                (page, core.header.flags)
             };
             let var_idx = page.parms[4].max(0) as usize;
             let dir = get_dlg_item_text_w(hwnd_dlg, IDC_DIR);
             state.set_var(var_idx, &dir);
 
-            let mut error: i32 = if is_valid_instpath(state.header.flags, &dir) {
+            let mut error: i32 = if is_valid_instpath(hdr_flags, &dir) {
                 0
             } else {
                 NSIS_INSTDIR_INVALID
@@ -1259,7 +1429,7 @@ unsafe extern "system" fn dir_proc(
 
             // Query free space on the deepest existing parent directory (NTFS mount points!)
             let mut available_kb: Option<u64> = None;
-            let mut probe = dir.clone();
+            let mut probe = dir;
             loop {
                 let probe_w = to_wide(&probe);
                 let mut free_caller = 0u64;
@@ -1278,7 +1448,7 @@ unsafe extern "system" fn dir_proc(
                 if probe.ends_with('\\') {
                     probe.pop();
                 }
-                let Some(pos) = probe.rfind('\\') else {
+                let Some(pos) = probe.as_bytes().iter().rposition(|&b| b == b'\\') else {
                     break;
                 };
                 probe.truncate(pos + 1);
@@ -1303,7 +1473,7 @@ unsafe extern "system" fn dir_proc(
                 }
             }
 
-            state.exec_flags_mut().instdir_error = error;
+            state.with_exec_flags(|ef| ef.instdir_error = error);
 
             if error == 0 {
                 error = execute_callback_function(state, CallbackKind::OnVerifyInstDir);
@@ -1313,10 +1483,15 @@ unsafe extern "system" fn dir_proc(
             }
 
             enable_next(state, error == 0);
-            if error == 0 && !state.dir_dont_set_def_style {
+            let dont_set_def = {
+                let mut core = state.lock_core();
+                let prev = core.dir_dont_set_def_style;
+                core.dir_dont_set_def_style = false;
+                prev
+            };
+            if error == 0 && !dont_set_def {
                 set_next_def(state);
             }
-            state.dir_dont_set_def_style = false;
         });
     }
 
@@ -1327,7 +1502,7 @@ unsafe extern "system" fn dir_proc(
 // Component Selection Page (`SelProc`, `newTreeWndProc`, `RefreshComponents`)
 // ============================================================================
 
-fn execute_callback_with_r0_int(state: &mut StubState, cb: CallbackKind, r0_val: i32) {
+fn execute_callback_with_r0_int(state: &StubState, cb: CallbackKind, r0_val: i32) {
     let saved = state.get_var(0);
     state.set_var(0, &myitoa(r0_val));
     let _ = execute_callback_function(state, cb);
@@ -1380,14 +1555,26 @@ unsafe extern "system" fn new_tree_wnd_proc(
 
     if u_msg == WM_NOTIFY_SELCHANGE {
         let _ = with_active_state(|state| {
-            if state.selcom.last_selected_tree_item != l_param {
-                state.selcom.last_selected_tree_item = l_param;
-                execute_callback_with_r0_int(state, CallbackKind::OnMouseOverSection, l_param as i32);
+            let changed = {
+                let mut core = state.lock_core();
+                if core.selcom.last_selected_tree_item != l_param {
+                    core.selcom.last_selected_tree_item = l_param;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                execute_callback_with_r0_int(
+                    state,
+                    CallbackKind::OnMouseOverSection,
+                    l_param as i32,
+                );
             }
         });
     }
 
-    let old_proc = with_active_state(|s| s.selcom.old_tree_wndproc).flatten();
+    let old_proc = with_active_state(|s| s.lock_core().selcom.old_tree_wndproc).flatten();
     if let Some(proc) = old_proc {
         CallWindowProcW(Some(proc), hwnd, u_msg, w_param, l_param)
     } else {
@@ -1395,29 +1582,41 @@ unsafe extern "system" fn new_tree_wnd_proc(
     }
 }
 
-unsafe fn refresh_components(state: &mut StubState, hw_tree: HWND) {
+unsafe fn refresh_components(state: &StubState, hw_tree: HWND) {
     const TVIS_BOLD_MASK: u32 = 0x0010;
-    for (i, sec) in state.sections.iter_mut().enumerate() {
-        let h_item = state.selcom.tree_items.get(i).copied().unwrap_or(0);
-        if h_item == 0 {
-            continue;
+    // Snapshot tree updates under a short lock, then send TVM_* messages unlocked.
+    let updates: Vec<(HTREEITEM, u32, Option<String>)> = {
+        let mut core = state.lock_core();
+        let tree_items = core.selcom.tree_items.clone();
+        let mut list = Vec::new();
+        for (i, sec) in core.sections.iter_mut().enumerate() {
+            let h_item = tree_items.get(i).copied().unwrap_or(0);
+            if h_item == 0 {
+                continue;
+            }
+            let flags = sec.meta.flags;
+            let new_name = if (flags & SF_NAMECHG) != 0 {
+                sec.meta.flags &= !SF_NAMECHG;
+                Some(sec.name.clone())
+            } else {
+                None
+            };
+            list.push((h_item, flags, new_name));
         }
-        let flags = sec.meta.flags;
+        list
+    };
+
+    for (h_item, flags, new_name) in updates {
         let mut item: TVITEMW = zeroed();
         item.hItem = h_item;
         item.mask = TVIF_STATE;
         item.stateMask = TVIS_STATEIMAGEMASK | TVIS_EXPANDED | TVIS_BOLD_MASK;
 
-        let mut text_w: Vec<u16>;
-        if (flags & SF_NAMECHG) != 0 {
-            text_w = to_wide(&sec.name);
+        let mut text_w = new_name.map(|n| to_wide(&n));
+        if let Some(ref mut w) = text_w {
             item.mask |= TVIF_TEXT;
-            item.pszText = text_w.as_mut_ptr();
-            sec.meta.flags &= !SF_NAMECHG;
-        } else {
-            text_w = Vec::new();
+            item.pszText = w.as_mut_ptr();
         }
-        let _ = &text_w;
 
         let img_state: u32 = if (flags & SF_PSELECTED) != 0 {
             3
@@ -1441,7 +1640,6 @@ unsafe fn refresh_components(state: &mut StubState, hw_tree: HWND) {
         SendMessageW(hw_tree, TVM_EXPAND, expand_cmd as usize, h_item as LPARAM);
         SendMessageW(hw_tree, TVM_SETITEMW, 0, &item as *const TVITEMW as LPARAM);
     }
-    let _ = InvalidateRect;
 }
 
 unsafe extern "system" fn sel_proc(
@@ -1457,20 +1655,27 @@ unsafe extern "system" fn sel_proc(
     if u_msg == WM_INITDIALOG {
         let _ = with_active_state(|state| {
             let page_idx = l_param as usize;
-            let Some(page) = state.pages.get(page_idx).copied() else {
-                return;
+            let (page, install_types, sec_snapshot) = {
+                let mut core = state.lock_core();
+                let Some(page) = core.pages.get(page_idx).copied() else {
+                    return;
+                };
+                core.selcom.tree_items = vec![0; core.sections.len()];
+                core.selcom.last_selected_tree_item = -1;
+                let secs: Vec<(u32, String)> = core
+                    .sections
+                    .iter()
+                    .map(|s| (s.meta.flags, s.name.clone()))
+                    .collect();
+                (page, core.header.install_types, secs)
             };
-
-            state.selcom.section_hack_hwnd = hwnd_dlg;
-            state.selcom.tree_items = vec![0; state.sections.len()];
-            state.selcom.last_selected_tree_item = -1;
 
             let old = set_window_long_ptr(
                 hwnd_tree,
                 GWLP_WNDPROC,
                 new_tree_wnd_proc as *const () as isize,
             );
-            state.selcom.old_tree_wndproc = if old != 0 {
+            let old_proc = if old != 0 {
                 Some(std::mem::transmute::<
                     isize,
                     unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
@@ -1489,9 +1694,18 @@ unsafe extern "system" fn sel_proc(
             );
             let h_il: HIMAGELIST = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 6, 0);
             ImageList_AddMasked(h_il, hbm as _, 0x00FF_00FF); // RGB(255, 0, 255)
-            state.selcom.image_list = h_il;
+            {
+                let mut core = state.lock_core();
+                core.selcom.old_tree_wndproc = old_proc;
+                core.selcom.image_list = h_il;
+            }
 
-            SendMessageW(hwnd_tree, TVM_SETIMAGELIST, TVSIL_STATE as usize, h_il as LPARAM);
+            SendMessageW(
+                hwnd_tree,
+                TVM_SETIMAGELIST,
+                TVSIL_STATE as usize,
+                h_il as LPARAM,
+            );
             if SendMessageW(hwnd_tree, TVM_GETITEMHEIGHT, 0, 0) < 16 {
                 SendMessageW(hwnd_tree, TVM_SETITEMHEIGHT, 16, 0);
             }
@@ -1500,8 +1714,11 @@ unsafe extern "system" fn sel_proc(
             }
 
             let mut no_combo: usize = 2;
-            for i in 0..=NSIS_MAX_INST_TYPES {
-                let it_strtab = state.header.install_types[i];
+            for (i, &it_strtab) in install_types
+                .iter()
+                .enumerate()
+                .take(NSIS_MAX_INST_TYPES + 1)
+            {
                 if it_strtab != 0 {
                     if i != NSIS_MAX_INST_TYPES {
                         no_combo = 0;
@@ -1520,10 +1737,9 @@ unsafe extern "system" fn sel_proc(
 
             let mut do_lines = false;
             let mut par: HTREEITEM = 0;
+            let mut new_tree_items = vec![0 as HTREEITEM; sec_snapshot.len()];
 
-            for x in 0..state.sections.len() {
-                let flags = state.sections[x].meta.flags;
-                let name = state.sections[x].name.clone();
+            for (x, (flags, name)) in sec_snapshot.into_iter().enumerate() {
                 if !name.is_empty() {
                     let mut name_w = to_wide(&name);
                     let mut tv: TVINSERTSTRUCTW = zeroed();
@@ -1545,7 +1761,7 @@ unsafe extern "system" fn sel_proc(
                             &tv as *const TVINSERTSTRUCTW as LPARAM,
                         ) as HTREEITEM;
                         par = item;
-                        state.selcom.tree_items[x] = item;
+                        new_tree_items[x] = item;
                         do_lines = true;
                     } else if (flags & SF_SECGRPEND) != 0 {
                         par = SendMessageW(
@@ -1561,10 +1777,12 @@ unsafe extern "system" fn sel_proc(
                             0,
                             &tv as *const TVINSERTSTRUCTW as LPARAM,
                         ) as HTREEITEM;
-                        state.selcom.tree_items[x] = item;
+                        new_tree_items[x] = item;
                     }
                 }
             }
+
+            state.lock_core().selcom.tree_items = new_tree_items;
 
             if !do_lines {
                 let style = get_window_long_ptr(hwnd_tree, GWL_STYLE) as u32;
@@ -1596,19 +1814,21 @@ unsafe extern "system" fn sel_proc(
             || lpnmh.is_some_and(|h| h.idFrom == IDC_TREE1 as usize);
 
         if is_tree {
-            let is_click_or_key = u_msg == WM_TREEVIEW_KEYHACK
-                || lpnmh.is_some_and(|h| h.code == NM_CLICK);
+            let is_click_or_key =
+                u_msg == WM_TREEVIEW_KEYHACK || lpnmh.is_some_and(|h| h.code == NM_CLICK);
             if is_click_or_key {
+                // Hit-test TreeView unlocked BEFORE taking core lock.
+                let secid = tree_get_selected_section(hwnd_tree, u_msg != WM_TREEVIEW_KEYHACK);
                 let toggled = with_active_state(|state| {
-                    if (state.header.flags & CH_FLAGS_NO_CUSTOM) != 0 {
+                    let mut core = state.lock_core();
+                    if (core.header.flags & CH_FLAGS_NO_CUSTOM) != 0 {
                         return None;
                     }
-                    let secid = tree_get_selected_section(hwnd_tree, u_msg != WM_TREEVIEW_KEYHACK);
-                    if secid < 0 || (secid as usize) >= state.sections.len() {
+                    if secid < 0 || (secid as usize) >= core.sections.len() {
                         return None;
                     }
                     let idx = secid as usize;
-                    let mut flags = state.sections[idx].meta.flags;
+                    let mut flags = core.sections[idx].meta.flags;
                     if (flags & SF_RO) != 0 {
                         return None;
                     }
@@ -1622,9 +1842,9 @@ unsafe extern "system" fn sel_proc(
                     } else {
                         flags ^= SF_SELECTED;
                     }
-                    state.sections[idx].meta.flags = flags;
-                    section_flags_changed(&mut state.sections, idx);
-                    let recalc_insttype = (state.header.flags & CH_FLAGS_COMP_ONLY_ON_CUSTOM) == 0;
+                    core.sections[idx].meta.flags = flags;
+                    section_flags_changed(&mut core.sections, idx);
+                    let recalc_insttype = (core.header.flags & CH_FLAGS_COMP_ONLY_ON_CUSTOM) == 0;
                     Some(((idx + 1) as WPARAM, if recalc_insttype { 1isize } else { 0 }))
                 })
                 .flatten();
@@ -1644,7 +1864,8 @@ unsafe extern "system" fn sel_proc(
                     let pnmtv = &*(l_param as *const NMTREEVIEWW);
                     let idx = pnmtv.itemNew.lParam as usize;
                     let _ = with_active_state(|state| {
-                        if let Some(sec) = state.sections.get_mut(idx) {
+                        let mut core = state.lock_core();
+                        if let Some(sec) = core.sections.get_mut(idx) {
                             if pnmtv.action == TVE_EXPAND {
                                 sec.meta.flags |= SF_EXPAND;
                             } else {
@@ -1665,13 +1886,14 @@ unsafe extern "system" fn sel_proc(
         if t != CB_ERR as isize {
             let mut whichcfg = SendMessageW(hwnd_combo, CB_GETITEMDATA, t as usize, 0) as i32;
             let _ = with_active_state(|state| {
+                let mut core = state.lock_core();
                 if whichcfg == CB_ERR
                     || (whichcfg as usize) > NSIS_MAX_INST_TYPES
-                    || state.header.install_types[whichcfg as usize] == 0
+                    || core.header.install_types[whichcfg as usize] == 0
                 {
                     whichcfg = NSIS_MAX_INST_TYPES as i32;
                 }
-                set_inst_type(&mut state.sections, whichcfg as usize);
+                set_inst_type(&mut core.sections, whichcfg as usize);
             });
             SendMessageW(hwnd_dlg, WM_NOTIFY_INSTTYPE_CHANGED, 0, whichcfg as LPARAM);
             w_param = WPARAM_INSTTYPE_CHANGED;
@@ -1685,19 +1907,25 @@ unsafe extern "system" fn sel_proc(
     }
 
     if u_msg == WM_NOTIFY_INIGO_MONTOYA {
-        let _ = with_active_state(|state| {
-            if state.selcom.image_list != 0 {
-                ImageList_Destroy(state.selcom.image_list);
-                state.selcom.image_list = 0;
-            }
-            state.selcom.tree_items.clear();
-            state.selcom.section_hack_hwnd = null_mut();
-        });
+        let il_to_destroy = with_active_state(|state| {
+            let mut core = state.lock_core();
+            core.selcom.tree_items.clear();
+            let il = core.selcom.image_list;
+            core.selcom.image_list = 0;
+            il
+        })
+        .unwrap_or(0);
+        if il_to_destroy != 0 {
+            ImageList_Destroy(il_to_destroy);
+        }
     }
 
     if u_msg == WM_IN_UPDATEMSG {
         let _ = with_active_state(|state| {
-            refresh_section_groups(&mut state.sections);
+            {
+                let mut core = state.lock_core();
+                refresh_section_groups(&mut core.sections);
+            }
 
             if w_param != 0 {
                 let mut secid = w_param as i32;
@@ -1708,22 +1936,31 @@ unsafe extern "system" fn sel_proc(
             }
 
             if l_param != 0 {
-                let inst_type =
-                    get_inst_type(&state.header, &state.sections, Some(&state.selcom.tree_items));
-                set_inst_type(&mut state.sections, inst_type);
-
-                let mut cbi = 0usize;
-                for &it in state.header.install_types.iter().take(inst_type) {
-                    if it != 0 {
-                        cbi += 1;
+                let (cbi, inst_type) = {
+                    let mut core = state.lock_core();
+                    let inst_type = get_inst_type(
+                        &core.header,
+                        &core.sections,
+                        Some(&core.selcom.tree_items),
+                    );
+                    set_inst_type(&mut core.sections, inst_type);
+                    let mut cbi = 0usize;
+                    for &it in core.header.install_types.iter().take(inst_type) {
+                        if it != 0 {
+                            cbi += 1;
+                        }
                     }
-                }
+                    (cbi, inst_type)
+                };
                 SendMessageW(hwnd_combo, CB_SETCURSEL, cbi, 0);
                 l_param = inst_type as LPARAM;
                 u_msg = WM_NOTIFY_INSTTYPE_CHANGED;
             }
 
-            refresh_section_groups(&mut state.sections);
+            {
+                let mut core = state.lock_core();
+                refresh_section_groups(&mut core.sections);
+            }
             refresh_components(state, hwnd_tree);
 
             if state.lang_str_tab(LANG_SPACE_REQ) != 0 {
@@ -1734,17 +1971,18 @@ unsafe extern "system" fn sel_proc(
     }
 
     if u_msg == WM_NOTIFY_INSTTYPE_CHANGED {
-        let _ = with_active_state(|state| {
-            if (state.header.flags & CH_FLAGS_COMP_ONLY_ON_CUSTOM) != 0 {
-                let cmd = if l_param as usize == NSIS_MAX_INST_TYPES {
-                    SW_SHOWNA
-                } else {
-                    SW_HIDE
-                };
-                ShowWindow(hwnd_tree, cmd);
-                ShowWindow(GetDlgItem(hwnd_dlg, IDC_TEXT2), cmd);
-            }
-        });
+        let comp_only_custom =
+            with_active_state(|s| (s.header_flags() & CH_FLAGS_COMP_ONLY_ON_CUSTOM) != 0)
+                .unwrap_or(false);
+        if comp_only_custom {
+            let cmd = if l_param as usize == NSIS_MAX_INST_TYPES {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            };
+            ShowWindow(hwnd_tree, cmd);
+            ShowWindow(GetDlgItem(hwnd_dlg, IDC_TEXT2), cmd);
+        }
     }
 
     handle_static_bk_color(u_msg, w_param, l_param)
@@ -1755,40 +1993,38 @@ unsafe extern "system" fn sel_proc(
 // ============================================================================
 
 /// Executes all selected sections sequentially (`install_thread` core logic).
-pub fn run_sections_install(state: &mut StubState, progress_hwnd: HWND) -> i32 {
-    let num = state.sections.len();
+pub fn run_sections_install(state: &StubState, progress_hwnd: HWND) -> i32 {
+    let num = state.lock_core().sections.len();
     for i in 0..num {
         let (selected, code) = {
-            let s = &state.sections[i].meta;
+            let core = state.lock_core();
+            let s = &core.sections[i].meta;
             ((s.flags & SF_SELECTED) != 0, s.code)
         };
         if selected && execute_code_segment(state, code, progress_hwnd) != 0 {
-            state.exec_flags_mut().abort += 1;
+            state.with_exec_flags(|ef| ef.abort = ef.abort.wrapping_add(1));
             break;
         }
     }
-    state.exec_flags().abort
+    state.exec_flags_snapshot().abort
 }
 
 unsafe extern "system" fn install_thread_proc(param: *mut c_void) -> u32 {
     let progress_hwnd = param as HWND;
-    let state_ptr = active_state_ptr();
-    if state_ptr.is_null() {
-        return 0;
-    }
-    let state = &mut *state_ptr;
+    with_active_state(|state| {
+        state.or_ole_hr(OleInitialize(null()));
 
-    state.ole_hr |= OleInitialize(null());
+        // Workaround for NSIS bug #1400995 (send WM_NULL before any MB_TOPMOST MessageBox)
+        notify_cur_wnd(state, WM_NULL);
 
-    // Workaround for NSIS bug #1400995 (send WM_NULL before any MB_TOPMOST MessageBox)
-    notify_cur_wnd(state, WM_NULL);
+        let abort = run_sections_install(state, progress_hwnd);
 
-    let abort = run_sections_install(state, progress_hwnd);
+        notify_cur_wnd(state, WM_NOTIFY_INSTPROC_DONE);
+        OleUninitialize();
 
-    notify_cur_wnd(state, WM_NOTIFY_INSTPROC_DONE);
-    OleUninitialize();
-
-    abort as u32
+        abort as u32
+    })
+    .unwrap_or(0)
 }
 
 unsafe extern "system" fn inst_proc(
@@ -1800,22 +2036,30 @@ unsafe extern "system" fn inst_proc(
     if u_msg == WM_INITDIALOG {
         let _ = with_active_state(|state| {
             let page_idx = l_param as usize;
-            let Some(page) = state.pages.get(page_idx).copied() else {
-                return;
+            let (page, lb_bg, lb_fg, flags) = {
+                let mut core = state.lock_core();
+                let Some(page) = core.pages.get(page_idx).copied() else {
+                    return;
+                };
+                core.progress_bar_pos = 0;
+                (
+                    page,
+                    core.header.lb_bg as i32,
+                    core.header.lb_fg as i32,
+                    core.header.flags,
+                )
             };
+            let total_code_size = sum_selected_code_size(state);
+            state.lock_core().progress_bar_len = total_code_size;
 
-            let lb_bg = state.header.lb_bg as i32;
-            let lb_fg = state.header.lb_fg as i32;
+            let inst_button = GetDlgItem(hwnd_dlg, IDC_SHOWDETAILS);
+            let inst_text = GetDlgItem(hwnd_dlg, IDC_INTROTEXT);
+            let linsthwnd = GetDlgItem(hwnd_dlg, IDC_LIST1);
+            state.set_hwnd_inst_button(inst_button);
+            state.set_hwnd_inst_text(inst_text);
+            state.set_hwnd_inst_list(linsthwnd);
 
-            state.hwnd_inst_button = GetDlgItem(hwnd_dlg, IDC_SHOWDETAILS);
-            state.hwnd_inst_text = GetDlgItem(hwnd_dlg, IDC_INTROTEXT);
-            state.hwnd_inst_list = GetDlgItem(hwnd_dlg, IDC_LIST1);
-            let linsthwnd = state.hwnd_inst_list;
-
-            set_active_ctl(state, state.hwnd_inst_button);
-
-            state.progress_bar_len = sum_selected_code_size(state);
-            state.progress_bar_pos = 0;
+            set_active_ctl(state, inst_button);
 
             let mut r: RECT = zeroed();
             GetClientRect(linsthwnd, &mut r);
@@ -1823,7 +2067,12 @@ unsafe extern "system" fn inst_proc(
             lvc.mask = LVCF_WIDTH;
             lvc.cx = r.right - GetSystemMetrics(SM_CXVSCROLL);
             const LVM_INSERTCOLUMNW: u32 = 0x1061;
-            SendMessageW(linsthwnd, LVM_INSERTCOLUMNW, 0, &lvc as *const LVCOLUMNW as LPARAM);
+            SendMessageW(
+                linsthwnd,
+                LVM_INSERTCOLUMNW,
+                0,
+                &lvc as *const LVCOLUMNW as LPARAM,
+            );
 
             SendMessageW(
                 linsthwnd,
@@ -1841,15 +2090,14 @@ unsafe extern "system" fn inst_proc(
 
             set_dlg_item_text_from_lang(state, hwnd_dlg, IDC_SHOWDETAILS, page.parms[1]);
 
-            let flags = state.header.flags;
             if (flags & (CH_FLAGS_DETAILS_SHOWDETAILS | CH_FLAGS_DETAILS_NEVERSHOW)) != 0 {
-                ShowWindow(state.hwnd_inst_button, SW_HIDE);
+                ShowWindow(inst_button, SW_HIDE);
                 if (flags & CH_FLAGS_DETAILS_NEVERSHOW) == 0 {
                     ShowWindow(linsthwnd, SW_SHOWNA);
                 } else {
-                    state.hwnd_inst_button = null_mut();
+                    state.set_hwnd_inst_button(null_mut());
                 }
-                set_active_ctl(state, state.hwnd_inst_text);
+                set_active_ctl(state, inst_text);
             }
 
             let progress_hwnd = GetDlgItem(hwnd_dlg, IDC_PROGRESS);
@@ -1880,21 +2128,26 @@ unsafe extern "system" fn inst_proc(
 
     if u_msg == WM_COMMAND && loword(w_param) as i32 == IDC_SHOWDETAILS {
         let _ = with_active_state(|state| {
-            ShowWindow(state.hwnd_inst_button, SW_HIDE);
-            ShowWindow(state.hwnd_inst_list, SW_SHOWNA);
-            set_active_ctl(state, state.hwnd_inst_list);
+            ShowWindow(state.hwnd_inst_button(), SW_HIDE);
+            let list = state.hwnd_inst_list();
+            ShowWindow(list, SW_SHOWNA);
+            set_active_ctl(state, list);
         });
     }
 
     if u_msg == WM_NOTIFY_INSTPROC_DONE {
         let _ = with_active_state(|state| {
-            if state.quit_flag != 0 {
-                state.retcode = 2;
+            if state.quit_flag() != 0 {
+                state.lock_core().retcode = 2;
                 outer_notify(state, NOTIFY_BYE_BYE);
             } else {
-                ShowWindow(state.hwnd_parent, SW_SHOWNA);
-                if state.exec_flags().abort == 0 {
-                    if let Some(page) = state.pages.get(state.cur_page as usize).copied() {
+                ShowWindow(state.hwnd_parent(), SW_SHOWNA);
+                if state.exec_flags_snapshot().abort == 0 {
+                    let page = {
+                        let core = state.lock_core();
+                        core.pages.get(core.cur_page as usize).copied()
+                    };
+                    if let Some(page) = page {
                         update_status_text(state, page.parms[2], None);
                     }
                 }
@@ -1905,65 +2158,74 @@ unsafe extern "system" fn inst_proc(
 
     if u_msg == WM_CONTEXTMENU {
         let handled = with_active_state(|state| {
-            let linsthwnd = state.hwnd_inst_list;
+            let linsthwnd = state.hwnd_inst_list();
             if w_param != linsthwnd as usize {
                 return false;
             }
             let count = SendMessageW(linsthwnd, LVM_GETITEMCOUNT, 0, 0) as i32;
             if count > 0 {
                 let menu = CreatePopupMenu();
-                let copy_label = to_wide(&get_nsis_string(state, LANG_COPYDETAILS));
-                AppendMenuW(menu, MF_STRING, 1, copy_label.as_ptr());
-                let mut pt = POINT {
-                    x: get_x_lparam(l_param),
-                    y: get_y_lparam(l_param),
-                };
-                if l_param == -1 {
-                    let mut r: RECT = zeroed();
-                    GetWindowRect(linsthwnd, &mut r);
-                    pt.x = r.left;
-                    pt.y = r.top;
-                }
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_NONOTIFY | TPM_RETURNCMD,
-                    pt.x,
-                    pt.y,
-                    0,
-                    hwnd_dlg,
-                    null(),
-                );
-                if cmd == 1 {
-                    let mut all_text = String::new();
-                    let mut row_buf = vec![0u16; NSIS_MAX_STRLEN * 4];
-                    for i in 0..count {
-                        let mut item: LVITEMW = zeroed();
-                        item.iSubItem = 0;
-                        item.pszText = row_buf.as_mut_ptr();
-                        item.cchTextMax = row_buf.len() as i32;
-                        let n = SendMessageW(
-                            linsthwnd,
-                            LVM_GETITEMTEXTW,
-                            i as usize,
-                            &mut item as *mut LVITEMW as LPARAM,
-                        ) as usize;
-                        all_text.push_str(&String::from_utf16_lossy(&row_buf[..n.min(row_buf.len())]));
-                        all_text.push_str("\r\n");
+                if !menu.is_null() {
+                    let copy_label = to_wide(&get_nsis_string(state, LANG_COPYDETAILS));
+                    AppendMenuW(menu, MF_STRING, 1, copy_label.as_ptr());
+                    let mut pt = POINT {
+                        x: get_x_lparam(l_param),
+                        y: get_y_lparam(l_param),
+                    };
+                    if l_param == -1 {
+                        let mut r: RECT = zeroed();
+                        GetWindowRect(linsthwnd, &mut r);
+                        pt.x = r.left;
+                        pt.y = r.top;
                     }
-                    let wide = to_wide(&all_text);
-                    let cb = wide.len() * size_of::<u16>();
-                    if OpenClipboard(null_mut()) != 0 {
-                        EmptyClipboard();
-                        let hmem: HGLOBAL = GlobalAlloc(GHND, cb);
-                        if !hmem.is_null() {
-                            let dst = GlobalLock(hmem) as *mut u16;
-                            if !dst.is_null() {
-                                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                                GlobalUnlock(hmem);
-                            }
-                            SetClipboardData(CF_UNICODETEXT, hmem);
+                    let cmd = TrackPopupMenu(
+                        menu,
+                        TPM_NONOTIFY | TPM_RETURNCMD,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd_dlg,
+                        null(),
+                    );
+                    DestroyMenu(menu);
+                    if cmd == 1 {
+                        let mut all_text = String::new();
+                        let mut row_buf = vec![0u16; NSIS_MAX_STRLEN * 4];
+                        for i in 0..count {
+                            let mut item: LVITEMW = zeroed();
+                            item.iSubItem = 0;
+                            item.pszText = row_buf.as_mut_ptr();
+                            item.cchTextMax = row_buf.len() as i32;
+                            let n = SendMessageW(
+                                linsthwnd,
+                                LVM_GETITEMTEXTW,
+                                i as usize,
+                                &mut item as *mut LVITEMW as LPARAM,
+                            ) as usize;
+                            all_text.push_str(&String::from_utf16_lossy(
+                                &row_buf[..n.min(row_buf.len())],
+                            ));
+                            all_text.push_str("\r\n");
                         }
-                        CloseClipboard();
+                        let wide = to_wide(&all_text);
+                        let cb = wide.len() * size_of::<u16>();
+                        if OpenClipboard(null_mut()) != 0 {
+                            EmptyClipboard();
+                            let hmem: HGLOBAL = GlobalAlloc(GHND, cb);
+                            if !hmem.is_null() {
+                                let dst = GlobalLock(hmem) as *mut u16;
+                                if !dst.is_null() {
+                                    std::ptr::copy_nonoverlapping(
+                                        wide.as_ptr(),
+                                        dst,
+                                        wide.len(),
+                                    );
+                                    GlobalUnlock(hmem);
+                                }
+                                SetClipboardData(CF_UNICODETEXT, hmem);
+                            }
+                            CloseClipboard();
+                        }
                     }
                 }
             }

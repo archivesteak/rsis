@@ -46,8 +46,12 @@ pub use crate::ir::program::{
     ProgramIr, SectionIr,
 };
 pub use crate::ir::resource::{
-    BrandingImageSpec, ExtraIconSpec, LicenseData, ManifestCustomAppend, ManifestSpec,
-    ResourceConfig, ResourcePatch, ResourcePatchData, ResourcePatchId, SupportedOsSpec,
-    UiDialogOverride, UiDialogTarget, VersionInfoSpec, VersionKeyEntry,
+    AddResourceMode, BrandingImageSpec, ExtraIconSpec, LayoutUnit, LicenseData,
+    ManifestCustomAppend, ManifestSpec, ResourceConfig, ResourcePatch, ResourcePatchData,
+    ResourcePatchId, SupportedOsSpec, UiDialogOverride, UiDialogTarget, VersionInfoSpec,
+    VersionKeyEntry,
 };
-pub use crate::ir::variable::{BuiltinVar, UserVarDecl, VarRef, VarScope, VariableTable, MAX_USER_VARS};
+pub use crate::ir::variable::{
+    is_shell_constant, BuiltinVar, UserVarDecl, VarRef, VarScope, VariableTable, MAX_USER_VARS,
+    SHELL_CONSTANT_NAMES,
+};

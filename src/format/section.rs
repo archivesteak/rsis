@@ -10,6 +10,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 use super::header::NSIS_MAX_STRLEN;
 
@@ -65,39 +66,42 @@ impl Section {
         }
     }
 
-    fn write_header_fields(&self, out: &mut [u8]) {
-        out[0..4].copy_from_slice(&self.name_ptr.to_le_bytes());
-        out[4..8].copy_from_slice(&self.install_types.to_le_bytes());
-        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
-        out[12..16].copy_from_slice(&self.code.to_le_bytes());
-        out[16..20].copy_from_slice(&self.code_size.to_le_bytes());
-        out[20..24].copy_from_slice(&self.size_kb.to_le_bytes());
+    fn write_header_fields(&self, w: &mut CursorWriter<'_>) {
+        w.write_i32(self.name_ptr);
+        w.write_u32(self.install_types);
+        w.write_u32(self.flags);
+        w.write_i32(self.code);
+        w.write_i32(self.code_size);
+        w.write_i32(self.size_kb);
+        debug_assert_eq!(w.position(), SECTION_HEADER_SIZE);
     }
 
-    fn read_header_fields(bytes: &[u8]) -> Self {
+    fn read_header_fields(r: &mut CursorReader<'_>) -> Self {
         Self {
-            name_ptr: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            install_types: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            flags: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            code: i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            code_size: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
-            size_kb: i32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+            name_ptr: r.read_i32(),
+            install_types: r.read_u32(),
+            flags: r.read_u32(),
+            code: r.read_i32(),
+            code_size: r.read_i32(),
+            size_kb: r.read_i32(),
         }
     }
 
     /// Serializes `Section` in Unicode on-disk layout (2072 bytes, zero-filled inline `name`).
     pub fn to_le_bytes_unicode(&self) -> [u8; SECTION_SIZE_UNICODE] {
         let mut out = [0u8; SECTION_SIZE_UNICODE];
-        self.write_header_fields(&mut out);
+        let mut w = CursorWriter::new(&mut out);
+        self.write_header_fields(&mut w);
         out
     }
 
     /// Serializes `Section` in Unicode on-disk layout (2072 bytes) with an inline UTF-16LE `name`.
     pub fn to_le_bytes_unicode_with_name(&self, name: &str) -> [u8; SECTION_SIZE_UNICODE] {
-        let mut out = self.to_le_bytes_unicode();
-        for (i, cu) in name.encode_utf16().take(NSIS_MAX_STRLEN - 1).enumerate() {
-            let off = SECTION_HEADER_SIZE + i * 2;
-            out[off..off + 2].copy_from_slice(&cu.to_le_bytes());
+        let mut out = [0u8; SECTION_SIZE_UNICODE];
+        let mut w = CursorWriter::new(&mut out);
+        self.write_header_fields(&mut w);
+        for cu in name.encode_utf16().take(NSIS_MAX_STRLEN - 1) {
+            w.write_u16(cu);
         }
         out
     }
@@ -105,16 +109,18 @@ impl Section {
     /// Serializes `Section` in ANSI on-disk layout (1048 bytes, zero-filled inline `name`).
     pub fn to_le_bytes_ansi(&self) -> [u8; SECTION_SIZE_ANSI] {
         let mut out = [0u8; SECTION_SIZE_ANSI];
-        self.write_header_fields(&mut out);
+        let mut w = CursorWriter::new(&mut out);
+        self.write_header_fields(&mut w);
         out
     }
 
     /// Serializes `Section` in ANSI on-disk layout (1048 bytes) with raw inline ANSI `name` bytes.
     pub fn to_le_bytes_ansi_with_name(&self, name: &[u8]) -> [u8; SECTION_SIZE_ANSI] {
-        let mut out = self.to_le_bytes_ansi();
+        let mut out = [0u8; SECTION_SIZE_ANSI];
+        let mut w = CursorWriter::new(&mut out);
+        self.write_header_fields(&mut w);
         let copy_len = name.len().min(NSIS_MAX_STRLEN - 1);
-        out[SECTION_HEADER_SIZE..SECTION_HEADER_SIZE + copy_len]
-            .copy_from_slice(&name[..copy_len]);
+        w.write_bytes(&name[..copy_len]);
         out
     }
 
@@ -129,24 +135,14 @@ impl Section {
 
     /// Deserializes `Section` from at least 2072 bytes (Unicode on-disk layout).
     pub fn from_le_bytes_unicode(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < SECTION_SIZE_UNICODE {
-            return Err(FormatError::BufferTooShort {
-                expected: SECTION_SIZE_UNICODE,
-                actual: bytes.len(),
-            });
-        }
-        Ok(Self::read_header_fields(bytes))
+        let mut r = CursorReader::new(bytes, SECTION_SIZE_UNICODE)?;
+        Ok(Self::read_header_fields(&mut r))
     }
 
     /// Deserializes `Section` from at least 1048 bytes (ANSI on-disk layout).
     pub fn from_le_bytes_ansi(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < SECTION_SIZE_ANSI {
-            return Err(FormatError::BufferTooShort {
-                expected: SECTION_SIZE_ANSI,
-                actual: bytes.len(),
-            });
-        }
-        Ok(Self::read_header_fields(bytes))
+        let mut r = CursorReader::new(bytes, SECTION_SIZE_ANSI)?;
+        Ok(Self::read_header_fields(&mut r))
     }
 
     /// Deserializes `Section` using either Unicode (2072 B) or ANSI (1048 B) layout.

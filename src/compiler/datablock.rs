@@ -6,11 +6,12 @@ use std::io::Write;
 
 use crate::compress::{
     compress_chunk_with_policy, ChunkCompressPolicy, CompressOptions, CompressionMethod,
-    SolidStreamWriter, CHUNK_SIZE_MASK,
+    SolidStreamWriter,
 };
 use crate::ir::{CompressMode, DatablockAsset, DatablockRef, DatablockSource, InstallerConfig};
 use sha2::{Digest, Sha256};
 
+use crate::compiler::checked_u31;
 use crate::compiler::error::CompileError;
 
 /// Packed datablock stream and lookup table for every [`DatablockRef`].
@@ -164,25 +165,29 @@ impl DatablockPacker {
             None
         };
 
-        let offset = u32::try_from(self.buffer.len()).map_err(|_| {
-            CompileError::Overflow(format!(
-                "datablock offset {} exceeds 32-bit NSIS limit",
-                self.buffer.len()
-            ))
-        })?;
+        let offset = checked_u31(self.buffer.len(), "datablock offset")?;
 
         if self.solid {
-            if data.len() > CHUNK_SIZE_MASK as usize {
-                return Err(CompileError::Overflow(format!(
-                    "solid datablock entry size {} exceeds 31-bit NSIS limit",
-                    data.len()
-                )));
-            }
-            let len_u32 = data.len() as u32;
+            let len_u32 = checked_u31(data.len(), "solid datablock entry size")?;
+            let new_len = self
+                .buffer
+                .len()
+                .checked_add(4)
+                .and_then(|n| n.checked_add(data.len()))
+                .ok_or_else(|| CompileError::Overflow("solid datablock length overflow".into()))?;
+            checked_u31(new_len, "solid datablock length")?;
             self.buffer.extend_from_slice(&len_u32.to_le_bytes());
             self.buffer.extend_from_slice(data);
         } else {
             let chunk = compress_chunk_with_policy(data, &self.compress_opts, policy)?;
+            let new_len = self
+                .buffer
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| {
+                    CompileError::Overflow("non-solid datablock length overflow".into())
+                })?;
+            checked_u31(new_len, "non-solid datablock length")?;
             self.buffer.extend_from_slice(&chunk);
         }
 
@@ -225,12 +230,21 @@ impl DatablockPacker {
     /// excluding `FirstHeader` and trailing CRC32.
     pub(crate) fn build_payload(&self, uncompressed_header: &[u8]) -> Result<Vec<u8>, CompileError> {
         if self.solid {
+            let total_uncompressed = 4usize
+                .checked_add(uncompressed_header.len())
+                .and_then(|n| n.checked_add(self.buffer.len()))
+                .ok_or_else(|| {
+                    CompileError::Overflow("solid stream uncompressed length overflow".into())
+                })?;
+            checked_u31(total_uncompressed, "solid stream uncompressed length")?;
             let mut writer = SolidStreamWriter::new(Vec::new(), self.compress_opts)?;
             writer.write_header(uncompressed_header)?;
             writer
                 .write_all(&self.buffer)
                 .map_err(|e| CompileError::io("writing solid datablock stream", e))?;
-            Ok(writer.finish()?)
+            let compressed = writer.finish()?;
+            checked_u31(compressed.len(), "solid compressed payload length")?;
+            Ok(compressed)
         } else {
             let header_policy = if self.compress_opts.method == CompressionMethod::None {
                 ChunkCompressPolicy::Off
@@ -239,7 +253,12 @@ impl DatablockPacker {
             };
             let compressed_header =
                 compress_chunk_with_policy(uncompressed_header, &self.compress_opts, header_policy)?;
-            let mut out = Vec::with_capacity(compressed_header.len() + self.buffer.len());
+            let total_len = compressed_header
+                .len()
+                .checked_add(self.buffer.len())
+                .ok_or_else(|| CompileError::Overflow("non-solid payload length overflow".into()))?;
+            checked_u31(total_len, "non-solid payload length")?;
+            let mut out = Vec::with_capacity(total_len);
             out.extend_from_slice(&compressed_header);
             out.extend_from_slice(&self.buffer);
             Ok(out)

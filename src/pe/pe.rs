@@ -539,6 +539,147 @@ impl PeHeaders {
         }
     }
 
+    /// Shifts all sections after `section_index` by `va_delta` (virtual addresses) and shifts
+    /// raw file offsets `>= old_raw_end` by `raw_delta`.
+    ///
+    /// Snapshots all original trailing section `(old_va, old_end_va)` ranges BEFORE mutating
+    /// `optional_header.data_directories` or `optional_header` RVAs so that each `DataDirectory`
+    /// entry is shifted **at most once** (preventing cascading double-shifts across adjacent
+    /// trailing sections).
+    ///
+    /// Also adjusts `DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY]` (which stores a raw file
+    /// offset) and `FileHeader.PointerToSymbolTable` when `raw_delta != 0`.
+    pub fn shift_sections_after(
+        &mut self,
+        section_index: usize,
+        va_delta: i64,
+        raw_delta: i64,
+        old_raw_end: usize,
+    ) -> Result<()> {
+        let sec_align = self.optional_header.section_alignment;
+        if sec_align == 0 {
+            return Err(PeError::InvalidAlignment {
+                field: "SectionAlignment",
+                value: 0,
+            });
+        }
+
+        let trailing_start = section_index.saturating_add(1).min(self.sections.len());
+
+        // Snapshot original virtual ranges of all trailing sections BEFORE mutating anything.
+        let shifted_ranges: Vec<(u32, u32)> = self.sections[trailing_start..]
+            .iter()
+            .map(|sec| {
+                let old_va = sec.virtual_address;
+                let old_span = align_up_u32(sec.virtual_span().max(1), sec_align);
+                (old_va, old_va.saturating_add(old_span))
+            })
+            .collect();
+
+        // Update trailing section headers (virtual addresses and raw pointers).
+        if va_delta != 0 {
+            for sec in &mut self.sections[trailing_start..] {
+                sec.virtual_address = shift_u32(
+                    sec.virtual_address,
+                    va_delta,
+                    "SectionHeader.VirtualAddress",
+                )?;
+            }
+        }
+        if raw_delta != 0 {
+            for (idx, sec) in self.sections.iter_mut().enumerate() {
+                if idx == section_index {
+                    continue;
+                }
+                if sec.pointer_to_raw_data != 0 && (sec.pointer_to_raw_data as usize) >= old_raw_end
+                {
+                    sec.pointer_to_raw_data = shift_u32(
+                        sec.pointer_to_raw_data,
+                        raw_delta,
+                        "SectionHeader.PointerToRawData",
+                    )?;
+                }
+            }
+        }
+
+        // Shift DataDirectories and OptionalHeader RVAs at most once against the original snapshot.
+        if va_delta != 0 && !shifted_ranges.is_empty() {
+            let in_shifted = |rva: u32| -> bool {
+                rva != 0
+                    && shifted_ranges
+                        .iter()
+                        .any(|&(old_va, old_end_va)| rva >= old_va && rva < old_end_va)
+            };
+
+            for (dd_idx, dd) in self
+                .optional_header
+                .data_directories
+                .iter_mut()
+                .enumerate()
+            {
+                if dd_idx == IMAGE_DIRECTORY_ENTRY_SECURITY || dd.virtual_address == 0 {
+                    continue;
+                }
+                if in_shifted(dd.virtual_address) {
+                    dd.virtual_address = shift_u32(
+                        dd.virtual_address,
+                        va_delta,
+                        "DataDirectory.VirtualAddress",
+                    )?;
+                }
+            }
+
+            if in_shifted(self.optional_header.address_of_entry_point) {
+                self.optional_header.address_of_entry_point = shift_u32(
+                    self.optional_header.address_of_entry_point,
+                    va_delta,
+                    "OptionalHeader.AddressOfEntryPoint",
+                )?;
+            }
+            if in_shifted(self.optional_header.base_of_code) {
+                self.optional_header.base_of_code = shift_u32(
+                    self.optional_header.base_of_code,
+                    va_delta,
+                    "OptionalHeader.BaseOfCode",
+                )?;
+            }
+            if let Some(bod) = self.optional_header.base_of_data.as_mut() {
+                if in_shifted(*bod) {
+                    *bod = shift_u32(*bod, va_delta, "OptionalHeader.BaseOfData")?;
+                }
+            }
+        }
+
+        // Adjust file-offset-based header fields when raw bytes shifted.
+        if raw_delta != 0 {
+            if let Some(sec_dd) = self
+                .optional_header
+                .data_directories
+                .get_mut(IMAGE_DIRECTORY_ENTRY_SECURITY)
+            {
+                if sec_dd.virtual_address != 0 && (sec_dd.virtual_address as usize) >= old_raw_end {
+                    sec_dd.virtual_address = shift_u32(
+                        sec_dd.virtual_address,
+                        raw_delta,
+                        "Security DataDirectory file offset",
+                    )?;
+                }
+            }
+
+            if self.file_header.pointer_to_symbol_table != 0
+                && (self.file_header.pointer_to_symbol_table as usize) >= old_raw_end
+            {
+                self.file_header.pointer_to_symbol_table = shift_u32(
+                    self.file_header.pointer_to_symbol_table,
+                    raw_delta,
+                    "FileHeader.PointerToSymbolTable",
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Recalculates `SizeOfImage`, `SizeOfInitializedData`, and `SizeOfUninitializedData`
     /// from the current section headers and alignments.
     pub fn recalculate_sizes(&mut self) -> Result<()> {
@@ -683,6 +824,14 @@ impl PeHeaders {
 
         Ok(())
     }
+}
+
+fn shift_u32(value: u32, delta: i64, context: &'static str) -> Result<u32> {
+    let shifted = (value as i64) + delta;
+    u32::try_from(shifted).map_err(|_| PeError::InvalidOffset {
+        context,
+        offset: shifted.max(0) as usize,
+    })
 }
 
 fn write_slice_at(

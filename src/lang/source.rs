@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::lang::error::LangError;
-use crate::lang::nlf::parse_nlf_v6;
-use crate::lang::{LanguageSpec, NlfStringId, UNICODE_CODEPAGE};
+use crate::lang::nlf::parse_nlf;
+use crate::lang::{BuiltinStringId, LanguageSpec, UNICODE_CODEPAGE};
 
 /// Abstract source capable of loading a `LanguageSpec` into a `LanguageCatalog`.
 pub trait LanguageSource {
@@ -94,9 +94,9 @@ impl LanguageSource for NlfFileSource {
                         .and_then(|s| s.to_str())
                         .map(|s| s.to_string())
                 });
-                parse_nlf_v6(&bytes, derived_name)
+                parse_nlf(&bytes, derived_name)
             }
-            NlfInput::Bytes(bytes) => parse_nlf_v6(bytes, self.name_override.clone()),
+            NlfInput::Bytes(bytes) => parse_nlf(bytes, self.name_override.clone()),
         }
     }
 }
@@ -276,8 +276,8 @@ impl ProgrammaticLanguageSource {
         self
     }
 
-    /// Set a single built-in string by `NlfStringId`.
-    pub fn string(mut self, id: NlfStringId, value: impl Into<String>) -> Self {
+    /// Set a single built-in string by `BuiltinStringId`.
+    pub fn string(mut self, id: BuiltinStringId, value: impl Into<String>) -> Self {
         self.spec.strings.insert(id, value.into());
         self
     }
@@ -285,7 +285,7 @@ impl ProgrammaticLanguageSource {
     /// Set multiple built-in strings from an iterator.
     pub fn strings<I, S>(mut self, iter: I) -> Self
     where
-        I: IntoIterator<Item = (NlfStringId, S)>,
+        I: IntoIterator<Item = (BuiltinStringId, S)>,
         S: Into<String>,
     {
         for (id, value) in iter {
@@ -296,7 +296,7 @@ impl ProgrammaticLanguageSource {
 
     /// Fill any missing non-virtual built-in strings with NSIS English defaults.
     pub fn with_english_defaults(mut self) -> Self {
-        for id in NlfStringId::file_entries() {
+        for id in BuiltinStringId::file_entries() {
             if !self.spec.strings.contains_key(&id) {
                 if let Some(default_val) = id.default_english() {
                     self.spec.strings.insert(id, default_val.to_string());

@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 use rsis::compiler::{compile_ir, CompileOptions, CompileReport};
 use rsis::compress::{decompress_nsis_payload, CompressionMethod, NsisPayload};
 use rsis::format::{
-    parse_installer_overlay, BlockKind, CommonHeader, LangTable, Page, ParsedOverlay, Section,
-    PAGE_SIZE,
+    parse_installer_overlay, BgFont, CommonHeader, CtlColors, Entry, LangTable, Page,
+    ParsedHeaderBlocks, ParsedOverlay, Section,
 };
 use rsis::ir::{FrontendOptions, InstallerIr};
 use rsis::nsi::NsiFrontend;
 use rsis::pe::{
-    ParsedVersionInfo, PeFile, ResourceEditor, ResourceId, ANY_LANG_ID, RT_DIALOG, RT_GROUP_ICON,
-    RT_MANIFEST, RT_VERSION,
+    ParsedVersionInfo, PeFile, ResourceEditor, ResourceId, ANY_LANG_ID,
+    IMAGE_DIRECTORY_ENTRY_IMPORT, RT_DIALOG, RT_GROUP_ICON, RT_MANIFEST, RT_VERSION,
 };
 use sha2::{Digest, Sha256};
 use windows_sys::core::{GUID, HRESULT};
@@ -130,13 +130,23 @@ pub fn compile_nsi_str_with_rsis(
     base_dir: &Path,
     out_path: &Path,
 ) -> (InstallerIr, CompileReport) {
-    let frontend = NsiFrontend::with_nsis_dir(nsis_dir());
     let opts = FrontendOptions {
         base_dir: Some(base_dir.to_path_buf()),
         ..FrontendOptions::default()
     };
+    compile_nsi_str_with_options(script, virtual_name, &opts, out_path)
+}
+
+/// Compiles an in-memory `.nsi` script with explicit [`FrontendOptions`] using our Rust `stub`.
+pub fn compile_nsi_str_with_options(
+    script: &str,
+    virtual_name: &str,
+    opts: &FrontendOptions,
+    out_path: &Path,
+) -> (InstallerIr, CompileReport) {
+    let frontend = NsiFrontend::with_nsis_dir(nsis_dir());
     let res = frontend
-        .compile_str_detailed(script, virtual_name, &opts)
+        .compile_str_detailed(script, virtual_name, opts)
         .unwrap_or_else(|e| panic!("rsis::nsi failed to compile '{virtual_name}': {e}"));
     let report = compile_ir_with_rsis(&res.ir, out_path);
     (res.ir, report)
@@ -197,12 +207,16 @@ pub struct ParsedInstaller {
     pub common_header: CommonHeader,
     pub pages: Vec<Page>,
     pub sections: Vec<Section>,
+    pub entries: Vec<Entry>,
+    pub strings_raw: Vec<u8>,
     pub lang_tables: Vec<LangTable>,
+    pub ctl_colors: Vec<CtlColors>,
+    pub bg_font: Option<BgFont>,
 }
 
 impl ParsedInstaller {
     /// Parses an installer executable on disk, validating PE headers, `.rsrc`, overlay signature,
-    /// CRC32, header decompression, and all header blocks (`NB_PAGES`, `NB_SECTIONS`, `NB_LANGTABLES`).
+    /// CRC32, header decompression, and all header blocks via `ParsedHeaderBlocks::parse`.
     pub fn from_file(
         path: &Path,
         method: CompressionMethod,
@@ -239,71 +253,22 @@ impl ParsedInstaller {
             ));
         }
 
-        let common_header = if is_64bit {
-            CommonHeader::from_le_bytes_64(&payload.header)
-        } else {
-            CommonHeader::from_le_bytes(&payload.header)
-        }
-        .map_err(|e| format!("CommonHeader::from_le_bytes: {e}"))?;
-
-        // Parse NB_PAGES
-        let pages_blk = common_header.block(BlockKind::Pages);
-        let mut pages = Vec::with_capacity(pages_blk.num as usize);
-        for i in 0..pages_blk.num as usize {
-            let off = pages_blk.offset as usize + i * PAGE_SIZE;
-            let page = Page::from_le_bytes(
-                payload
-                    .header
-                    .get(off..off + PAGE_SIZE)
-                    .ok_or_else(|| format!("page[{i}] out of bounds at offset {off}"))?,
-            )
-            .map_err(|e| format!("Page[{i}]: {e}"))?;
-            pages.push(page);
-        }
-
-        // Parse NB_SECTIONS
-        let sec_blk = common_header.block(BlockKind::Sections);
-        let sec_size = Section::serialized_size(unicode);
-        let mut sections = Vec::with_capacity(sec_blk.num as usize);
-        for i in 0..sec_blk.num as usize {
-            let off = sec_blk.offset as usize + i * sec_size;
-            let sec = Section::from_le_bytes(
-                payload
-                    .header
-                    .get(off..off + sec_size)
-                    .ok_or_else(|| format!("section[{i}] out of bounds at offset {off}"))?,
-                unicode,
-            )
-            .map_err(|e| format!("Section[{i}]: {e}"))?;
-            sections.push(sec);
-        }
-
-        // Parse NB_LANGTABLES
-        let lang_blk = common_header.block(BlockKind::LangTables);
-        let table_size = common_header.langtable_size as usize;
-        let mut lang_tables = Vec::with_capacity(lang_blk.num as usize);
-        for i in 0..lang_blk.num as usize {
-            let off = lang_blk.offset as usize + i * table_size;
-            let lt = LangTable::from_le_bytes(
-                payload
-                    .header
-                    .get(off..off + table_size)
-                    .ok_or_else(|| format!("langtable[{i}] out of bounds at offset {off}"))?,
-                table_size,
-            )
-            .map_err(|e| format!("LangTable[{i}]: {e}"))?;
-            lang_tables.push(lt);
-        }
+        let parsed = ParsedHeaderBlocks::parse(&payload.header, is_64bit, unicode)
+            .map_err(|e| format!("ParsedHeaderBlocks::parse: {e}"))?;
 
         Ok(Self {
             pe,
             resources,
             overlay,
             payload,
-            common_header,
-            pages,
-            sections,
-            lang_tables,
+            common_header: parsed.header,
+            pages: parsed.pages,
+            sections: parsed.sections,
+            entries: parsed.entries,
+            strings_raw: parsed.strings_raw,
+            lang_tables: parsed.lang_tables,
+            ctl_colors: parsed.ctl_colors,
+            bg_font: parsed.bg_font,
         })
     }
 
@@ -366,6 +331,90 @@ impl ParsedInstaller {
     pub fn has_group_icon(&self) -> bool {
         self.has_resource_type(RT_GROUP_ICON)
     }
+}
+
+/// Parses the PE Import Directory (`IMAGE_DIRECTORY_ENTRY_IMPORT`) and returns all imported DLL names.
+pub fn pe_imported_dlls(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let pe = PeFile::parse(bytes).map_err(|e| format!("PeFile::parse: {e}"))?;
+    let headers = pe.headers();
+    let Some(dd) = headers.data_directory(IMAGE_DIRECTORY_ENTRY_IMPORT) else {
+        return Ok(Vec::new());
+    };
+    if dd.virtual_address == 0 {
+        return Ok(Vec::new());
+    }
+    let mut off = headers
+        .rva_to_file_offset(dd.virtual_address)
+        .ok_or_else(|| {
+            format!(
+                "import directory RVA 0x{:X} is outside mapped PE sections",
+                dd.virtual_address
+            )
+        })?;
+
+    let mut dlls = Vec::new();
+    while off + 20 <= bytes.len() {
+        let orig_first_thunk = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let time_date_stamp = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        let forwarder_chain = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+        let name_rva = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+        let first_thunk = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
+
+        if orig_first_thunk == 0
+            && time_date_stamp == 0
+            && forwarder_chain == 0
+            && name_rva == 0
+            && first_thunk == 0
+        {
+            break;
+        }
+        if name_rva != 0 {
+            let name_off = headers.rva_to_file_offset(name_rva).ok_or_else(|| {
+                format!("import DLL name RVA 0x{name_rva:X} is outside mapped PE sections")
+            })?;
+            let tail = &bytes[name_off..];
+            let nul = tail
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| format!("unterminated import DLL name at offset 0x{name_off:X}"))?;
+            dlls.push(String::from_utf8_lossy(&tail[..nul]).into_owned());
+        }
+        off += 20;
+    }
+
+    Ok(dlls)
+}
+
+/// Asserts that the PE executable at `path` has ZERO dynamic CRT DLL imports
+/// (`VCRUNTIME140.dll` / `vcruntime*.dll`, `api-ms-win-crt-*`, or `ucrtbase.dll`).
+pub fn assert_no_crt_dll_imports(path: &Path) -> Vec<String> {
+    let bytes = fs::read(path)
+        .unwrap_or_else(|e| panic!("failed to read '{}' for PE import inspection: {e}", path.display()));
+    let dlls = pe_imported_dlls(&bytes)
+        .unwrap_or_else(|e| panic!("failed to parse PE import table of '{}': {e}", path.display()));
+    assert!(
+        dlls.iter().any(|d| d.eq_ignore_ascii_case("KERNEL32.dll")),
+        "expected KERNEL32.dll in import table of '{}', got {:?}",
+        path.display(),
+        dlls
+    );
+    let forbidden: Vec<&String> = dlls
+        .iter()
+        .filter(|d| {
+            let lower = d.to_ascii_lowercase();
+            lower.starts_with("vcruntime")
+                || lower.starts_with("api-ms-win-crt-")
+                || lower == "ucrtbase.dll"
+        })
+        .collect();
+    assert!(
+        forbidden.is_empty(),
+        "stub '{}' must have ZERO dynamic CRT DLL imports (+crt-static), but imported {:?} (all imports: {:?})",
+        path.display(),
+        forbidden,
+        dlls
+    );
+    dlls
 }
 
 /// Computes the SHA-256 digest of a byte slice.
@@ -450,33 +499,39 @@ impl Drop for ProcessGuard {
     }
 }
 
-/// Runs a compiled installer executable silently (`/S /D=<install_dir>`) using raw Windows
-/// command-line formatting (matching NSIS's requirement that `/D=` is unquoted and last).
-///
-/// Returns `(child_pid, exit_status)` and terminates the child cleanly if `timeout` elapses.
-pub fn run_installer_silent(exe: &Path, install_dir: &Path, timeout: Duration) -> (u32, ExitStatus) {
+/// Spawns a compiled installer/uninstaller executable with raw Windows command-line arguments,
+/// waiting up to `timeout` and terminating cleanly on timeout.
+pub fn run_installer_raw_args(exe: &Path, raw_args: &str, timeout: Duration) -> (u32, ExitStatus) {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .raw_arg(format!("/S /D={}", install_dir.display()));
+        .raw_arg(raw_args);
 
     let mut guard = ProcessGuard::spawn(&mut cmd)
-        .unwrap_or_else(|e| panic!("failed to spawn installer '{}': {e}", exe.display()));
+        .unwrap_or_else(|e| panic!("failed to spawn '{}': {e}", exe.display()));
     let pid = guard.pid();
 
     let status = guard
         .wait_timeout(timeout)
-        .unwrap_or_else(|e| panic!("error waiting for installer '{}': {e}", exe.display()))
+        .unwrap_or_else(|e| panic!("error waiting for '{}': {e}", exe.display()))
         .unwrap_or_else(|| {
             guard.kill_and_wait();
             panic!(
-                "installer '{}' timed out after {:?} (killed PID {pid})",
+                "process '{}' timed out after {:?} (killed PID {pid})",
                 exe.display(),
                 timeout
             );
         });
     (pid, status)
+}
+
+/// Runs a compiled installer executable silently (`/S /D=<install_dir>`) using raw Windows
+/// command-line formatting (matching NSIS's requirement that `/D=` is unquoted and last).
+///
+/// Returns `(child_pid, exit_status)` and terminates the child cleanly if `timeout` elapses.
+pub fn run_installer_silent(exe: &Path, install_dir: &Path, timeout: Duration) -> (u32, ExitStatus) {
+    run_installer_raw_args(exe, &format!("/S /D={}", install_dir.display()), timeout)
 }
 
 /// Runs a compiled uninstaller executable silently (`/S _?=<install_dir>`) in direct waitable
@@ -486,28 +541,11 @@ pub fn run_uninstaller_silent(
     install_dir: &Path,
     timeout: Duration,
 ) -> (u32, ExitStatus) {
-    let mut cmd = Command::new(uninst_exe);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .raw_arg(format!("/S _?={}", install_dir.display()));
-
-    let mut guard = ProcessGuard::spawn(&mut cmd)
-        .unwrap_or_else(|e| panic!("failed to spawn uninstaller '{}': {e}", uninst_exe.display()));
-    let pid = guard.pid();
-
-    let status = guard
-        .wait_timeout(timeout)
-        .unwrap_or_else(|e| panic!("error waiting for uninstaller '{}': {e}", uninst_exe.display()))
-        .unwrap_or_else(|| {
-            guard.kill_and_wait();
-            panic!(
-                "uninstaller '{}' timed out after {:?} (killed PID {pid})",
-                uninst_exe.display(),
-                timeout
-            );
-        });
-    (pid, status)
+    run_installer_raw_args(
+        uninst_exe,
+        &format!("/S _?={}", install_dir.display()),
+        timeout,
+    )
 }
 
 /// Encodes a Rust string slice as a NUL-terminated UTF-16LE wide string for Win32 APIs.

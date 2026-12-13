@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use super::header::BlockKind;
+
 /// Errors returned when parsing, validating, or encoding NSIS v3.12 binary structures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormatError {
@@ -63,6 +65,15 @@ pub enum FormatError {
 
     /// A string table offset was out of bounds.
     StringOffsetOutOfBounds { offset: usize, len: usize },
+
+    /// A header block offset, item count, or byte span was invalid, overflowed,
+    /// or extended outside the decompressed header buffer.
+    InvalidBlockBounds {
+        block: BlockKind,
+        offset: usize,
+        count: u32,
+        header_len: usize,
+    },
 }
 
 impl fmt::Display for FormatError {
@@ -133,6 +144,15 @@ impl fmt::Display for FormatError {
             Self::StringOffsetOutOfBounds { offset, len } => write!(
                 f,
                 "string table offset {offset} out of bounds (table length {len})"
+            ),
+            Self::InvalidBlockBounds {
+                block,
+                offset,
+                count,
+                header_len,
+            } => write!(
+                f,
+                "invalid header block {block:?} bounds (offset {offset}, count {count}, header length {header_len})"
             ),
         }
     }

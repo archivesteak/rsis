@@ -138,6 +138,9 @@ pub struct CompileReport {
     pub uninstall: Option<ProgramReport>,
     /// Non-fatal localization warnings collected during language table resolution.
     pub lang_warnings: Vec<LangWarning>,
+    /// Non-fatal compiler warnings (e.g., `SetCompress off` in solid mode, unused uninstaller code).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Resolved stub executable bytes plus its human-readable origin.

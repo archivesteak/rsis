@@ -116,6 +116,7 @@ pub fn run_build(args: BuildArgs) -> Result<()> {
     }
 
     let mut frontend_opts = FrontendOptions {
+        target_arch_override: args.arch.map(Into::into),
         validate: false, // Validate after applying --lang-file and --arch overrides
         ..FrontendOptions::default()
     };
@@ -193,6 +194,9 @@ pub fn run_build(args: BuildArgs) -> Result<()> {
     }
     for lwarn in &report.lang_warnings {
         eprintln!("warning: {lwarn}");
+    }
+    for cwarn in &report.warnings {
+        eprintln!("warning: {cwarn}");
     }
 
     print_build_summary(&ir, frontend_kind, &loaded_lang_ids, &report);

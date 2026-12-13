@@ -259,15 +259,23 @@ impl JumpTarget {
     }
 }
 
-/// Target of `EW_CALL` (`Call function | :label | $var`).
+/// Target of `EW_CALL` (`Call function | :label | :+N | :-N | $var`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallTarget {
     /// Call a named function in the current [`crate::ir::ProgramIr`].
     Function(FunctionRef),
     /// Call a symbolic label (`Call :label`).
     Label(String),
+    /// Call a relative instruction offset (`Call :+N` or `Call :-N`).
+    Relative(i32),
     /// Call a runtime address stored in a variable (`Call $0`).
     Var(VarRef),
+}
+
+impl CallTarget {
+    pub const fn relative(offset: i32) -> Self {
+        Self::Relative(offset)
+    }
 }
 
 impl From<FunctionRef> for CallTarget {
@@ -1106,6 +1114,10 @@ pub enum IrInstruction {
         allow_skip_files: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timestamp: Option<FileTimestamp>,
+        /// Whether this file contributes to its enclosing section's disk size (`false` for
+        /// temporary plugin DLLs extracted to `$PLUGINSDIR`).
+        #[serde(default = "default_true")]
+        add_size: bool,
     },
 
     /// `EW_DELETEFILE` (21): `Delete [/REBOOTOK] path`.
@@ -1306,6 +1318,9 @@ pub enum IrInstruction {
         /// Additional Win32 `SEE_MASK_*` flags (e.g., `/INVOKEIDLIST`, `/DOENVSUBST`).
         #[serde(default)]
         see_mask_flags: u32,
+        /// When `true`, omit `SEE_MASK_FLAG_NO_UI` so Windows may display error dialogs.
+        #[serde(default)]
+        allow_error_ui: bool,
     },
 
     /// `EW_EXECUTE` (41): `Exec` / `ExecWait`.

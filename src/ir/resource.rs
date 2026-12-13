@@ -224,15 +224,28 @@ impl ManifestSpec {
     }
 }
 
+/// Measurement unit for dialog/branding layout dimensions (`AddBrandingImage` `u` suffix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LayoutUnit {
+    /// Device pixels (default).
+    #[default]
+    Pixels,
+    /// Win32 dialog template units (DLUs).
+    DialogUnits,
+}
+
 /// Branding image slot added to the outer dialog (`AddBrandingImage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrandingImageSpec {
     pub position: BrandingPosition,
-    /// Height (for Top/Bottom) or width (for Left/Right) in pixels.
+    /// Height (for Top/Bottom) or width (for Left/Right) in `unit` (`Pixels` or `DialogUnits`).
     pub size: u16,
     /// Optional padding in pixels (NSIS default: `2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<u16>,
+    /// Measurement unit for `size` (defaults to [`LayoutUnit::Pixels`]).
+    #[serde(default)]
+    pub unit: LayoutUnit,
 }
 
 /// License agreement text/RTF source (`LicenseData` / `LicenseLangString`).
@@ -282,6 +295,18 @@ pub enum ResourcePatchData {
     Bytes(Vec<u8>),
 }
 
+/// Collision policy when adding a PE resource (`PEAddResource`, `/OVERWRITE`, `/REPLACE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AddResourceMode {
+    /// Fail if a resource with the same `(type, name, lang)` already exists (NSIS default `PEAddResource`).
+    FailIfExists,
+    /// Replace an existing resource only; fail if no matching resource exists (`PEAddResource /REPLACE`).
+    ReplaceOnly,
+    /// Add or overwrite unconditionally (`PEAddResource /OVERWRITE`).
+    #[default]
+    Overwrite,
+}
+
 /// General PE resource modification (`PEAddResource`, `PERemoveResource`, custom dialog template).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResourcePatch {
@@ -292,7 +317,7 @@ pub enum ResourcePatch {
         lang_id: u16,
         data: ResourcePatchData,
         #[serde(default)]
-        overwrite: bool,
+        mode: AddResourceMode,
     },
     /// Remove a PE resource (`PERemoveResource`).
     Remove {

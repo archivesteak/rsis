@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 
 /// Plugin ABI version 1.0 (`MAKELONG(0, 1)` = `0x00010000`).
@@ -166,7 +167,8 @@ impl ExecFlags {
     /// Serializes `ExecFlags` into 56 little-endian bytes.
     pub fn to_le_bytes(&self) -> [u8; EXEC_FLAGS_SIZE] {
         let mut out = [0u8; EXEC_FLAGS_SIZE];
-        let fields = [
+        let mut w = CursorWriter::new(&mut out);
+        w.write_i32_slice(&[
             self.autoclose,
             self.all_user_var,
             self.exec_error,
@@ -181,40 +183,29 @@ impl ExecFlags {
             self.errlvl,
             self.alter_reg_view,
             self.status_update,
-        ];
-        for (i, val) in fields.into_iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
-        }
+        ]);
+        debug_assert_eq!(w.position(), EXEC_FLAGS_SIZE);
         out
     }
 
     /// Deserializes `ExecFlags` from at least 56 little-endian bytes.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < EXEC_FLAGS_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: EXEC_FLAGS_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let read_i32 = |idx: usize| -> i32 {
-            let off = idx * 4;
-            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
+        let mut r = CursorReader::new(bytes, EXEC_FLAGS_SIZE)?;
         Ok(Self {
-            autoclose: read_i32(0),
-            all_user_var: read_i32(1),
-            exec_error: read_i32(2),
-            abort: read_i32(3),
-            exec_reboot: read_i32(4),
-            reboot_called: read_i32(5),
-            cur_insttype: read_i32(6),
-            plugin_api_version: read_i32(7),
-            silent: read_i32(8),
-            instdir_error: read_i32(9),
-            rtl: read_i32(10),
-            errlvl: read_i32(11),
-            alter_reg_view: read_i32(12),
-            status_update: read_i32(13),
+            autoclose: r.read_i32(),
+            all_user_var: r.read_i32(),
+            exec_error: r.read_i32(),
+            abort: r.read_i32(),
+            exec_reboot: r.read_i32(),
+            reboot_called: r.read_i32(),
+            cur_insttype: r.read_i32(),
+            plugin_api_version: r.read_i32(),
+            silent: r.read_i32(),
+            instdir_error: r.read_i32(),
+            rtl: r.read_i32(),
+            errlvl: r.read_i32(),
+            alter_reg_view: r.read_i32(),
+            status_update: r.read_i32(),
         })
     }
 }

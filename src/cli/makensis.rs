@@ -49,7 +49,7 @@ pub fn is_makensis_invocation(args: &[String]) -> bool {
     if first == "-" || first == "--" {
         return true;
     }
-    if first.starts_with('/') {
+    if cfg!(windows) && first.starts_with('/') {
         return true;
     }
     if let Some(sw) = first.strip_prefix('-') {
@@ -110,7 +110,10 @@ fn is_known_dash_switch(sw: &str) -> bool {
 }
 
 fn is_opt(arg: &str) -> bool {
-    (arg.starts_with('/') || arg.starts_with('-')) && arg.len() > 1
+    if arg.len() <= 1 {
+        return false;
+    }
+    arg.starts_with('-') || (cfg!(windows) && arg.starts_with('/'))
 }
 
 /// Output sink supporting `/O<logfile>`, `/V0..4`, and `/OUTPUTCHARSET`.
@@ -119,7 +122,8 @@ struct MakensisSink {
     verbosity: u8,
     charset: CharsetSpec,
     include_bom: bool,
-    wrote_any: bool,
+    wrote_stdout_bom: bool,
+    wrote_stderr_bom: bool,
 }
 
 impl MakensisSink {
@@ -137,7 +141,8 @@ impl MakensisSink {
             verbosity,
             charset,
             include_bom,
-            wrote_any: false,
+            wrote_stdout_bom: false,
+            wrote_stderr_bom: false,
         };
         if open_err {
             sink.warn("Error opening output log for writing! Using stdout.\n");
@@ -146,17 +151,23 @@ impl MakensisSink {
     }
 
     fn write_encoded(&mut self, to_stderr: bool, text: &str) {
-        let bom_now = !self.wrote_any && self.include_bom;
-        self.wrote_any = true;
-        let bytes = self.charset.encode_text(text, bom_now);
         if let Some(ref mut f) = self.log_file {
+            let bom_now = !self.wrote_stdout_bom && self.include_bom;
+            self.wrote_stdout_bom = true;
+            let bytes = self.charset.encode_text(text, bom_now);
             let _ = f.write_all(&bytes);
             let _ = f.flush();
         } else if to_stderr {
+            let bom_now = !self.wrote_stderr_bom && self.include_bom;
+            self.wrote_stderr_bom = true;
+            let bytes = self.charset.encode_text(text, bom_now);
             let mut err = io::stderr().lock();
             let _ = err.write_all(&bytes);
             let _ = err.flush();
         } else {
+            let bom_now = !self.wrote_stdout_bom && self.include_bom;
+            self.wrote_stdout_bom = true;
+            let bytes = self.charset.encode_text(text, bom_now);
             let mut out = io::stdout().lock();
             let _ = out.write_all(&bytes);
             let _ = out.flush();
@@ -212,36 +223,27 @@ enum MakensisAction {
     },
 }
 
-/// Entry point for `makensis`-compatible mode. Returns process exit code (`0` = success, `1` = error).
-pub fn run_makensis(args: &[String]) -> i32 {
-    let mut do_pause = false;
-    let mut verbosity: u8 = 4;
-
-    let code = run_makensis_inner(args, &mut do_pause, &mut verbosity);
-
-    if do_pause {
-        if verbosity >= 1 {
-            print!("MakeNSIS done - hit enter to close...");
-            let _ = io::stdout().flush();
-        }
-        let mut line = String::new();
-        let _ = io::stdin().read_line(&mut line);
-    }
-
-    code
+/// Preprocess-only mode selected by `/PPO` or `/SAFEPPO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PpoMode {
+    Full,
+    Safe,
 }
 
-fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &mut u8) -> i32 {
-    // Pass 1: early scan for `/VERSION`, `/O<file>`, `/V0..4`, `/WX`, `/OUTPUTCHARSET`, `/RAW`, `/PPO`, `/NOTIFYHWND`
+/// Entry point for `makensis`-compatible mode. Returns process exit code (`0` = success, `1` = error).
+pub fn run_makensis(args: &[String]) -> i32 {
+    // Pass 1: early scan for `/VERSION`, `/O<file>`, `/V0..4`, `/WX`, `/OUTPUTCHARSET`, `/RAW`,
+    // `/PPO`, `/SAFEPPO`, `/NOTIFYHWND`, `/PAUSE` (scanning across script args until `--`).
     let mut version_only = false;
     let mut log_path: Option<String> = None;
     let mut output_charset = CharsetSpec::Utf8;
     let mut output_bom = false;
-    let mut no_logo = true;
+    let mut no_logo = false;
     let mut warn_as_error = false;
-    let mut pp_only = false;
+    let mut ppo_mode: Option<PpoMode> = None;
     let mut initial_parse_fail = false;
     let mut initial_verbosity: u8 = 4;
+    let mut do_pause = false;
 
     let mut i = 0usize;
     while i < args.len() && !initial_parse_fail {
@@ -249,19 +251,25 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
         if arg == "--" {
             break;
         }
-        if arg == "-" {
+        if arg == "-" || !is_opt(arg) {
             i += 1;
             continue;
-        }
-        if !is_opt(arg) {
-            break;
         }
         let sw = &arg[1..];
         if sw.eq_ignore_ascii_case("INPUTCHARSET") || sw.eq_ignore_ascii_case("ICS") {
             i += 1;
+        } else if sw.eq_ignore_ascii_case("CMDHELP") {
+            if i + 1 < args.len()
+                && !is_opt(&args[i + 1])
+                && args[i + 1] != "--"
+                && args[i + 1] != "-"
+            {
+                i += 1;
+            }
         } else if sw.eq_ignore_ascii_case("VERSION") {
             version_only = true;
-            break;
+        } else if sw.eq_ignore_ascii_case("PAUSE") {
+            do_pause = true;
         } else if sw.eq_ignore_ascii_case("NOTIFYHWND") {
             i += 1;
             if i >= args.len() || args[i].is_empty() {
@@ -287,8 +295,10 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
         } else if sw.eq_ignore_ascii_case("RAW") {
             output_charset = CharsetSpec::Utf16Le;
             output_bom = false;
-        } else if sw.eq_ignore_ascii_case("PPO") || sw.eq_ignore_ascii_case("SAFEPPO") {
-            pp_only = true;
+        } else if sw.eq_ignore_ascii_case("PPO") {
+            ppo_mode = Some(PpoMode::Full);
+        } else if sw.eq_ignore_ascii_case("SAFEPPO") {
+            ppo_mode = Some(PpoMode::Safe);
         } else if sw.len() == 2
             && sw.as_bytes()[0].eq_ignore_ascii_case(&b'v')
             && (b'0'..=b'4').contains(&sw.as_bytes()[1])
@@ -304,20 +314,54 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
         i += 1;
     }
 
+    let effective_verbosity = if ppo_mode.is_some() {
+        initial_verbosity.min(1)
+    } else {
+        initial_verbosity
+    };
     let mut sink = MakensisSink::new(
         log_path.as_deref(),
-        initial_verbosity,
+        effective_verbosity,
         output_charset,
         output_bom,
     );
-    *verbosity_out = initial_verbosity;
 
-    if version_only {
+    let code = if version_only {
         sink.raw_out(MAKENSIS_VERSION);
-        return 0;
+        0
+    } else {
+        run_makensis_with_sink(
+            args,
+            no_logo,
+            warn_as_error,
+            ppo_mode,
+            initial_parse_fail,
+            &mut do_pause,
+            &mut sink,
+        )
+    };
+
+    if do_pause {
+        if sink.verbosity >= 1 {
+            sink.raw_out("MakeNSIS done - hit enter to close...");
+        }
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
     }
 
-    if !no_logo && !pp_only {
+    code
+}
+
+fn run_makensis_with_sink(
+    args: &[String],
+    no_logo: bool,
+    warn_as_error: bool,
+    ppo_mode: Option<PpoMode>,
+    initial_parse_fail: bool,
+    do_pause_out: &mut bool,
+    sink: &mut MakensisSink,
+) -> i32 {
+    if !no_logo && ppo_mode.is_none() {
         sink.info(&format!(
             "MakeNSIS {MAKENSIS_VERSION} (rsis) - Copyright 1999-2026 Contributors\n\
              See the file COPYING for license details.\n\
@@ -369,7 +413,11 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
                 no_usage = true;
                 performed = true;
             } else if sw.eq_ignore_ascii_case("CMDHELP") {
-                let target = if argpos + 1 < args.len() {
+                let target = if argpos + 1 < args.len()
+                    && !is_opt(&args[argpos + 1])
+                    && args[argpos + 1] != "--"
+                    && args[argpos + 1] != "-"
+                {
                     argpos += 1;
                     Some(args[argpos].as_str())
                 } else {
@@ -415,8 +463,7 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
                 && (b'0'..=b'4').contains(&sw.as_bytes()[1])
             {
                 let v = sw.as_bytes()[1] - b'0';
-                sink.verbosity = v;
-                *verbosity_out = v;
+                sink.verbosity = if ppo_mode.is_some() { v.min(1) } else { v };
             } else if sw.len() == 2
                 && sw.as_bytes()[0].eq_ignore_ascii_case(&b'p')
                 && (b'0'..=b'5').contains(&sw.as_bytes()[1])
@@ -514,11 +561,11 @@ fn run_makensis_inner(args: &[String], do_pause_out: &mut bool, verbosity_out: &
         &actions,
         define_nsis_dir.as_deref(),
         no_config,
-        pp_only,
+        ppo_mode,
         warn_as_error,
         files_processed,
         cmds_processed,
-        &mut sink,
+        sink,
     ) {
         Ok(Some(report)) => {
             if do_launch {
@@ -546,7 +593,7 @@ fn execute_makensis_build(
     actions: &[MakensisAction],
     define_nsis_dir: Option<&Path>,
     no_config: bool,
-    pp_only: bool,
+    ppo_mode: Option<PpoMode>,
     warn_as_error: bool,
     files_processed: usize,
     cmds_processed: usize,
@@ -561,12 +608,12 @@ fn execute_makensis_build(
     };
     frontend = frontend.no_config(no_config);
 
-    // Optional NSISCONFDIR support (if distinct from <nsis_dir>/nsisconf.nsh)
-    let extra_conf = if !no_config {
-        find_extra_nsisconf(nsis_dir.as_deref())
-    } else {
-        None
-    };
+    // Real `/PPO` and `/SAFEPPO`: emit preprocessed script lines directly to output sink.
+    if let Some(mode) = ppo_mode {
+        let preprocessed = preprocess_actions(&frontend, actions, mode == PpoMode::Safe)?;
+        sink.raw_out(&preprocessed);
+        return Ok(None);
+    }
 
     // Track last script that had `do_cd = true` for output path resolution.
     let mut last_cd_script: Option<&Path> = None;
@@ -581,7 +628,7 @@ fn execute_makensis_build(
         }
     }
 
-    let compile_res = compile_actions(&frontend, actions, extra_conf.as_deref(), sink)?;
+    let compile_res = compile_actions(&frontend, actions)?;
 
     for echo in &compile_res.echo_messages {
         sink.info(&format!("{echo}\n"));
@@ -594,10 +641,6 @@ fn execute_makensis_build(
 
     if warn_as_error && warning_count > 0 {
         return Err(CliError::WarningsAsErrors(warning_count));
-    }
-
-    if pp_only {
-        return Ok(None);
     }
 
     let ir = compile_res.ir;
@@ -641,6 +684,10 @@ fn execute_makensis_build(
     for lw in &report.lang_warnings {
         warning_count += 1;
         sink.warn(&format!("warning: {lw}\n"));
+    }
+    for cw in &report.warnings {
+        warning_count += 1;
+        sink.warn(&format!("warning: {cw}\n"));
     }
     if warn_as_error && warning_count > 0 {
         return Err(CliError::WarningsAsErrors(warning_count));
@@ -686,12 +733,19 @@ fn execute_makensis_build(
     Ok(Some(report))
 }
 
-fn compile_actions(
-    frontend: &NsiFrontend,
-    actions: &[MakensisAction],
-    extra_conf: Option<&Path>,
-    sink: &mut MakensisSink,
-) -> Result<CompileResult> {
+enum ActionsExecutionPlan<'a> {
+    SingleFile {
+        path: &'a Path,
+        opts: FrontendOptions,
+    },
+    InMemory {
+        content: String,
+        virtual_name: &'static str,
+        opts: FrontendOptions,
+    },
+}
+
+fn prepare_actions_plan(actions: &[MakensisAction]) -> ActionsExecutionPlan<'_> {
     // Collect leading defines into FrontendOptions directly (zero escaping needed).
     let mut frontend_opts = FrontendOptions::default();
     let mut first_non_define = 0usize;
@@ -707,8 +761,8 @@ fn compile_actions(
 
     let tail = &actions[first_non_define..];
 
-    // Fast path 1: single script file with Auto charset and no extra NSISCONFDIR config.
-    if extra_conf.is_none() && tail.len() == 1 {
+    // Fast path: single script file (Auto charset) or single stdin script.
+    if tail.len() == 1 {
         if let MakensisAction::ScriptFile {
             path,
             charset: CharsetSpec::Auto,
@@ -718,36 +772,40 @@ fn compile_actions(
             if !do_cd {
                 frontend_opts.base_dir = env::current_dir().ok();
             }
-            return Ok(frontend.compile_file_detailed(path, &frontend_opts)?);
+            return ActionsExecutionPlan::SingleFile {
+                path: path.as_path(),
+                opts: frontend_opts,
+            };
         }
         if let MakensisAction::StdinScript { content } = &tail[0] {
             frontend_opts.base_dir = env::current_dir().ok();
-            return Ok(frontend.compile_str_detailed(content, "<stdin>", &frontend_opts)?);
+            return ActionsExecutionPlan::InMemory {
+                content: content.clone(),
+                virtual_name: "<stdin>",
+                opts: frontend_opts,
+            };
         }
     }
 
     // General path: synthesize an ordered in-memory driver script preserving exact CLI order.
+    // Note: `NsiCompiler::load_nsisconf()` already loads `NSISCONFDIR` / `${NSISDIR}` / per-user
+    // `nsisconf.nsh` once when `no_config == false`, so we never emit a duplicate `!include`.
     frontend_opts.base_dir = env::current_dir().ok();
     let mut driver = String::new();
-
-    if let Some(conf) = extra_conf {
-        sink.info(&format!("Processing config: {}\n", conf.display()));
-        driver.push_str(&format!(
-            "!include {}\n",
-            quote_nsis_token(&conf.to_string_lossy())
-        ));
-    }
 
     for act in tail {
         match act {
             MakensisAction::Define { name, value } => {
                 if value.is_empty() {
-                    driver.push_str(&format!("!define /redef {}\n", quote_nsis_token(name)));
+                    driver.push_str(&format!(
+                        "!define /redef {}\n",
+                        quote_nsis_driver_token(name)
+                    ));
                 } else {
                     driver.push_str(&format!(
                         "!define /redef {} {}\n",
-                        quote_nsis_token(name),
-                        quote_nsis_token(value)
+                        quote_nsis_driver_token(name),
+                        quote_nsis_driver_token(value)
                     ));
                 }
             }
@@ -764,20 +822,20 @@ fn compile_actions(
                     if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         driver.push_str(&format!(
                             "!cd {}\n",
-                            quote_nsis_token(&dir.to_string_lossy())
+                            quote_nsis_driver_token(&dir.to_string_lossy())
                         ));
                     }
                 }
                 if *charset == CharsetSpec::Auto {
                     driver.push_str(&format!(
                         "!include {}\n",
-                        quote_nsis_token(&path.to_string_lossy())
+                        quote_nsis_driver_token(&path.to_string_lossy())
                     ));
                 } else {
                     driver.push_str(&format!(
                         "!include /CHARSET={} {}\n",
                         charset_include_arg(*charset),
-                        quote_nsis_token(&path.to_string_lossy())
+                        quote_nsis_driver_token(&path.to_string_lossy())
                     ));
                 }
             }
@@ -790,23 +848,41 @@ fn compile_actions(
         }
     }
 
-    Ok(frontend.compile_str_detailed(&driver, "<command line>", &frontend_opts)?)
+    ActionsExecutionPlan::InMemory {
+        content: driver,
+        virtual_name: "<command line>",
+        opts: frontend_opts,
+    }
 }
 
-fn find_extra_nsisconf(nsis_dir: Option<&Path>) -> Option<PathBuf> {
-    let conf_dir = env::var_os("NSISCONFDIR").filter(|v| !v.is_empty())?;
-    let conf_path = PathBuf::from(conf_dir).join("nsisconf.nsh");
-    if !conf_path.is_file() {
-        return None;
-    }
-    let clean_conf = canonicalize_clean(&conf_path);
-    if let Some(nd) = nsis_dir {
-        let default_conf = nd.join("nsisconf.nsh");
-        if default_conf.is_file() && canonicalize_clean(&default_conf) == clean_conf {
-            return None;
+fn compile_actions(frontend: &NsiFrontend, actions: &[MakensisAction]) -> Result<CompileResult> {
+    match prepare_actions_plan(actions) {
+        ActionsExecutionPlan::SingleFile { path, opts } => {
+            Ok(frontend.compile_file_detailed(path, &opts)?)
         }
+        ActionsExecutionPlan::InMemory {
+            content,
+            virtual_name,
+            opts,
+        } => Ok(frontend.compile_str_detailed(&content, virtual_name, &opts)?),
     }
-    Some(clean_conf)
+}
+
+fn preprocess_actions(
+    frontend: &NsiFrontend,
+    actions: &[MakensisAction],
+    safe_mode: bool,
+) -> Result<String> {
+    match prepare_actions_plan(actions) {
+        ActionsExecutionPlan::SingleFile { path, opts } => {
+            Ok(frontend.preprocess_file(path, &opts, safe_mode)?)
+        }
+        ActionsExecutionPlan::InMemory {
+            content,
+            virtual_name,
+            opts,
+        } => Ok(frontend.preprocess_str(&content, virtual_name, &opts, safe_mode)?),
+    }
 }
 
 fn resolve_script_file(raw: &str) -> Option<PathBuf> {
@@ -821,16 +897,28 @@ fn resolve_script_file(raw: &str) -> Option<PathBuf> {
     None
 }
 
-fn quote_nsis_token(value: &str) -> String {
-    if !value.contains('"') {
-        format!("\"{value}\"")
-    } else if !value.contains('\'') {
-        format!("'{value}'")
-    } else if !value.contains('`') {
-        format!("`{value}`")
-    } else {
-        let escaped = value.replace('"', "$\\\"");
+/// Quotes and escapes an arbitrary string literal for use in a synthesized NSIS driver line
+/// (`!define /redef`, `!cd`, `!include`): escapes `$` as `${$}` to prevent premature define/env/escape
+/// expansion and converts raw `\r`/`\n` to `$\r`/`$\n` to keep the line unbroken.
+fn quote_nsis_driver_token(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '$' => escaped.push_str("${$}"),
+            '\r' => escaped.push_str("$\\r"),
+            '\n' => escaped.push_str("$\\n"),
+            other => escaped.push(other),
+        }
+    }
+    if !escaped.contains('"') {
         format!("\"{escaped}\"")
+    } else if !escaped.contains('\'') {
+        format!("'{escaped}'")
+    } else if !escaped.contains('`') {
+        format!("`{escaped}`")
+    } else {
+        let dbl = escaped.replace('"', "$\\\"");
+        format!("\"{dbl}\"")
     }
 }
 

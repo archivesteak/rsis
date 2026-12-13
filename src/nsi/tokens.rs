@@ -2,6 +2,12 @@
 //!
 //! Faithfully mirrors `ref/nsis/Source/tokens.h` and `ref/nsis/Source/tokens.cpp`.
 
+use std::sync::OnceLock;
+
+use indexmap::IndexMap;
+
+use crate::nsi::ascii_ci::{AsciiCiRef, AsciiCiStatic};
+
 /// Bitmask describing where a command token is valid in an NSIS script (`TP_*` in `tokens.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Placement(pub u8);
@@ -691,11 +697,17 @@ pub const TOKEN_TABLE: &[TokenSpec] = &[
     spec(TokenId::LockWindow, "LockWindow", 1, 0, Placement::CODE),
 ];
 
-/// Case-insensitive lookup of an NSIS command token by name.
+/// O(1) case-insensitive lookup of an NSIS command token by name.
 pub fn lookup_token(name: &str) -> Option<&'static TokenSpec> {
-    TOKEN_TABLE
-        .iter()
-        .find(|spec| spec.name.eq_ignore_ascii_case(name))
+    static INDEX: OnceLock<IndexMap<AsciiCiStatic, &'static TokenSpec>> = OnceLock::new();
+    let map = INDEX.get_or_init(|| {
+        let mut m = IndexMap::with_capacity(TOKEN_TABLE.len());
+        for spec in TOKEN_TABLE {
+            m.insert(AsciiCiStatic(spec.name), spec);
+        }
+        m
+    });
+    map.get(&AsciiCiRef(name)).copied()
 }
 
 /// Returns `true` if `name` is a preprocessor conditional branch token (`!if*`, `!else`, `!endif`).
@@ -714,46 +726,65 @@ pub fn is_pp_branch_token(name: &str) -> bool {
     )
 }
 
-/// Returns `true` if `id` is a preprocessor (`!`) directive.
-pub const fn is_pp_token(id: TokenId) -> bool {
-    matches!(
-        id,
-        TokenId::PAddIncludeDir
-            | TokenId::PAddPluginDir
-            | TokenId::PAppendFile
-            | TokenId::PAppendMemFile
-            | TokenId::PAssert
-            | TokenId::PCd
-            | TokenId::PDefine
-            | TokenId::PDelFile
-            | TokenId::PEcho
-            | TokenId::PElse
-            | TokenId::PEndIf
-            | TokenId::PError
-            | TokenId::PExecute
-            | TokenId::PFinalize
-            | TokenId::PGetDllVersion
-            | TokenId::PGetTlbVersion
-            | TokenId::PIf
-            | TokenId::PIfDef
-            | TokenId::PIfMacroDef
-            | TokenId::PIfMacroNDef
-            | TokenId::PIfNDef
-            | TokenId::PInclude
-            | TokenId::PInsertMacro
-            | TokenId::PMacro
-            | TokenId::PMacroEnd
-            | TokenId::PMacroUndef
-            | TokenId::PMakeNsis
-            | TokenId::PPackExeHeader
-            | TokenId::PPragma
-            | TokenId::PSearchParse
-            | TokenId::PSearchReplace
-            | TokenId::PSystemExec
-            | TokenId::PTempFile
-            | TokenId::PUndef
-            | TokenId::PUninstFinalize
-            | TokenId::PVerbose
-            | TokenId::PWarning
-    )
+impl TokenId {
+    /// Returns `true` if this token is a preprocessor (`!`) directive (`is_pp_token` in NSIS).
+    pub(crate) const fn is_preprocessor(self) -> bool {
+        matches!(
+            self,
+            TokenId::PAddIncludeDir
+                | TokenId::PAddPluginDir
+                | TokenId::PAppendFile
+                | TokenId::PAppendMemFile
+                | TokenId::PAssert
+                | TokenId::PCd
+                | TokenId::PDefine
+                | TokenId::PDelFile
+                | TokenId::PEcho
+                | TokenId::PElse
+                | TokenId::PEndIf
+                | TokenId::PError
+                | TokenId::PExecute
+                | TokenId::PFinalize
+                | TokenId::PGetDllVersion
+                | TokenId::PGetTlbVersion
+                | TokenId::PIf
+                | TokenId::PIfDef
+                | TokenId::PIfMacroDef
+                | TokenId::PIfMacroNDef
+                | TokenId::PIfNDef
+                | TokenId::PInclude
+                | TokenId::PInsertMacro
+                | TokenId::PMacro
+                | TokenId::PMacroEnd
+                | TokenId::PMacroUndef
+                | TokenId::PMakeNsis
+                | TokenId::PPackExeHeader
+                | TokenId::PPragma
+                | TokenId::PSearchParse
+                | TokenId::PSearchReplace
+                | TokenId::PSystemExec
+                | TokenId::PTempFile
+                | TokenId::PUndef
+                | TokenId::PUninstFinalize
+                | TokenId::PVerbose
+                | TokenId::PWarning
+        )
+    }
+
+    /// Returns `true` if this directive can execute external processes or modify host files
+    /// (blocked from executing under `/SAFEPPO`, mirroring `is_unsafe_pp_token` in `tokens.cpp`).
+    pub(crate) const fn is_unsafe_preprocessor(self) -> bool {
+        matches!(
+            self,
+            TokenId::PTempFile
+                | TokenId::PAppendFile
+                | TokenId::PDelFile
+                | TokenId::PSystemExec
+                | TokenId::PExecute
+                | TokenId::PMakeNsis
+                | TokenId::PPackExeHeader
+                | TokenId::PFinalize
+                | TokenId::PUninstFinalize
+        )
+    }
 }

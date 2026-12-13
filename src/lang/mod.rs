@@ -20,7 +20,10 @@ pub mod spec;
 /// Default NSIS Win32 LANGID (`1033` = English - United States, `0x0409`).
 pub const NSIS_DEFAULT_LANG: u16 = 1033;
 
-/// Supported NSIS Language File (`.nlf`) format version (`NLF v6`).
+/// Minimum supported NSIS Language File (`.nlf`) format version (`NLF v2`).
+pub const MIN_NLF_VERSION: u32 = 2;
+
+/// Latest supported NSIS Language File (`.nlf`) format version (`NLF v6`).
 pub const NLF_VERSION: u32 = 6;
 
 /// Default ASCII codepage matching NSIS `NSISRT_GetASCIICodepage()` (`1252`).
@@ -50,12 +53,15 @@ pub const DEFAULT_BRANDING_VERSION: &str = "v3.12";
 
 pub use catalog::{
     extract_references, parse_direct_lang_ref, ExpandedString, FontOverride, LangSlotInfo,
-    LangStringEntry, LangTablePlanner, LanguageCatalog, ResolvedLangTable, ResolvedLangTables,
-    ResolvedString,
+    LangStringEntry, LangTablePlanner, LanguageCatalog, MissingTranslationPolicy,
+    ResolvedLangTable, ResolvedLangTables, ResolvedString,
 };
 pub use error::{LangError, LangWarning};
-pub use nlf::{parse_nlf_v6, trim_nlf_quotes, unescape_nlf_string};
-pub use nlf_id::{NlfStringId, NlfStringMeta, StaticSlotScope, TableMode, NLF_STRING_TABLE};
+pub use nlf::{parse_nlf, parse_nlf_v6, trim_nlf_quotes, unescape_nlf_string};
+pub use nlf_id::{
+    BuiltinStringId, BuiltinStringMeta, NlfStringId, NlfStringMeta, StaticSlotScope, TableMode,
+    BUILTIN_STRING_TABLE, NLF_STRING_TABLE,
+};
 pub use source::{
     JsonLanguageSource, LanguageSource, NlfFileSource, ProgrammaticLanguageSource,
 };

@@ -12,7 +12,7 @@ use rsis::format::{ExecFlags, NSIS_MAX_STRLEN};
 use windows_sys::Win32::Foundation::{FreeLibrary, GlobalFree, HGLOBAL, HMODULE, HWND};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GPTR};
 
-use crate::tchar::{read_tstr, write_tstr, TChar};
+use crate::tchar::{read_tstr_ptr, write_tstr_raw, TChar};
 
 /// Plug-in callback notification messages (`enum NSPIM` in `api.h`).
 pub const NSPIM_UNLOAD: i32 = 0;
@@ -58,64 +58,103 @@ pub type PluginEntryFn = unsafe extern "C" fn(
     *mut ExtraParameters,
 );
 
-/// Push a string onto the NSIS `GlobalAlloc(GPTR)` stack.
-pub fn push_stack(stack_top: &mut *mut StackT, text: &str) {
-    unsafe {
-        let node = GlobalAlloc(GPTR, std::mem::size_of::<StackT>()) as *mut StackT;
-        if node.is_null() {
-            return;
-        }
-        write_tstr(&mut (*node).text, text);
-        (*node).next = *stack_top;
-        *stack_top = node;
+/// Push a string onto the NSIS `GlobalAlloc(GPTR)` stack via raw pointer.
+///
+/// # Safety
+/// `stack_top` must point to a valid writable `*mut StackT` slot.
+pub unsafe fn push_stack_raw(stack_top: *mut *mut StackT, text: &str) {
+    let node = GlobalAlloc(GPTR, std::mem::size_of::<StackT>()) as *mut StackT;
+    if node.is_null() {
+        return;
     }
+    write_tstr_raw(
+        std::ptr::addr_of_mut!((*node).text) as *mut TChar,
+        NSIS_MAX_STRLEN,
+        text,
+    );
+    (*node).next = *stack_top;
+    *stack_top = node;
+}
+
+/// Push a string onto the NSIS `GlobalAlloc(GPTR)` stack.
+#[cfg(test)]
+pub fn push_stack(stack_top: &mut *mut StackT, text: &str) {
+    unsafe { push_stack_raw(stack_top as *mut *mut StackT, text) }
+}
+
+/// Pop a string from the NSIS stack via raw pointer, freeing the node via `GlobalFree`.
+///
+/// # Safety
+/// `stack_top` must point to a valid writable `*mut StackT` slot.
+pub unsafe fn pop_stack_raw(stack_top: *mut *mut StackT) -> Option<String> {
+    let node = *stack_top;
+    if node.is_null() {
+        return None;
+    }
+    let text = read_tstr_ptr(std::ptr::addr_of!((*node).text) as *const TChar);
+    *stack_top = (*node).next;
+    GlobalFree(node as HGLOBAL);
+    Some(text)
 }
 
 /// Pop a string from the NSIS stack, freeing the node via `GlobalFree`.
+#[cfg(test)]
 pub fn pop_stack(stack_top: &mut *mut StackT) -> Option<String> {
-    unsafe {
-        let node = *stack_top;
-        if node.is_null() {
-            return None;
-        }
-        let text = read_tstr(&(*node).text);
-        *stack_top = (*node).next;
-        GlobalFree(node as HGLOBAL);
-        Some(text)
+    unsafe { pop_stack_raw(stack_top as *mut *mut StackT) }
+}
+
+/// Exchange top of stack with the element `count` deep (`Exch count`) via raw pointer.
+/// Returns `Err(())` if the stack has fewer than `count + 1` elements.
+///
+/// # Safety
+/// `stack_top` must point to a valid `*mut StackT` slot.
+pub unsafe fn exch_stack_raw(stack_top: *mut *mut StackT, count: usize) -> Result<(), ()> {
+    let top = *stack_top;
+    if top.is_null() {
+        return Err(());
     }
+    if count == 0 {
+        return Ok(());
+    }
+    let mut target = top;
+    for _ in 0..count {
+        target = (*target).next;
+        if target.is_null() {
+            return Err(());
+        }
+    }
+    std::ptr::swap(
+        std::ptr::addr_of_mut!((*top).text),
+        std::ptr::addr_of_mut!((*target).text),
+    );
+    Ok(())
 }
 
 /// Exchange top of stack with the element `count` deep (`Exch count`).
 /// Returns `Err(())` if the stack has fewer than `count + 1` elements.
+#[cfg(test)]
 pub fn exch_stack(stack_top: &mut *mut StackT, count: usize) -> Result<(), ()> {
-    unsafe {
-        let top = *stack_top;
-        if top.is_null() {
-            return Err(());
-        }
-        let mut target = top;
-        for _ in 0..count {
-            target = (*target).next;
-            if target.is_null() {
-                return Err(());
-            }
-        }
-        std::ptr::swap(&mut (*top).text, &mut (*target).text);
-        Ok(())
-    }
+    unsafe { exch_stack_raw(stack_top as *mut *mut StackT, count) }
 }
 
 /// Frees all remaining stack nodes on cleanup via `GlobalFree`.
-pub fn free_all_stack(stack_top: &mut *mut StackT) {
-    unsafe {
-        let mut cur = *stack_top;
-        while !cur.is_null() {
-            let next = (*cur).next;
-            GlobalFree(cur as HGLOBAL);
-            cur = next;
-        }
-        *stack_top = std::ptr::null_mut();
+///
+/// # Safety
+/// `stack_top` must point to a valid writable `*mut StackT` slot.
+pub unsafe fn free_all_stack_raw(stack_top: *mut *mut StackT) {
+    let mut cur = *stack_top;
+    while !cur.is_null() {
+        let next = (*cur).next;
+        GlobalFree(cur as HGLOBAL);
+        cur = next;
     }
+    *stack_top = std::ptr::null_mut();
+}
+
+/// Frees all remaining stack nodes on cleanup via `GlobalFree`.
+#[cfg(test)]
+pub fn free_all_stack(stack_top: &mut *mut StackT) {
+    unsafe { free_all_stack_raw(stack_top as *mut *mut StackT) }
 }
 
 /// Registered plug-in callback entry matching `loaded_plugin` in `plugin.c`.
@@ -156,21 +195,34 @@ impl PluginRegistry {
         0
     }
 
-    /// Sends an `NSPIM_*` notification message to all registered plug-ins.
-    pub fn send_msg_to_all(&self, msg: i32) {
-        for p in &self.plugins {
+    /// Snapshots registered callbacks in LIFO order so callers can release locks
+    /// before invoking plug-in code (re-entrant `register()` cannot invalidate iteration).
+    pub fn snapshot_callbacks(&self) -> Vec<NsisPluginCallback> {
+        self.plugins.iter().map(|p| p.proc).collect()
+    }
+
+    /// Drains and returns all registered DLL handles so callers can release locks
+    /// before calling `FreeLibrary`.
+    pub fn take_all_dlls(&mut self) -> Vec<HMODULE> {
+        self.plugins.drain(..).map(|p| p.dll).collect()
+    }
+
+    /// Unloads a previously drained list of plug-in DLL handles (call with no locks held).
+    pub fn free_dlls(dlls: Vec<HMODULE>) {
+        for dll in dlls {
             unsafe {
-                (p.proc)(msg);
+                FreeLibrary(dll);
             }
         }
     }
 
-    /// Sends `NSPIM_UNLOAD` to all registered plug-ins and unloads their DLL handles.
-    pub fn unload_all(&mut self) {
-        self.send_msg_to_all(NSPIM_UNLOAD);
-        for p in self.plugins.drain(..) {
+    /// Sends an `NSPIM_*` notification message to a snapshot of all registered plug-ins.
+    #[cfg(test)]
+    pub fn send_msg_to_all(&self, msg: i32) {
+        let procs = self.snapshot_callbacks();
+        for proc in procs {
             unsafe {
-                FreeLibrary(p.dll);
+                proc(msg);
             }
         }
     }

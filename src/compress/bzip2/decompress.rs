@@ -9,15 +9,13 @@ use super::{
     BLOCK_MARKER, EOS_MARKER, G_SIZE, MAX_ALPHA_SIZE, MAX_BLOCK_SIZE, MAX_CODE_LEN,
     MAX_HUFFMAN_LEN, MAX_SELECTORS, N_GROUPS, RUNA, RUNB,
 };
-use crate::compress::error::{CompressError, Result};
+use crate::compress::error::{map_read_error, CompressError, Result};
 
 /// Decompress NSIS custom BZip2 bytes into a `Vec<u8>`.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     let mut reader = Bzip2Reader::new(data);
     let mut out = Vec::new();
-    reader
-        .read_to_end(&mut out)
-        .map_err(map_bzip2_read_error)?;
+    reader.read_to_end(&mut out).map_err(map_read_error)?;
     Ok(out)
 }
 
@@ -526,15 +524,5 @@ fn compress_error_to_io(err: CompressError) -> io::Error {
             io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected end of BZip2 stream")
         }
         other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
-    }
-}
-
-pub(crate) fn map_bzip2_read_error(err: io::Error) -> CompressError {
-    match err.kind() {
-        io::ErrorKind::UnexpectedEof => CompressError::UnexpectedEof,
-        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
-            CompressError::InvalidData(err.to_string())
-        }
-        _ => CompressError::Io(err),
     }
 }

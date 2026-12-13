@@ -23,7 +23,7 @@ mod strings;
 use crate::format::crc32::{nsis_crc32, CRC_SKIP_PREFIX_BYTES};
 use crate::format::header::{FirstHeader, FIRST_HEADER_SIZE};
 use crate::format::overlay::CRC32_TRAILER_SIZE;
-use crate::ir::{CrcCheckMode, InstallerIr};
+use crate::ir::{CompressMode, CrcCheckMode, InstallerIr};
 use crate::pe::{IconEditor, IDI_ICON2};
 
 use crate::compiler::codegen::{
@@ -75,6 +75,14 @@ pub fn compile_ir_to_bytes(
     let config = &ir.config;
     let unicode = config.unicode;
     let is_64bit = config.target_arch.is_64bit();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if config.solid && config.compress_mode == CompressMode::Off {
+        warnings.push(
+            "'SetCompress off' encountered, and in whole compression mode. Effectively ignored."
+                .to_string(),
+        );
+    }
 
     // 2. Resolve PE stub executable bytes
     let resolved_stub = resolve_stub_bytes(config, opts)?;
@@ -90,23 +98,32 @@ pub fn compile_ir_to_bytes(
     let mut combined_dialogs: UsedDialogs = install_prog.used_dialogs;
     let mut lang_warnings = install_prog.resolved_lang_tables.warnings.clone();
 
-    // 6. Lower optional uninstaller program if present
+    // 6. Lower optional uninstaller program if present and referenced by `WriteUninstaller`
     let mut compiled_uninst: Option<(CompiledProgram, DatablockPacker)> =
         if let Some(ref uninst_ir) = ir.uninstall {
-            let selected = collect_referenced_assets(uninst_ir, ir.datablock.len());
-            let mut uninst_packer =
-                DatablockPacker::pack_selected_assets(config, &ir.datablock, &selected)?;
-            let uninst_prog =
-                compile_program(ir, uninst_ir, &catalog, &mut uninst_packer, true)?;
-            combined_dialogs.merge(uninst_prog.used_dialogs);
-            lang_warnings.extend(uninst_prog.resolved_lang_tables.warnings.iter().cloned());
-            Some((uninst_prog, uninst_packer))
+            if install_prog.write_uninstaller_entries.is_empty() {
+                if !uninst_ir.sections.is_empty() || !uninst_ir.functions.is_empty() {
+                    warnings.push(
+                        "Uninstaller script code found but WriteUninstaller never used - no uninstaller will be created."
+                            .to_string(),
+                    );
+                }
+                None
+            } else {
+                let selected = collect_referenced_assets(uninst_ir, ir.datablock.len());
+                let mut uninst_packer =
+                    DatablockPacker::pack_selected_assets(config, &ir.datablock, &selected)?;
+                let uninst_prog =
+                    compile_program(ir, uninst_ir, &catalog, &mut uninst_packer, true)?;
+                combined_dialogs.merge(uninst_prog.used_dialogs);
+                lang_warnings.extend(uninst_prog.resolved_lang_tables.warnings.iter().cloned());
+                Some((uninst_prog, uninst_packer))
+            }
         } else {
             None
         };
 
-    let will_emit_uninstaller =
-        compiled_uninst.is_some() && !install_prog.write_uninstaller_entries.is_empty();
+    let will_emit_uninstaller = compiled_uninst.is_some();
 
     // 7. Patch stub PE resources, dialogs, icons, manifest, version info, and optional `.ndata`
     let pe_result = patch_stub_pe(
@@ -117,6 +134,7 @@ pub fn compile_ir_to_bytes(
         &install_prog.resolved_lang_tables,
         will_emit_uninstaller,
     )?;
+    warnings.extend(pe_result.warnings.iter().cloned());
 
     // 8. Patch any `DefaultBrandingImage` entries with the resolved control ID
     install_prog.patch_branding_image_id(pe_result.branding_image_id);
@@ -155,8 +173,8 @@ pub fn compile_ir_to_bytes(
 
     let fh = FirstHeader::new(
         config.first_header_flags(false),
-        checked_u32(install_header_bytes.len(), "FirstHeader::length_of_header")?,
-        checked_u32(
+        checked_u31(install_header_bytes.len(), "FirstHeader::length_of_header")?,
+        checked_u31(
             total_following,
             "FirstHeader::length_of_all_following_data",
         )?,
@@ -199,6 +217,7 @@ pub fn compile_ir_to_bytes(
         install: install_report,
         uninstall: uninstall_report,
         lang_warnings,
+        warnings,
     };
 
     Ok((exe_bytes, report))
@@ -245,11 +264,11 @@ fn embed_uninstaller(
 
     let uninst_fh = FirstHeader::new(
         config.first_header_flags(true),
-        checked_u32(
+        checked_u31(
             uninst_header_bytes.len(),
             "uninstall FirstHeader::length_of_header",
         )?,
-        checked_u32(
+        checked_u31(
             uninst_total_following,
             "uninstall FirstHeader::length_of_all_following_data",
         )?,
@@ -282,8 +301,26 @@ fn embed_uninstaller(
     Ok(uninst_report)
 }
 
+/// Enforce NSIS's 31-bit signed limit (`i32::MAX` = `0x7FFF_FFFF`) on header/overlay lengths
+/// and datablock offsets.
 #[inline]
-fn checked_u32(val: usize, what: &str) -> Result<u32, CompileError> {
+pub(crate) fn checked_u31(val: usize, what: &str) -> Result<u32, CompileError> {
+    if val > i32::MAX as usize {
+        return Err(CompileError::Overflow(format!(
+            "{what} ({val}) exceeds 31-bit signed NSIS limit (0x7FFF_FFFF)"
+        )));
+    }
+    Ok(val as u32)
+}
+
+#[inline]
+pub(crate) fn checked_u32(val: usize, what: &str) -> Result<u32, CompileError> {
     u32::try_from(val)
         .map_err(|_| CompileError::Overflow(format!("{what} ({val}) exceeds u32::MAX")))
+}
+
+#[inline]
+pub(crate) fn checked_i32(val: usize, what: &str) -> Result<i32, CompileError> {
+    i32::try_from(val)
+        .map_err(|_| CompileError::Overflow(format!("{what} ({val}) exceeds i32::MAX")))
 }

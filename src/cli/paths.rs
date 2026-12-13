@@ -30,13 +30,17 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
 /// 2. `NSISDIR` provided via `-D`/`/D` defines (if any)
 /// 3. `RSISDIR` environment variable
 /// 4. `NSISDIR` environment variable
-/// 5. `D:\NSIS` if present on disk
+/// 5. `C:\Program Files (x86)\NSIS` if present on disk
+/// 6. `C:\Program Files\NSIS` if present on disk
+/// 7. `D:\NSIS` if present on disk
 pub fn resolve_nsis_dir(
     explicit: Option<&Path>,
     define_nsis_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
+        if !dir.as_os_str().is_empty() {
+            return Some(dir.to_path_buf());
+        }
     }
     if let Some(dir) = define_nsis_dir {
         if !dir.as_os_str().is_empty() {
@@ -49,9 +53,14 @@ pub fn resolve_nsis_dir(
     if let Some(val) = env::var_os("NSISDIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(val));
     }
-    let default_win = Path::new(r"D:\NSIS");
-    if default_win.is_dir() {
-        return Some(default_win.to_path_buf());
+    for candidate in [
+        Path::new(r"C:\Program Files (x86)\NSIS"),
+        Path::new(r"C:\Program Files\NSIS"),
+        Path::new(r"D:\NSIS"),
+    ] {
+        if candidate.is_dir() {
+            return Some(candidate.to_path_buf());
+        }
     }
     None
 }
@@ -192,9 +201,14 @@ pub fn is_protected_dir(dir: &Path, nsis_dir: Option<&Path>) -> bool {
             return true;
         }
     }
-    let default_nsis = Path::new(r"D:\NSIS");
-    if default_nsis.is_dir() && path_is_within(dir, default_nsis) {
-        return true;
+    for default_nsis in [
+        Path::new(r"C:\Program Files (x86)\NSIS"),
+        Path::new(r"C:\Program Files\NSIS"),
+        Path::new(r"D:\NSIS"),
+    ] {
+        if default_nsis.is_dir() && path_is_within(dir, default_nsis) {
+            return true;
+        }
     }
     if let Some(ws) = find_workspace_root() {
         if let Some(parent) = ws.parent() {

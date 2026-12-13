@@ -163,6 +163,10 @@ pub struct InspectArgs {
     /// Output structured inspection report as pretty-printed JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Skip CRC32 verification failure and inspect corrupted or modified installers anyway.
+    #[arg(long = "ignore-crc")]
+    pub ignore_crc: bool,
 }
 
 /// Arguments for `rsis build-stubs`.

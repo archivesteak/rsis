@@ -182,6 +182,7 @@ fn compile_additional_real_examples_and_getdllversion() {
         r"Examples\one-section.nsi",
         r"Examples\primes.nsi",
         r"Examples\nsDialogs\example.nsi",
+        r"Examples\Library.nsi",
     ] {
         if nsis_path(rel).is_file() {
             compile_real_example(rel);
@@ -212,4 +213,23 @@ SectionEnd
         .plugins
         .iter()
         .any(|p| p.name.eq_ignore_ascii_case("nsDialogs")));
+}
+
+#[test]
+fn compile_multiuser_nsh_example() {
+    let res = compile_real_example(r"Examples\MultiUser.nsi");
+    assert!(!res.ir.install.sections.is_empty());
+    assert!(res.ir.uninstall.is_some());
+}
+
+#[test]
+fn compile_filefunc_nsh_example() {
+    let res = compile_real_example(r"Examples\FileFunc.nsi");
+    assert!(!res.ir.install.sections.is_empty());
+}
+
+#[test]
+fn compile_strfunc_nsh_example() {
+    let res = compile_real_example(r"Examples\StrFunc.nsi");
+    assert!(!res.ir.install.sections.is_empty());
 }

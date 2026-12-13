@@ -1,6 +1,13 @@
 //! Fluent pure-Rust builder API ([`InstallerIrBuilder`], [`ProgramBuilder`], [`PageBuilder`],
 //! [`SectionBuilder`], [`CodeBuilder`]) for constructing complete multi-page, multi-section
 //! installers and uninstallers with zero `.nsi` scripts and zero `.nlf` files.
+//!
+//! # Fluent API Convention
+//! - Top-level value-configuration setters on [`InstallerIrBuilder`] and [`PageBuilder`] take
+//!   `mut self -> Self` for ergonomic chained initialization (`InstallerIrBuilder::new(...).unicode(true)...`).
+//! - Imperative registration methods that return IDs/results or accept closures
+//!   (`declare_*`, `add_asset_*`, `add_language_source`, `install`, `uninstall`, and all methods on
+//!   [`ProgramBuilder`], [`SectionBuilder`], and [`CodeBuilder`]) take `&mut self`.
 
 use std::path::PathBuf;
 
@@ -21,21 +28,103 @@ use crate::ir::config::{
 use crate::ir::error::IrError;
 use crate::ir::instruction::{
     CallTarget, DatablockRef, DelRegAction, DetailsPrintMode, DllCallMode, FileAttributes,
-    FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue, FunctionRef, GetOsInfoOp, ImageControlTarget,
-    ImageId, ImageType, IniWriteAction, InstTypeSetMode, IntCmpWidth, IntFmtMode, IntOpKind,
-    IrInstruction, IrStmt, JumpTarget, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PushPopOp,
-    RegBinaryData, RegRoot, RegView, RegWriteValue, SectionRef, SectionSetMode, SendMessageParam,
-    ShellVarContext, ShowWindowCmd, ShowWindowState, StringExpr, WinVerField,
+    FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue, FunctionRef, GetOsInfoOp,
+    ImageControlTarget, ImageId, ImageType, IniWriteAction, InstTypeSetMode, IntCmpWidth,
+    IntFmtMode, IntOpKind, IrInstruction, IrStmt, JumpTarget, MessageBoxFlags, MessageBoxReturn,
+    OverwriteMode, PushPopOp, RegBinaryData, RegRoot, RegView, RegWriteValue, SectionRef,
+    SectionSetMode, SendMessageParam, ShellVarContext, ShowWindowCmd, ShowWindowState, StringExpr,
+    WinVerField,
 };
 use crate::ir::program::{
     callback_name, CtlColorsIr, DatablockAsset, DirVerifyMode, FunctionIr, InstallerIr,
     LicenseForceSelection, PageIr, PageKind, PluginSpec, ProgramIr, SectionIr,
 };
 use crate::ir::resource::{
-    BrandingImageSpec, ExtraIconSpec, LicenseData, ManifestSpec, ResourcePatch, UiDialogOverride,
-    UiDialogTarget, VersionInfoSpec,
+    BrandingImageSpec, ExtraIconSpec, LayoutUnit, LicenseData, ManifestSpec, ResourcePatch,
+    UiDialogOverride, UiDialogTarget, VersionInfoSpec,
 };
 use crate::ir::variable::{VarRef, VarScope};
+
+macro_rules! builder_setters {
+    // Set `self.$root.$sub.$field = $arg;`
+    (direct $root:ident . $sub:ident : $( $fn_name:ident ( $arg:ident : $ty:ty ) => $field:ident; )*) => {
+        $(
+            pub fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$root.$sub.$field = $arg;
+                self
+            }
+        )*
+    };
+    // Set `self.$root.$sub.$field = Some($arg.into());`
+    (some_into $root:ident . $sub:ident : $( $fn_name:ident ( $arg:ident : $ty:ty ) => $field:ident; )*) => {
+        $(
+            pub fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$root.$sub.$field = Some($arg.into());
+                self
+            }
+        )*
+    };
+    // Set `self.$root.$field = Some($arg.into());`
+    (some_into $root:ident : $( $fn_name:ident ( $arg:ident : $ty:ty ) => $field:ident; )*) => {
+        $(
+            pub fn $fn_name(mut self, $arg: $ty) -> Self {
+                self.$root.$field = Some($arg.into());
+                self
+            }
+        )*
+    };
+}
+
+macro_rules! emit_inst {
+    // Emit a unit instruction variant (`IrInstruction::$variant`)
+    (unit: $(
+        $(#[$meta:meta])*
+        $fn_name:ident => $variant:ident;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(&mut self) -> &mut Self {
+                self.emit(IrInstruction::$variant)
+            }
+        )*
+    };
+    // Forward to an `IrInstruction::$helper(...)` convenience constructor
+    (helper: $(
+        $(#[$meta:meta])*
+        $fn_name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => $helper:ident ( $($call_arg:expr),* $(,)? );
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(&mut self, $($arg: $ty),*) -> &mut Self {
+                self.emit(IrInstruction::$helper($($call_arg),*))
+            }
+        )*
+    };
+    // Emit a struct instruction variant (`IrInstruction::$variant { ... }`)
+    (struct: $(
+        $(#[$meta:meta])*
+        $fn_name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => $variant:ident { $($field:ident $(: $val:expr)?),* $(,)? };
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(&mut self, $($arg: $ty),*) -> &mut Self {
+                self.emit(IrInstruction::$variant { $($field $(: $val)?),* })
+            }
+        )*
+    };
+    // Emit an arbitrary `IrInstruction` expression
+    (expr: $(
+        $(#[$meta:meta])*
+        $fn_name:ident ( $($arg:ident : $ty:ty),* $(,)? ) => $inst:expr;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(&mut self, $($arg: $ty),*) -> &mut Self {
+                self.emit($inst)
+            }
+        )*
+    };
+}
 
 /// Top-level fluent builder for constructing an [`InstallerIr`] purely in Rust.
 #[derive(Debug, Clone)]
@@ -59,8 +148,48 @@ impl InstallerIrBuilder {
     }
 
     // =========================================================================
-    // Configuration setters
+    // Configuration setters (chaining `mut self -> Self`)
     // =========================================================================
+
+    builder_setters!(direct ir.config:
+        unicode(unicode: bool) => unicode;
+        target_arch(arch: TargetArch) => target_arch;
+        compression(method: CompressionMethod) => compression;
+        solid(solid: bool) => solid;
+        compress_mode(mode: CompressMode) => compress_mode;
+        compress_level(level: u32) => compress_level;
+        dict_size_mb(dict_size_mb: u32) => dict_size_mb;
+        datablock_optimize(optimize: bool) => datablock_optimize;
+        crc_check(mode: CrcCheckMode) => crc_check;
+        silent_install(mode: SilentInstallMode) => silent_install;
+        silent_uninstall(mode: SilentUninstallMode) => silent_uninstall;
+        auto_close(auto_close: bool) => auto_close;
+        show_inst_details(mode: ShowDetailsMode) => show_inst_details;
+        show_uninst_details(mode: ShowDetailsMode) => show_uninst_details;
+        allow_root_dir(allow: bool) => allow_root_dir;
+        allow_skip_files(allow: bool) => allow_skip_files;
+        window_icon(show: bool) => window_icon;
+        enable_last_page_cancel(enabled: bool) => enable_last_page_cancel;
+        uninst_enable_last_page_cancel(enabled: bool) => uninst_enable_last_page_cancel;
+        no_custom_inst_type(disabled: bool) => no_custom_inst_type;
+        components_only_on_custom(enabled: bool) => components_only_on_custom;
+    );
+
+    builder_setters!(some_into ir.config:
+        install_dir(path: impl Into<String>) => install_dir;
+        install_dir_auto_append(suffix: impl Into<String>) => install_dir_auto_append;
+        bg_font(font: BgFont) => bg_font;
+        install_colors(colors: InstallColorsSpec) => install_colors;
+        license_bg(bg: LicenseBgColor) => license_bg;
+        misc_button_text(text: MiscButtonText) => misc_button_text;
+        file_error_text(text: FileErrorText) => file_error_text;
+        details_button_text(text: impl Into<String>) => details_button_text;
+        completed_text(text: impl Into<String>) => completed_text;
+        dir_text(spec: DirTextSpec) => dir_text;
+        component_text(spec: ComponentTextSpec) => component_text;
+        license_force_selection(mode: LicenseForceSelection) => license_force_selection;
+        dir_var(var: impl Into<VarRef>) => dir_var;
+    );
 
     pub fn name_da(mut self, name_da: impl Into<String>) -> Self {
         let da = name_da.into();
@@ -79,123 +208,26 @@ impl InstallerIrBuilder {
         self
     }
 
-    pub fn unicode(mut self, unicode: bool) -> Self {
-        self.ir.config.unicode = unicode;
-        self
-    }
-
-    pub fn target_arch(mut self, arch: TargetArch) -> Self {
-        self.ir.config.target_arch = arch;
-        self
-    }
-
-    pub fn compression(mut self, method: CompressionMethod) -> Self {
-        self.ir.config.compression = method;
-        self
-    }
-
-    pub fn solid(mut self, solid: bool) -> Self {
-        self.ir.config.solid = solid;
-        self
-    }
-
-    pub fn compress_mode(mut self, mode: CompressMode) -> Self {
-        self.ir.config.compress_mode = mode;
-        self
-    }
-
-    pub fn compress_level(mut self, level: u32) -> Self {
-        self.ir.config.compress_level = level;
-        self
-    }
-
-    pub fn dict_size_mb(mut self, dict_size_mb: u32) -> Self {
-        self.ir.config.dict_size_mb = dict_size_mb;
-        self
-    }
-
-    pub fn datablock_optimize(mut self, optimize: bool) -> Self {
-        self.ir.config.datablock_optimize = optimize;
-        self
-    }
-
-    pub fn crc_check(mut self, mode: CrcCheckMode) -> Self {
-        self.ir.config.crc_check = mode;
-        self
-    }
-
-    pub fn silent_install(mut self, mode: SilentInstallMode) -> Self {
-        self.ir.config.silent_install = mode;
-        self
-    }
-
-    pub fn silent_uninstall(mut self, mode: SilentUninstallMode) -> Self {
-        self.ir.config.silent_uninstall = mode;
-        self
-    }
-
-    pub fn auto_close(mut self, auto_close: bool) -> Self {
-        self.ir.config.auto_close = auto_close;
-        self
-    }
-
-    pub fn show_inst_details(mut self, mode: ShowDetailsMode) -> Self {
-        self.ir.config.show_inst_details = mode;
-        self
-    }
-
-    pub fn show_uninst_details(mut self, mode: ShowDetailsMode) -> Self {
-        self.ir.config.show_uninst_details = mode;
-        self
-    }
-
-    pub fn allow_root_dir(mut self, allow: bool) -> Self {
-        self.ir.config.allow_root_dir = allow;
-        self
-    }
-
-    pub fn allow_skip_files(mut self, allow: bool) -> Self {
-        self.ir.config.allow_skip_files = allow;
-        self
-    }
-
-    pub fn date_save(mut self, date_save: bool) -> Self {
-        self.ir.config.date_save = date_save;
-        self
-    }
-
-    pub fn default_overwrite(mut self, overwrite: OverwriteMode) -> Self {
-        self.ir.config.default_overwrite = overwrite;
-        self
-    }
-
-    pub fn install_dir(mut self, path: impl Into<String>) -> Self {
-        self.ir.config.install_dir = Some(path.into());
-        self
-    }
-
-    pub fn install_dir_auto_append(mut self, suffix: impl Into<String>) -> Self {
-        self.ir.config.install_dir_auto_append = Some(suffix.into());
-        self
-    }
-
     pub fn install_dir_reg_key(
         mut self,
         root: RegRoot,
         subkey: impl Into<String>,
         value_name: impl Into<String>,
     ) -> Self {
-        let value_name = value_name.into();
-        self.ir.config.install_reg_val_name = Some(value_name.clone());
         self.ir.config.install_dir_reg_key = Some(InstallDirRegKey {
             root,
             subkey: subkey.into(),
-            value_name,
+            value_name: value_name.into(),
         });
         self
     }
 
-    pub fn bg_gradient(mut self, top_color: u32, bottom_color: u32, text_color: Option<u32>) -> Self {
+    pub fn bg_gradient(
+        mut self,
+        top_color: u32,
+        bottom_color: u32,
+        text_color: Option<u32>,
+    ) -> Self {
         self.ir.config.bg_gradient = Some(BgGradientSpec {
             top_color,
             bottom_color,
@@ -204,28 +236,8 @@ impl InstallerIrBuilder {
         self
     }
 
-    pub fn bg_font(mut self, font: BgFont) -> Self {
-        self.ir.config.bg_font = Some(font);
-        self
-    }
-
-    pub fn install_colors(mut self, colors: InstallColorsSpec) -> Self {
-        self.ir.config.install_colors = Some(colors);
-        self
-    }
-
-    pub fn license_bg(mut self, bg: LicenseBgColor) -> Self {
-        self.ir.config.license_bg = Some(bg);
-        self
-    }
-
     pub fn inst_progress_flags(mut self, smooth: bool, colored: bool) -> Self {
         self.ir.config.inst_progress_flags = InstProgressFlags { smooth, colored };
-        self
-    }
-
-    pub fn window_icon(mut self, show: bool) -> Self {
-        self.ir.config.window_icon = show;
         self
     }
 
@@ -284,11 +296,6 @@ impl InstallerIrBuilder {
         self
     }
 
-    pub fn misc_button_text(mut self, text: MiscButtonText) -> Self {
-        self.ir.config.misc_button_text = Some(text);
-        self
-    }
-
     pub fn install_button_text(mut self, text: impl Into<String>) -> Self {
         let text = text.into();
         self.ir
@@ -312,21 +319,6 @@ impl InstallerIrBuilder {
             self.ir.languages.set_no_space_texts(true);
         }
         self.ir.config.space_texts = Some(space_texts);
-        self
-    }
-
-    pub fn file_error_text(mut self, text: FileErrorText) -> Self {
-        self.ir.config.file_error_text = Some(text);
-        self
-    }
-
-    pub fn details_button_text(mut self, text: impl Into<String>) -> Self {
-        self.ir.config.details_button_text = Some(text.into());
-        self
-    }
-
-    pub fn completed_text(mut self, text: impl Into<String>) -> Self {
-        self.ir.config.completed_text = Some(text.into());
         self
     }
 
@@ -361,56 +353,11 @@ impl InstallerIrBuilder {
         self
     }
 
-    pub fn dir_text(mut self, spec: DirTextSpec) -> Self {
-        self.ir.config.dir_text = Some(spec);
-        self
-    }
-
-    pub fn component_text(mut self, spec: ComponentTextSpec) -> Self {
-        self.ir.config.component_text = Some(spec);
-        self
-    }
-
     pub fn license_text_config(mut self, text: impl Into<String>, button: Option<String>) -> Self {
         self.ir.config.license_text = Some(LicenseTextSpec {
             text: text.into(),
             button_text: button,
         });
-        self
-    }
-
-    pub fn license_force_selection(mut self, mode: LicenseForceSelection) -> Self {
-        self.ir.config.license_force_selection = Some(mode);
-        self
-    }
-
-    pub fn dir_var(mut self, var: impl Into<VarRef>) -> Self {
-        self.ir.config.dir_var = Some(var.into());
-        self
-    }
-
-    pub fn enable_last_page_cancel(mut self, enabled: bool) -> Self {
-        self.ir.config.enable_last_page_cancel = enabled;
-        self
-    }
-
-    pub fn uninst_enable_last_page_cancel(mut self, enabled: bool) -> Self {
-        self.ir.config.uninst_enable_last_page_cancel = enabled;
-        self
-    }
-
-    pub fn no_custom_inst_type(mut self, disabled: bool) -> Self {
-        self.ir.config.no_custom_inst_type = disabled;
-        self
-    }
-
-    pub fn components_only_on_custom(mut self, enabled: bool) -> Self {
-        self.ir.config.components_only_on_custom = enabled;
-        self
-    }
-
-    pub fn file_buf_size_mb(mut self, size_mb: u32) -> Self {
-        self.ir.config.file_buf_size_mb = Some(size_mb);
         self
     }
 
@@ -429,36 +376,19 @@ impl InstallerIrBuilder {
     // PE resources
     // =========================================================================
 
-    pub fn ui_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ir.resources.ui_file = Some(path.into());
-        self
-    }
+    builder_setters!(some_into ir.resources:
+        ui_file(path: impl Into<PathBuf>) => ui_file;
+        icon(path: impl Into<PathBuf>) => icon;
+        uninstall_icon(path: impl Into<PathBuf>) => uninstall_icon;
+        check_bitmap(path: impl Into<PathBuf>) => check_bitmap;
+        version_info(spec: VersionInfoSpec) => version_info;
+    );
 
     pub fn change_ui(mut self, target: UiDialogTarget, ui_file: impl Into<PathBuf>) -> Self {
         self.ir.resources.ui_dialog_overrides.push(UiDialogOverride {
             target,
             ui_file: ui_file.into(),
         });
-        self
-    }
-
-    pub fn icon(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ir.resources.icon = Some(path.into());
-        self
-    }
-
-    pub fn uninstall_icon(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ir.resources.uninstall_icon = Some(path.into());
-        self
-    }
-
-    pub fn check_bitmap(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ir.resources.check_bitmap = Some(path.into());
-        self
-    }
-
-    pub fn version_info(mut self, spec: VersionInfoSpec) -> Self {
-        self.ir.resources.version_info = Some(spec);
         self
     }
 
@@ -483,6 +413,23 @@ impl InstallerIrBuilder {
             position,
             size,
             padding,
+            unit: LayoutUnit::Pixels,
+        });
+        self
+    }
+
+    pub fn add_branding_image_with_unit(
+        mut self,
+        position: BrandingPosition,
+        size: u16,
+        padding: Option<u16>,
+        unit: LayoutUnit,
+    ) -> Self {
+        self.ir.resources.branding_images.push(BrandingImageSpec {
+            position,
+            size,
+            padding,
+            unit,
         });
         self
     }
@@ -507,7 +454,12 @@ impl InstallerIrBuilder {
         self
     }
 
-    pub fn extra_icon(mut self, resource_id: u16, path: impl Into<PathBuf>, lang_id: Option<u16>) -> Self {
+    pub fn extra_icon(
+        mut self,
+        resource_id: u16,
+        path: impl Into<PathBuf>,
+        lang_id: Option<u16>,
+    ) -> Self {
         self.ir.resources.extra_icons.push(ExtraIconSpec {
             resource_id,
             path: path.into(),
@@ -696,12 +648,15 @@ impl<'a> ProgramBuilder<'a> {
         self
     }
 
-    /// Add a hidden (unnamed, always selected) section.
+    /// Add a hidden (unnamed, always selected, `inst_types_mask = u32::MAX`) section.
     pub fn hidden_section<F>(&mut self, build: F) -> &mut Self
     where
         F: FnOnce(&mut SectionBuilder),
     {
-        self.section("", build)
+        let mut sb = SectionBuilder::hidden();
+        build(&mut sb);
+        self.program.sections.push(sb.build());
+        self
     }
 
     /// Push a `SectionGroup` start marker (`SF_SECGRP`).
@@ -712,7 +667,7 @@ impl<'a> ProgramBuilder<'a> {
         self
     }
 
-    /// Push a `SectionGroupEnd` closing marker (`SF_SECGRPEND`).
+    /// Push a `SectionGroupEnd` closing marker (`SF_SELECTED | SF_SECGRPEND`).
     pub fn section_group_end(&mut self) -> &mut Self {
         self.program.sections.push(SectionIr::group_end());
         self
@@ -803,55 +758,21 @@ impl PageBuilder {
         Self::new(PageKind::Custom).pre_func(creator_fn)
     }
 
-    pub fn dlg_id(mut self, dlg_id: i32) -> Self {
-        self.page.dlg_id = Some(dlg_id);
-        self
-    }
-
-    pub fn pre_func(mut self, func: impl Into<FunctionRef>) -> Self {
-        self.page.pre_func = Some(func.into());
-        self
-    }
-
-    pub fn show_func(mut self, func: impl Into<FunctionRef>) -> Self {
-        self.page.show_func = Some(func.into());
-        self
-    }
-
-    pub fn leave_func(mut self, func: impl Into<FunctionRef>) -> Self {
-        self.page.leave_func = Some(func.into());
-        self
-    }
-
-    pub fn caption(mut self, caption: impl Into<String>) -> Self {
-        self.page.caption = Some(caption.into());
-        self
-    }
-
-    pub fn back(mut self, text: impl Into<String>) -> Self {
-        self.page.back = Some(text.into());
-        self
-    }
-
-    pub fn next(mut self, text: impl Into<String>) -> Self {
-        self.page.next = Some(text.into());
-        self
-    }
-
-    pub fn clicknext(mut self, text: impl Into<String>) -> Self {
-        self.page.clicknext = Some(text.into());
-        self
-    }
-
-    pub fn cancel(mut self, text: impl Into<String>) -> Self {
-        self.page.cancel = Some(text.into());
-        self
-    }
-
-    pub fn license_force_selection(mut self, mode: LicenseForceSelection) -> Self {
-        self.page.license_force_selection = Some(mode);
-        self
-    }
+    builder_setters!(some_into page:
+        dlg_id(dlg_id: i32) => dlg_id;
+        pre_func(func: impl Into<FunctionRef>) => pre_func;
+        show_func(func: impl Into<FunctionRef>) => show_func;
+        leave_func(func: impl Into<FunctionRef>) => leave_func;
+        caption(caption: impl Into<String>) => caption;
+        back(text: impl Into<String>) => back;
+        next(text: impl Into<String>) => next;
+        clicknext(text: impl Into<String>) => clicknext;
+        cancel(text: impl Into<String>) => cancel;
+        license_force_selection(mode: LicenseForceSelection) => license_force_selection;
+        license_data(data: LicenseData) => license_data;
+        dir_var(var: impl Into<VarRef>) => dir_verify_var;
+        dir_verify(mode: DirVerifyMode) => dir_verify_mode;
+    );
 
     pub fn checkbox_accept(mut self, accept_text: impl Into<String>) -> Self {
         self.page.license_force_selection = Some(LicenseForceSelection::Checkbox {
@@ -869,21 +790,6 @@ impl PageBuilder {
             accept_text: Some(accept_text.into()),
             decline_text: Some(decline_text.into()),
         });
-        self
-    }
-
-    pub fn license_data(mut self, data: LicenseData) -> Self {
-        self.page.license_data = Some(data);
-        self
-    }
-
-    pub fn dir_var(mut self, var: impl Into<VarRef>) -> Self {
-        self.page.dir_verify_var = Some(var.into());
-        self
-    }
-
-    pub fn dir_verify(mut self, mode: DirVerifyMode) -> Self {
-        self.page.dir_verify_mode = Some(mode);
         self
     }
 
@@ -925,6 +831,12 @@ impl SectionBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             section: SectionIr::new(name),
+        }
+    }
+
+    pub fn hidden() -> Self {
+        Self {
+            section: SectionIr::hidden(),
         }
     }
 
@@ -1018,708 +930,185 @@ impl CodeBuilder {
         self
     }
 
-    pub fn nop(&mut self) -> &mut Self {
-        self.emit(IrInstruction::Nop)
-    }
-
-    pub fn ret(&mut self) -> &mut Self {
-        self.emit(IrInstruction::Ret)
-    }
-
-    pub fn goto(&mut self, target: JumpTarget) -> &mut Self {
-        self.emit(IrInstruction::Goto { target })
-    }
-
-    pub fn goto_label(&mut self, label: impl Into<String>) -> &mut Self {
-        self.goto(JumpTarget::Label(label.into()))
-    }
-
-    pub fn abort(&mut self, message: Option<&str>) -> &mut Self {
-        self.emit(IrInstruction::Abort {
-            message: message.map(StringExpr::from),
-        })
-    }
-
-    pub fn quit(&mut self) -> &mut Self {
-        self.emit(IrInstruction::Quit)
-    }
-
-    pub fn call_fn(&mut self, func: impl Into<FunctionRef>) -> &mut Self {
-        self.emit(IrInstruction::Call {
-            target: CallTarget::Function(func.into()),
-        })
-    }
-
-    pub fn call_label(&mut self, label: impl Into<String>) -> &mut Self {
-        self.emit(IrInstruction::Call {
-            target: CallTarget::Label(label.into()),
-        })
-    }
-
-    pub fn call_var(&mut self, var: impl Into<VarRef>) -> &mut Self {
-        self.emit(IrInstruction::Call {
-            target: CallTarget::Var(var.into()),
-        })
-    }
-
-    pub fn detail_print(&mut self, text: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::DetailPrint {
-            text: text.into(),
-            update_flag: None,
-        })
-    }
-
-    pub fn sleep(&mut self, duration_ms: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::Sleep {
-            duration_ms: duration_ms.into(),
-        })
-    }
-
-    pub fn bring_to_front(&mut self) -> &mut Self {
-        self.emit(IrInstruction::BringToFront)
-    }
-
-    pub fn set_details_view_show(&mut self) -> &mut Self {
-        self.emit(IrInstruction::set_details_view_show())
-    }
-
-    pub fn set_details_view_hide(&mut self) -> &mut Self {
-        self.emit(IrInstruction::set_details_view_hide())
-    }
-
-    pub fn set_file_attributes(
-        &mut self,
-        path: impl Into<StringExpr>,
-        attributes: FileAttributes,
-    ) -> &mut Self {
-        self.emit(IrInstruction::SetFileAttributes {
-            path: path.into(),
-            attributes,
-        })
-    }
-
-    pub fn create_dir(&mut self, path: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::create_directory(path))
-    }
-
-    pub fn set_out_path(&mut self, path: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::set_out_path(path))
-    }
-
-    pub fn if_file_exists(
-        &mut self,
-        path: impl Into<StringExpr>,
-        if_exists: JumpTarget,
-        if_not_exists: JumpTarget,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IfFileExists {
-            path: path.into(),
-            if_exists,
-            if_not_exists,
-        })
-    }
-
-    pub fn set_flag(&mut self, flag: ExecFlagId, value: FlagValue) -> &mut Self {
-        self.emit(IrInstruction::SetFlag { flag, value })
-    }
-
-    pub fn if_flag(
-        &mut self,
-        flag: ExecFlagId,
-        if_set: JumpTarget,
-        if_not_set: JumpTarget,
-        new_value_mask: i32,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IfFlag {
-            flag,
-            if_set,
-            if_not_set,
-            new_value_mask,
-        })
-    }
-
-    pub fn get_flag(&mut self, output: impl Into<VarRef>, flag: ExecFlagId) -> &mut Self {
-        self.emit(IrInstruction::GetFlag {
-            output: output.into(),
-            flag,
-        })
-    }
-
-    pub fn clear_errors(&mut self) -> &mut Self {
-        self.emit(IrInstruction::clear_errors())
-    }
-
-    pub fn set_errors(&mut self) -> &mut Self {
-        self.emit(IrInstruction::set_errors())
-    }
-
-    pub fn if_errors(&mut self, if_errors: JumpTarget, if_no_errors: JumpTarget) -> &mut Self {
-        self.emit(IrInstruction::if_errors(if_errors, if_no_errors))
-    }
-
-    pub fn if_abort(&mut self, if_abort: JumpTarget, if_no_abort: JumpTarget) -> &mut Self {
-        self.emit(IrInstruction::if_abort(if_abort, if_no_abort))
-    }
-
-    pub fn if_silent(&mut self, if_silent: JumpTarget, if_not_silent: JumpTarget) -> &mut Self {
-        self.emit(IrInstruction::if_silent(if_silent, if_not_silent))
-    }
-
-    pub fn set_auto_close(&mut self, enabled: bool) -> &mut Self {
-        self.emit(IrInstruction::set_auto_close(enabled))
-    }
-
-    pub fn set_silent(&mut self, silent: bool) -> &mut Self {
-        self.emit(IrInstruction::set_silent(silent))
-    }
-
-    pub fn set_reboot_flag(&mut self, reboot: bool) -> &mut Self {
-        self.emit(IrInstruction::set_reboot_flag(reboot))
-    }
-
-    pub fn set_shell_var_context(&mut self, ctx: ShellVarContext) -> &mut Self {
-        self.emit(IrInstruction::set_shell_var_context(ctx))
-    }
-
-    pub fn set_reg_view(&mut self, view: RegView) -> &mut Self {
-        self.emit(IrInstruction::set_reg_view(view))
-    }
-
-    pub fn set_details_print(&mut self, mode: DetailsPrintMode) -> &mut Self {
-        self.emit(IrInstruction::set_details_print(mode))
-    }
-
-    pub fn set_error_level(&mut self, level: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::set_error_level(level))
-    }
-
-    pub fn rename(
-        &mut self,
-        source: impl Into<StringExpr>,
-        dest: impl Into<StringExpr>,
-        reboot_ok: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::Rename {
-            source: source.into(),
-            dest: dest.into(),
-            reboot_ok,
-        })
-    }
-
-    pub fn get_full_path_name(
-        &mut self,
-        output: impl Into<VarRef>,
-        input: impl Into<StringExpr>,
-        short_name: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetFullPathName {
-            output: output.into(),
-            input: input.into(),
-            short_name,
-        })
-    }
-
-    pub fn search_path(
-        &mut self,
-        output: impl Into<VarRef>,
-        filename: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::SearchPath {
-            output: output.into(),
-            filename: filename.into(),
-        })
-    }
-
-    pub fn get_temp_file_name(
-        &mut self,
-        output: impl Into<VarRef>,
-        base_dir: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetTempFileName {
-            output: output.into(),
-            base_dir: base_dir.into(),
-        })
-    }
-
-    pub fn extract_file(
-        &mut self,
-        output_name: impl Into<StringExpr>,
-        asset: DatablockRef,
-        overwrite: OverwriteMode,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ExtractFile {
-            output_name: output_name.into(),
-            asset,
-            overwrite,
-            allow_skip_files: true,
-            timestamp: None,
-        })
-    }
-
-    pub fn extract_file_with(
-        &mut self,
-        output_name: impl Into<StringExpr>,
-        asset: DatablockRef,
-        overwrite: OverwriteMode,
-        allow_skip_files: bool,
-        timestamp: Option<FileTimestamp>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ExtractFile {
-            output_name: output_name.into(),
-            asset,
-            overwrite,
-            allow_skip_files,
-            timestamp,
-        })
-    }
-
-    pub fn delete_file(&mut self, path: impl Into<StringExpr>, reboot_ok: bool) -> &mut Self {
-        self.emit(IrInstruction::DeleteFile {
-            path: path.into(),
-            reboot_ok,
-        })
-    }
-
-    pub fn message_box(
-        &mut self,
-        flags: MessageBoxFlags,
-        text: impl Into<StringExpr>,
-        on_return1: Option<(MessageBoxReturn, JumpTarget)>,
-        on_return2: Option<(MessageBoxReturn, JumpTarget)>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::MessageBox {
-            flags,
-            text: text.into(),
-            silent_default: None,
-            on_return1,
-            on_return2,
-        })
-    }
-
-    pub fn rm_dir(
-        &mut self,
-        path: impl Into<StringExpr>,
-        recursive: bool,
-        reboot_ok: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::RmDir {
-            path: path.into(),
-            recursive,
-            reboot_ok,
-        })
-    }
-
-    pub fn str_len(&mut self, output: impl Into<VarRef>, input: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::StrLen {
-            output: output.into(),
-            input: input.into(),
-        })
-    }
-
-    pub fn str_cpy(
-        &mut self,
-        target: impl Into<VarRef>,
-        value: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::AssignVar {
-            target: target.into(),
-            value: value.into(),
-            max_len: None,
-            start_offset: None,
-            unsafe_write: false,
-        })
-    }
-
-    pub fn str_cpy_slice(
-        &mut self,
-        target: impl Into<VarRef>,
-        value: impl Into<StringExpr>,
-        max_len: Option<StringExpr>,
-        start_offset: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::AssignVar {
-            target: target.into(),
-            value: value.into(),
-            max_len,
-            start_offset,
-            unsafe_write: false,
-        })
-    }
-
-    pub fn str_cmp(
-        &mut self,
-        lhs: impl Into<StringExpr>,
-        rhs: impl Into<StringExpr>,
-        if_equal: JumpTarget,
-        if_not_equal: JumpTarget,
-    ) -> &mut Self {
-        self.emit(IrInstruction::StrCmp {
-            lhs: lhs.into(),
-            rhs: rhs.into(),
-            if_equal,
-            if_not_equal,
-            case_sensitive: false,
-        })
-    }
-
-    pub fn str_cmp_s(
-        &mut self,
-        lhs: impl Into<StringExpr>,
-        rhs: impl Into<StringExpr>,
-        if_equal: JumpTarget,
-        if_not_equal: JumpTarget,
-    ) -> &mut Self {
-        self.emit(IrInstruction::StrCmp {
-            lhs: lhs.into(),
-            rhs: rhs.into(),
-            if_equal,
-            if_not_equal,
-            case_sensitive: true,
-        })
-    }
-
-    pub fn read_env_str(
-        &mut self,
-        output: impl Into<VarRef>,
-        name: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ReadEnvStr {
-            output: output.into(),
-            input: name.into(),
-            fail_if_unexpanded: true,
-        })
-    }
-
-    pub fn expand_env_strings(
-        &mut self,
-        output: impl Into<VarRef>,
-        input: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ReadEnvStr {
-            output: output.into(),
-            input: input.into(),
-            fail_if_unexpanded: false,
-        })
-    }
-
-    pub fn int_cmp(
-        &mut self,
-        lhs: impl Into<StringExpr>,
-        rhs: impl Into<StringExpr>,
-        if_equal: JumpTarget,
-        if_less: JumpTarget,
-        if_greater: JumpTarget,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IntCmp {
-            lhs: lhs.into(),
-            rhs: rhs.into(),
-            if_equal,
-            if_less,
-            if_greater,
-            unsigned: false,
-            width: IntCmpWidth::Bits32,
-        })
-    }
-
-    pub fn int_op(
-        &mut self,
-        output: impl Into<VarRef>,
-        lhs: impl Into<StringExpr>,
-        op: IntOpKind,
-        rhs: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IntOp {
-            output: output.into(),
-            lhs: lhs.into(),
-            rhs,
-            op,
-        })
-    }
-
-    pub fn int_fmt(
-        &mut self,
-        output: impl Into<VarRef>,
-        format: impl Into<StringExpr>,
-        input: impl Into<StringExpr>,
-        mode: IntFmtMode,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IntFmt {
-            output: output.into(),
-            format: format.into(),
-            input: input.into(),
-            mode,
-        })
-    }
-
-    pub fn push(&mut self, value: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::PushPop(PushPopOp::Push(value.into())))
-    }
-
-    pub fn pop(&mut self, output: impl Into<VarRef>) -> &mut Self {
-        self.emit(IrInstruction::PushPop(PushPopOp::Pop(output.into())))
-    }
-
-    pub fn exch(&mut self, depth: u32) -> &mut Self {
-        self.emit(IrInstruction::PushPop(PushPopOp::ExchStack(depth)))
-    }
-
-    pub fn exch_var(&mut self, var: impl Into<VarRef>) -> &mut Self {
-        self.emit(IrInstruction::PushPop(PushPopOp::ExchVar(var.into())))
-    }
-
-    pub fn find_window(
-        &mut self,
-        output: impl Into<VarRef>,
-        class: impl Into<StringExpr>,
-        title: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FindWindow {
-            output: output.into(),
-            class: class.into(),
-            title,
-            parent: None,
-            after: None,
-        })
-    }
-
-    pub fn send_message(
-        &mut self,
-        hwnd: impl Into<StringExpr>,
-        msg: impl Into<StringExpr>,
-        wparam: SendMessageParam,
-        lparam: SendMessageParam,
-        output: Option<VarRef>,
-        timeout_ms: Option<u32>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::SendMessage {
-            output,
-            hwnd: hwnd.into(),
-            msg: msg.into(),
-            wparam,
-            lparam,
-            timeout_ms,
-        })
-    }
-
-    pub fn is_window(
-        &mut self,
-        hwnd: impl Into<StringExpr>,
-        if_window: JumpTarget,
-        if_not_window: JumpTarget,
-    ) -> &mut Self {
-        self.emit(IrInstruction::IsWindow {
-            hwnd: hwnd.into(),
-            if_window,
-            if_not_window,
-        })
-    }
-
-    pub fn get_dlg_item(
-        &mut self,
-        output: impl Into<VarRef>,
-        dialog: impl Into<StringExpr>,
-        item_id: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetDlgItem {
-            output: output.into(),
-            dialog: dialog.into(),
-            item_id: item_id.into(),
-        })
-    }
-
-    pub fn set_ctl_colors(&mut self, hwnd: impl Into<StringExpr>, colors_index: usize) -> &mut Self {
-        self.emit(IrInstruction::SetCtlColors {
-            hwnd: hwnd.into(),
-            colors_index,
-        })
-    }
-
-    pub fn load_and_set_image(
-        &mut self,
-        control: ImageControlTarget,
-        image_type: ImageType,
-        lr_flags: u32,
-        image_id: ImageId,
-        output: Option<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::LoadAndSetImage {
-            control,
-            image_type,
-            lr_flags,
-            image_id,
-            exe_resource: false,
-            fit_width: false,
-            fit_height: false,
-            output,
-        })
-    }
-
-    pub fn create_font(
-        &mut self,
-        output: impl Into<VarRef>,
-        face_name: impl Into<StringExpr>,
-        height: Option<StringExpr>,
-        weight: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::CreateFont {
-            output: output.into(),
-            face_name: face_name.into(),
-            height,
-            weight,
-            italic: false,
-            underline: false,
-            strike_out: false,
-        })
-    }
-
-    pub fn show_window(&mut self, hwnd: impl Into<StringExpr>, cmd: ShowWindowCmd) -> &mut Self {
-        self.emit(IrInstruction::ShowWindow {
-            hwnd: hwnd.into(),
-            state: ShowWindowState::Cmd(cmd),
-            is_hide_window: false,
-            enable_window: false,
-        })
-    }
-
-    pub fn hide_window(&mut self) -> &mut Self {
-        self.emit(IrInstruction::hide_window())
-    }
-
-    pub fn enable_window(
-        &mut self,
-        hwnd: impl Into<StringExpr>,
-        enable: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::enable_window(hwnd, enable))
-    }
-
-    pub fn exec_shell(
-        &mut self,
-        verb: impl Into<StringExpr>,
-        file: impl Into<StringExpr>,
-        parameters: Option<StringExpr>,
-        show_cmd: ShowWindowCmd,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ShellExec {
-            verb: verb.into(),
-            file: file.into(),
-            parameters,
-            show_cmd,
-            wait: false,
-            see_mask_flags: 0,
-        })
-    }
-
-    pub fn exec_shell_wait(
-        &mut self,
-        verb: impl Into<StringExpr>,
-        file: impl Into<StringExpr>,
-        parameters: Option<StringExpr>,
-        show_cmd: ShowWindowCmd,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ShellExec {
-            verb: verb.into(),
-            file: file.into(),
-            parameters,
-            show_cmd,
-            wait: true,
-            see_mask_flags: 0,
-        })
-    }
-
-    pub fn exec(&mut self, command_line: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::Execute {
-            command_line: command_line.into(),
-            wait: false,
-            exit_code_output: None,
-        })
-    }
-
-    pub fn exec_wait(
-        &mut self,
-        command_line: impl Into<StringExpr>,
-        exit_code_output: Option<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::Execute {
-            command_line: command_line.into(),
-            wait: true,
-            exit_code_output,
-        })
-    }
-
-    pub fn get_file_time(
-        &mut self,
-        file: impl Into<StringExpr>,
-        high_output: impl Into<VarRef>,
-        low_output: impl Into<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetFileTime {
-            file: file.into(),
-            high_output: high_output.into(),
-            low_output: low_output.into(),
-        })
-    }
-
-    pub fn get_dll_version(
-        &mut self,
-        file: impl Into<StringExpr>,
-        high_output: impl Into<VarRef>,
-        low_output: impl Into<VarRef>,
-        product_version: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetDllVersion {
-            file: file.into(),
-            high_output: high_output.into(),
-            low_output: low_output.into(),
-            product_version,
-        })
-    }
-
-    pub fn reg_dll(
-        &mut self,
-        dll_path: impl Into<StringExpr>,
-        function: Option<&str>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::RegisterDll {
+    emit_inst!(unit:
+        nop => Nop;
+        ret => Ret;
+        quit => Quit;
+        bring_to_front => BringToFront;
+        reboot => Reboot;
+    );
+
+    emit_inst!(helper:
+        set_details_view_show() => set_details_view_show();
+        set_details_view_hide() => set_details_view_hide();
+        create_dir(path: impl Into<StringExpr>) => create_directory(path);
+        set_out_path(path: impl Into<StringExpr>) => set_out_path(path);
+        clear_errors() => clear_errors();
+        set_errors() => set_errors();
+        if_errors(if_errors: JumpTarget, if_no_errors: JumpTarget) => if_errors(if_errors, if_no_errors);
+        if_abort(if_abort: JumpTarget, if_no_abort: JumpTarget) => if_abort(if_abort, if_no_abort);
+        if_silent(if_silent: JumpTarget, if_not_silent: JumpTarget) => if_silent(if_silent, if_not_silent);
+        set_auto_close(enabled: bool) => set_auto_close(enabled);
+        set_silent(silent: bool) => set_silent(silent);
+        set_reboot_flag(reboot: bool) => set_reboot_flag(reboot);
+        set_shell_var_context(ctx: ShellVarContext) => set_shell_var_context(ctx);
+        set_reg_view(view: RegView) => set_reg_view(view);
+        set_details_print(mode: DetailsPrintMode) => set_details_print(mode);
+        set_error_level(level: impl Into<StringExpr>) => set_error_level(level);
+        hide_window() => hide_window();
+        enable_window(hwnd: impl Into<StringExpr>, enable: impl Into<StringExpr>) => enable_window(hwnd, enable);
+    );
+
+    emit_inst!(expr:
+        push(value: impl Into<StringExpr>) => IrInstruction::PushPop(PushPopOp::Push(value.into()));
+        pop(output: impl Into<VarRef>) => IrInstruction::PushPop(PushPopOp::Pop(output.into()));
+        exch(depth: u32) => IrInstruction::PushPop(PushPopOp::ExchStack(depth));
+        exch_var(var: impl Into<VarRef>) => IrInstruction::PushPop(PushPopOp::ExchVar(var.into()));
+    );
+
+    emit_inst!(struct:
+        goto(target: JumpTarget) => Goto { target };
+        goto_label(label: impl Into<String>) => Goto { target: JumpTarget::Label(label.into()) };
+        abort(message: Option<&str>) => Abort { message: message.map(StringExpr::from) };
+        call_fn(func: impl Into<FunctionRef>) => Call { target: CallTarget::Function(func.into()) };
+        call_label(label: impl Into<String>) => Call { target: CallTarget::Label(label.into()) };
+        call_relative(offset: i32) => Call { target: CallTarget::Relative(offset) };
+        call_var(var: impl Into<VarRef>) => Call { target: CallTarget::Var(var.into()) };
+        detail_print(text: impl Into<StringExpr>) => DetailPrint { text: text.into(), update_flag: None };
+        sleep(duration_ms: impl Into<StringExpr>) => Sleep { duration_ms: duration_ms.into() };
+        set_file_attributes(path: impl Into<StringExpr>, attributes: FileAttributes) => SetFileAttributes { path: path.into(), attributes };
+        if_file_exists(path: impl Into<StringExpr>, if_exists: JumpTarget, if_not_exists: JumpTarget) => IfFileExists { path: path.into(), if_exists, if_not_exists };
+        set_flag(flag: ExecFlagId, value: FlagValue) => SetFlag { flag, value };
+        if_flag(flag: ExecFlagId, if_set: JumpTarget, if_not_set: JumpTarget, new_value_mask: i32) => IfFlag { flag, if_set, if_not_set, new_value_mask };
+        get_flag(output: impl Into<VarRef>, flag: ExecFlagId) => GetFlag { output: output.into(), flag };
+        rename(source: impl Into<StringExpr>, dest: impl Into<StringExpr>, reboot_ok: bool) => Rename { source: source.into(), dest: dest.into(), reboot_ok };
+        get_full_path_name(output: impl Into<VarRef>, input: impl Into<StringExpr>, short_name: bool) => GetFullPathName { output: output.into(), input: input.into(), short_name };
+        search_path(output: impl Into<VarRef>, filename: impl Into<StringExpr>) => SearchPath { output: output.into(), filename: filename.into() };
+        get_temp_file_name(output: impl Into<VarRef>, base_dir: impl Into<StringExpr>) => GetTempFileName { output: output.into(), base_dir: base_dir.into() };
+        extract_file(output_name: impl Into<StringExpr>, asset: DatablockRef, overwrite: OverwriteMode) => ExtractFile {
+            output_name: output_name.into(), asset, overwrite, allow_skip_files: true, timestamp: None, add_size: true
+        };
+        extract_file_with(
+            output_name: impl Into<StringExpr>,
+            asset: DatablockRef,
+            overwrite: OverwriteMode,
+            allow_skip_files: bool,
+            timestamp: Option<FileTimestamp>,
+        ) => ExtractFile {
+            output_name: output_name.into(), asset, overwrite, allow_skip_files, timestamp, add_size: true
+        };
+        delete_file(path: impl Into<StringExpr>, reboot_ok: bool) => DeleteFile { path: path.into(), reboot_ok };
+        message_box(
+            flags: MessageBoxFlags,
+            text: impl Into<StringExpr>,
+            on_return1: Option<(MessageBoxReturn, JumpTarget)>,
+            on_return2: Option<(MessageBoxReturn, JumpTarget)>,
+        ) => MessageBox { flags, text: text.into(), silent_default: None, on_return1, on_return2 };
+        rm_dir(path: impl Into<StringExpr>, recursive: bool, reboot_ok: bool) => RmDir { path: path.into(), recursive, reboot_ok };
+        str_len(output: impl Into<VarRef>, input: impl Into<StringExpr>) => StrLen { output: output.into(), input: input.into() };
+        str_cpy(target: impl Into<VarRef>, value: impl Into<StringExpr>) => AssignVar {
+            target: target.into(), value: value.into(), max_len: None, start_offset: None, unsafe_write: false
+        };
+        str_cpy_slice(
+            target: impl Into<VarRef>,
+            value: impl Into<StringExpr>,
+            max_len: Option<StringExpr>,
+            start_offset: Option<StringExpr>,
+        ) => AssignVar {
+            target: target.into(), value: value.into(), max_len, start_offset, unsafe_write: false
+        };
+        str_cmp(lhs: impl Into<StringExpr>, rhs: impl Into<StringExpr>, if_equal: JumpTarget, if_not_equal: JumpTarget) => StrCmp {
+            lhs: lhs.into(), rhs: rhs.into(), if_equal, if_not_equal, case_sensitive: false
+        };
+        str_cmp_s(lhs: impl Into<StringExpr>, rhs: impl Into<StringExpr>, if_equal: JumpTarget, if_not_equal: JumpTarget) => StrCmp {
+            lhs: lhs.into(), rhs: rhs.into(), if_equal, if_not_equal, case_sensitive: true
+        };
+        read_env_str(output: impl Into<VarRef>, name: impl Into<StringExpr>) => ReadEnvStr {
+            output: output.into(), input: name.into(), fail_if_unexpanded: true
+        };
+        expand_env_strings(output: impl Into<VarRef>, input: impl Into<StringExpr>) => ReadEnvStr {
+            output: output.into(), input: input.into(), fail_if_unexpanded: false
+        };
+        int_cmp(lhs: impl Into<StringExpr>, rhs: impl Into<StringExpr>, if_equal: JumpTarget, if_less: JumpTarget, if_greater: JumpTarget) => IntCmp {
+            lhs: lhs.into(), rhs: rhs.into(), if_equal, if_less, if_greater, unsigned: false, width: IntCmpWidth::Bits32
+        };
+        int_op(output: impl Into<VarRef>, lhs: impl Into<StringExpr>, op: IntOpKind, rhs: Option<StringExpr>) => IntOp {
+            output: output.into(), lhs: lhs.into(), rhs, op
+        };
+        int_fmt(output: impl Into<VarRef>, format: impl Into<StringExpr>, input: impl Into<StringExpr>, mode: IntFmtMode) => IntFmt {
+            output: output.into(), format: format.into(), input: input.into(), mode
+        };
+        find_window(output: impl Into<VarRef>, class: impl Into<StringExpr>, title: Option<StringExpr>) => FindWindow {
+            output: output.into(), class: class.into(), title, parent: None, after: None
+        };
+        send_message(
+            hwnd: impl Into<StringExpr>,
+            msg: impl Into<StringExpr>,
+            wparam: SendMessageParam,
+            lparam: SendMessageParam,
+            output: Option<VarRef>,
+            timeout_ms: Option<u32>,
+        ) => SendMessage { output, hwnd: hwnd.into(), msg: msg.into(), wparam, lparam, timeout_ms };
+        is_window(hwnd: impl Into<StringExpr>, if_window: JumpTarget, if_not_window: JumpTarget) => IsWindow {
+            hwnd: hwnd.into(), if_window, if_not_window
+        };
+        get_dlg_item(output: impl Into<VarRef>, dialog: impl Into<StringExpr>, item_id: impl Into<StringExpr>) => GetDlgItem {
+            output: output.into(), dialog: dialog.into(), item_id: item_id.into()
+        };
+        set_ctl_colors(hwnd: impl Into<StringExpr>, colors_index: usize) => SetCtlColors { hwnd: hwnd.into(), colors_index };
+        load_and_set_image(
+            control: ImageControlTarget,
+            image_type: ImageType,
+            lr_flags: u32,
+            image_id: ImageId,
+            output: Option<VarRef>,
+        ) => LoadAndSetImage {
+            control, image_type, lr_flags, image_id, exe_resource: false, fit_width: false, fit_height: false, output
+        };
+        create_font(output: impl Into<VarRef>, face_name: impl Into<StringExpr>, height: Option<StringExpr>, weight: Option<StringExpr>) => CreateFont {
+            output: output.into(), face_name: face_name.into(), height, weight, italic: false, underline: false, strike_out: false
+        };
+        show_window(hwnd: impl Into<StringExpr>, cmd: ShowWindowCmd) => ShowWindow {
+            hwnd: hwnd.into(), state: ShowWindowState::Cmd(cmd), is_hide_window: false, enable_window: false
+        };
+        exec_shell(verb: impl Into<StringExpr>, file: impl Into<StringExpr>, parameters: Option<StringExpr>, show_cmd: ShowWindowCmd) => ShellExec {
+            verb: verb.into(), file: file.into(), parameters, show_cmd, wait: false, see_mask_flags: 0, allow_error_ui: false
+        };
+        exec_shell_wait(verb: impl Into<StringExpr>, file: impl Into<StringExpr>, parameters: Option<StringExpr>, show_cmd: ShowWindowCmd) => ShellExec {
+            verb: verb.into(), file: file.into(), parameters, show_cmd, wait: true, see_mask_flags: 0, allow_error_ui: false
+        };
+        exec(command_line: impl Into<StringExpr>) => Execute { command_line: command_line.into(), wait: false, exit_code_output: None };
+        exec_wait(command_line: impl Into<StringExpr>, exit_code_output: Option<VarRef>) => Execute {
+            command_line: command_line.into(), wait: true, exit_code_output
+        };
+        get_file_time(file: impl Into<StringExpr>, high_output: impl Into<VarRef>, low_output: impl Into<VarRef>) => GetFileTime {
+            file: file.into(), high_output: high_output.into(), low_output: low_output.into()
+        };
+        get_dll_version(file: impl Into<StringExpr>, high_output: impl Into<VarRef>, low_output: impl Into<VarRef>, product_version: bool) => GetDllVersion {
+            file: file.into(), high_output: high_output.into(), low_output: low_output.into(), product_version
+        };
+        reg_dll(dll_path: impl Into<StringExpr>, function: Option<&str>) => RegisterDll {
             dll_path: dll_path.into(),
             function: StringExpr::from(function.unwrap_or("DllRegisterServer")),
             mode: DllCallMode::Register,
             no_unload: false,
             use_loaded_module: false,
-        })
-    }
-
-    pub fn unreg_dll(&mut self, dll_path: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::RegisterDll {
+        };
+        unreg_dll(dll_path: impl Into<StringExpr>) => RegisterDll {
             dll_path: dll_path.into(),
             function: StringExpr::from("DllUnregisterServer"),
             mode: DllCallMode::Unregister,
             no_unload: false,
             use_loaded_module: false,
-        })
-    }
-
-    pub fn call_inst_dll(
-        &mut self,
-        dll_path: impl Into<StringExpr>,
-        function: impl Into<StringExpr>,
-        no_unload: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::RegisterDll {
+        };
+        call_inst_dll(dll_path: impl Into<StringExpr>, function: impl Into<StringExpr>, no_unload: bool) => RegisterDll {
             dll_path: dll_path.into(),
             function: function.into(),
             mode: DllCallMode::PluginCall,
             no_unload,
             use_loaded_module: false,
-        })
-    }
-
-    pub fn create_shortcut(
-        &mut self,
-        link_path: impl Into<StringExpr>,
-        target_path: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::CreateShortcut {
+        };
+        create_shortcut(link_path: impl Into<StringExpr>, target_path: impl Into<StringExpr>) => CreateShortcut {
             link_path: link_path.into(),
             target_path: target_path.into(),
             parameters: None,
@@ -1729,23 +1118,19 @@ impl CodeBuilder {
             hotkey: 0,
             description: None,
             no_working_dir: false,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_shortcut_full(
-        &mut self,
-        link_path: impl Into<StringExpr>,
-        target_path: impl Into<StringExpr>,
-        parameters: Option<StringExpr>,
-        icon_file: Option<StringExpr>,
-        icon_index: u16,
-        show_cmd: Option<ShowWindowCmd>,
-        hotkey: u16,
-        description: Option<StringExpr>,
-        no_working_dir: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::CreateShortcut {
+        };
+        #[allow(clippy::too_many_arguments)]
+        create_shortcut_full(
+            link_path: impl Into<StringExpr>,
+            target_path: impl Into<StringExpr>,
+            parameters: Option<StringExpr>,
+            icon_file: Option<StringExpr>,
+            icon_index: u16,
+            show_cmd: Option<ShowWindowCmd>,
+            hotkey: u16,
+            description: Option<StringExpr>,
+            no_working_dir: bool,
+        ) => CreateShortcut {
             link_path: link_path.into(),
             target_path: target_path.into(),
             parameters,
@@ -1755,460 +1140,104 @@ impl CodeBuilder {
             hotkey,
             description,
             no_working_dir,
-        })
-    }
-
-    pub fn copy_files(
-        &mut self,
-        source: impl Into<StringExpr>,
-        dest: impl Into<StringExpr>,
-        silent: bool,
-        files_only: bool,
-        size_kb: Option<u32>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::CopyFiles {
-            source: source.into(),
-            dest: dest.into(),
-            silent,
-            files_only,
-            size_kb,
-        })
-    }
-
-    pub fn reboot(&mut self) -> &mut Self {
-        self.emit(IrInstruction::Reboot)
-    }
-
-    pub fn write_ini_str(
-        &mut self,
-        ini_file: impl Into<StringExpr>,
-        section: impl Into<StringExpr>,
-        key: impl Into<StringExpr>,
-        value: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteIni {
+        };
+        copy_files(source: impl Into<StringExpr>, dest: impl Into<StringExpr>, silent: bool, files_only: bool, size_kb: Option<u32>) => CopyFiles {
+            source: source.into(), dest: dest.into(), silent, files_only, size_kb
+        };
+        write_ini_str(ini_file: impl Into<StringExpr>, section: impl Into<StringExpr>, key: impl Into<StringExpr>, value: impl Into<StringExpr>) => WriteIni {
             ini_file: ini_file.into(),
-            action: IniWriteAction::WriteStr {
-                section: section.into(),
-                key: key.into(),
-                value: value.into(),
-            },
-        })
-    }
-
-    pub fn delete_ini_str(
-        &mut self,
-        ini_file: impl Into<StringExpr>,
-        section: impl Into<StringExpr>,
-        key: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteIni {
+            action: IniWriteAction::WriteStr { section: section.into(), key: key.into(), value: value.into() },
+        };
+        delete_ini_str(ini_file: impl Into<StringExpr>, section: impl Into<StringExpr>, key: impl Into<StringExpr>) => WriteIni {
             ini_file: ini_file.into(),
-            action: IniWriteAction::DeleteStr {
-                section: section.into(),
-                key: key.into(),
-            },
-        })
-    }
-
-    pub fn delete_ini_sec(
-        &mut self,
-        ini_file: impl Into<StringExpr>,
-        section: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteIni {
+            action: IniWriteAction::DeleteStr { section: section.into(), key: key.into() },
+        };
+        delete_ini_sec(ini_file: impl Into<StringExpr>, section: impl Into<StringExpr>) => WriteIni {
             ini_file: ini_file.into(),
-            action: IniWriteAction::DeleteSection {
-                section: section.into(),
-            },
-        })
-    }
-
-    pub fn flush_ini(&mut self, ini_file: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::WriteIni {
-            ini_file: ini_file.into(),
-            action: IniWriteAction::Flush,
-        })
-    }
-
-    pub fn read_ini_str(
-        &mut self,
-        output: impl Into<VarRef>,
-        ini_file: impl Into<StringExpr>,
-        section: impl Into<StringExpr>,
-        key: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ReadIniStr {
-            output: output.into(),
-            ini_file: ini_file.into(),
-            section: section.into(),
-            key: key.into(),
-        })
-    }
-
-    pub fn delete_reg_value(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::DelReg {
-            root,
-            subkey: subkey.into(),
-            action: DelRegAction::Value(value_name.into()),
-        })
-    }
-
-    pub fn delete_reg_key(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        only_if_no_subkeys: bool,
-        only_if_no_values: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::DelReg {
-            root,
-            subkey: subkey.into(),
-            action: DelRegAction::Key {
-                only_if_no_subkeys,
-                only_if_no_values,
-            },
-        })
-    }
-
-    pub fn write_reg_str(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-        value: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteReg {
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            value: RegWriteValue::Str(value.into()),
-        })
-    }
-
-    pub fn write_reg_expand_str(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-        value: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteReg {
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            value: RegWriteValue::ExpandStr(value.into()),
-        })
-    }
-
-    pub fn write_reg_dword(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-        value: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteReg {
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            value: RegWriteValue::Dword(value.into()),
-        })
-    }
-
-    pub fn write_reg_bin(
-        &mut self,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-        data: RegBinaryData,
-    ) -> &mut Self {
-        self.emit(IrInstruction::WriteReg {
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            value: RegWriteValue::Binary(data),
-        })
-    }
-
-    pub fn read_reg_str(
-        &mut self,
-        output: impl Into<VarRef>,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ReadRegStr {
-            output: output.into(),
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            as_dword: false,
-        })
-    }
-
-    pub fn read_reg_dword(
-        &mut self,
-        output: impl Into<VarRef>,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        value_name: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::ReadRegStr {
-            output: output.into(),
-            root,
-            subkey: subkey.into(),
-            value_name: value_name.into(),
-            as_dword: true,
-        })
-    }
-
-    pub fn enum_reg_key(
-        &mut self,
-        output: impl Into<VarRef>,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        index: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::RegEnum {
-            output: output.into(),
-            root,
-            subkey: subkey.into(),
-            index: index.into(),
-            enumerate_keys: true,
-        })
-    }
-
-    pub fn enum_reg_value(
-        &mut self,
-        output: impl Into<VarRef>,
-        root: RegRoot,
-        subkey: impl Into<StringExpr>,
-        index: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::RegEnum {
-            output: output.into(),
-            root,
-            subkey: subkey.into(),
-            index: index.into(),
-            enumerate_keys: false,
-        })
-    }
-
-    pub fn file_open(
-        &mut self,
-        handle_output: impl Into<VarRef>,
-        path: impl Into<StringExpr>,
-        mode: FileOpenMode,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileOpen {
-            handle_output: handle_output.into(),
-            path: path.into(),
-            mode,
-        })
-    }
-
-    pub fn file_close(&mut self, handle: impl Into<VarRef>) -> &mut Self {
-        self.emit(IrInstruction::FileClose {
-            handle: handle.into(),
-        })
-    }
-
-    pub fn file_write(
-        &mut self,
-        handle: impl Into<VarRef>,
-        data: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileWrite {
-            handle: handle.into(),
-            data: data.into(),
-            write_byte: false,
-        })
-    }
-
-    pub fn file_write_byte(
-        &mut self,
-        handle: impl Into<VarRef>,
-        byte: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileWrite {
-            handle: handle.into(),
-            data: byte.into(),
-            write_byte: true,
-        })
-    }
-
-    pub fn file_read(
-        &mut self,
-        handle: impl Into<VarRef>,
-        output: impl Into<VarRef>,
-        max_len: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileRead {
-            handle: handle.into(),
-            output: output.into(),
-            max_len,
-            read_byte: false,
-        })
-    }
-
-    pub fn file_read_byte(
-        &mut self,
-        handle: impl Into<VarRef>,
-        output: impl Into<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileRead {
-            handle: handle.into(),
-            output: output.into(),
-            max_len: None,
-            read_byte: true,
-        })
-    }
-
-    pub fn file_seek(
-        &mut self,
-        handle: impl Into<VarRef>,
-        offset: impl Into<StringExpr>,
-        origin: FileSeekOrigin,
-        position_output: Option<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileSeek {
-            handle: handle.into(),
-            offset: offset.into(),
-            origin,
-            position_output,
-        })
-    }
-
-    pub fn file_write_utf16le(
-        &mut self,
-        handle: impl Into<VarRef>,
-        data: impl Into<StringExpr>,
-        write_bom: bool,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileWriteUtf16Le {
-            handle: handle.into(),
-            data: data.into(),
-            write_word: false,
-            write_bom,
-        })
-    }
-
-    pub fn file_read_utf16le(
-        &mut self,
-        handle: impl Into<VarRef>,
-        output: impl Into<VarRef>,
-        max_len: Option<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FileReadUtf16Le {
-            handle: handle.into(),
-            output: output.into(),
-            max_len,
-            read_word: false,
-        })
-    }
-
-    pub fn find_first(
-        &mut self,
-        handle_output: impl Into<VarRef>,
-        filename_output: impl Into<VarRef>,
-        filespec: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FindFirst {
-            handle_output: handle_output.into(),
-            filename_output: filename_output.into(),
-            filespec: filespec.into(),
-        })
-    }
-
-    pub fn find_next(
-        &mut self,
-        handle: impl Into<VarRef>,
-        filename_output: impl Into<VarRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::FindNext {
-            handle: handle.into(),
-            filename_output: filename_output.into(),
-        })
-    }
-
-    pub fn find_close(&mut self, handle: impl Into<VarRef>) -> &mut Self {
-        self.emit(IrInstruction::FindClose {
-            handle: handle.into(),
-        })
-    }
-
-    pub fn write_uninstaller(&mut self, path: impl Into<StringExpr>) -> &mut Self {
-        self.emit(IrInstruction::WriteUninstaller { path: path.into() })
-    }
-
-    pub fn section_set(&mut self, section: SectionRef, mode: SectionSetMode) -> &mut Self {
-        self.emit(IrInstruction::SectionSet { section, mode })
-    }
-
-    pub fn inst_type_set(&mut self, mode: InstTypeSetMode) -> &mut Self {
-        self.emit(IrInstruction::InstTypeSet { mode })
-    }
-
-    pub fn get_known_folder_path(
-        &mut self,
-        output: impl Into<VarRef>,
-        folder_id: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetOsInfo {
-            output: output.into(),
-            op: GetOsInfoOp::KnownFolderPath {
-                folder_id: folder_id.into(),
-            },
-        })
-    }
-
-    pub fn get_win_ver(&mut self, output: impl Into<VarRef>, field: WinVerField) -> &mut Self {
-        self.emit(IrInstruction::GetOsInfo {
-            output: output.into(),
-            op: GetOsInfoOp::WinVer(field),
-        })
-    }
-
-    pub fn read_memory(
-        &mut self,
-        output: impl Into<VarRef>,
-        address: impl Into<StringExpr>,
-        spec: impl Into<StringExpr>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetOsInfo {
-            output: output.into(),
-            op: GetOsInfoOp::ReadMemory {
-                address: address.into(),
-                spec: spec.into(),
-            },
-        })
-    }
-
-    pub fn lock_window(&mut self, locked: bool) -> &mut Self {
-        self.emit(IrInstruction::LockWindow { locked })
-    }
-
-    pub fn get_label_addr(&mut self, output: impl Into<VarRef>, target: JumpTarget) -> &mut Self {
-        self.emit(IrInstruction::GetLabelAddr {
-            output: output.into(),
-            target,
-        })
-    }
-
-    pub fn get_function_addr(
-        &mut self,
-        output: impl Into<VarRef>,
-        function: impl Into<FunctionRef>,
-    ) -> &mut Self {
-        self.emit(IrInstruction::GetFunctionAddr {
-            output: output.into(),
-            function: function.into(),
-        })
-    }
+            action: IniWriteAction::DeleteSection { section: section.into() },
+        };
+        flush_ini(ini_file: impl Into<StringExpr>) => WriteIni { ini_file: ini_file.into(), action: IniWriteAction::Flush };
+        read_ini_str(output: impl Into<VarRef>, ini_file: impl Into<StringExpr>, section: impl Into<StringExpr>, key: impl Into<StringExpr>) => ReadIniStr {
+            output: output.into(), ini_file: ini_file.into(), section: section.into(), key: key.into()
+        };
+        delete_reg_value(root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>) => DelReg {
+            root, subkey: subkey.into(), action: DelRegAction::Value(value_name.into())
+        };
+        delete_reg_key(root: RegRoot, subkey: impl Into<StringExpr>, only_if_no_subkeys: bool, only_if_no_values: bool) => DelReg {
+            root, subkey: subkey.into(), action: DelRegAction::Key { only_if_no_subkeys, only_if_no_values }
+        };
+        write_reg_str(root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>, value: impl Into<StringExpr>) => WriteReg {
+            root, subkey: subkey.into(), value_name: value_name.into(), value: RegWriteValue::Str(value.into())
+        };
+        write_reg_expand_str(root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>, value: impl Into<StringExpr>) => WriteReg {
+            root, subkey: subkey.into(), value_name: value_name.into(), value: RegWriteValue::ExpandStr(value.into())
+        };
+        write_reg_dword(root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>, value: impl Into<StringExpr>) => WriteReg {
+            root, subkey: subkey.into(), value_name: value_name.into(), value: RegWriteValue::Dword(value.into())
+        };
+        write_reg_bin(root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>, data: RegBinaryData) => WriteReg {
+            root, subkey: subkey.into(), value_name: value_name.into(), value: RegWriteValue::Binary(data)
+        };
+        read_reg_str(output: impl Into<VarRef>, root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>) => ReadRegStr {
+            output: output.into(), root, subkey: subkey.into(), value_name: value_name.into(), as_dword: false
+        };
+        read_reg_dword(output: impl Into<VarRef>, root: RegRoot, subkey: impl Into<StringExpr>, value_name: impl Into<StringExpr>) => ReadRegStr {
+            output: output.into(), root, subkey: subkey.into(), value_name: value_name.into(), as_dword: true
+        };
+        enum_reg_key(output: impl Into<VarRef>, root: RegRoot, subkey: impl Into<StringExpr>, index: impl Into<StringExpr>) => RegEnum {
+            output: output.into(), root, subkey: subkey.into(), index: index.into(), enumerate_keys: true
+        };
+        enum_reg_value(output: impl Into<VarRef>, root: RegRoot, subkey: impl Into<StringExpr>, index: impl Into<StringExpr>) => RegEnum {
+            output: output.into(), root, subkey: subkey.into(), index: index.into(), enumerate_keys: false
+        };
+        file_open(handle_output: impl Into<VarRef>, path: impl Into<StringExpr>, mode: FileOpenMode) => FileOpen {
+            handle_output: handle_output.into(), path: path.into(), mode
+        };
+        file_close(handle: impl Into<VarRef>) => FileClose { handle: handle.into() };
+        file_write(handle: impl Into<VarRef>, data: impl Into<StringExpr>) => FileWrite {
+            handle: handle.into(), data: data.into(), write_byte: false
+        };
+        file_write_byte(handle: impl Into<VarRef>, byte: impl Into<StringExpr>) => FileWrite {
+            handle: handle.into(), data: byte.into(), write_byte: true
+        };
+        file_read(handle: impl Into<VarRef>, output: impl Into<VarRef>, max_len: Option<StringExpr>) => FileRead {
+            handle: handle.into(), output: output.into(), max_len, read_byte: false
+        };
+        file_read_byte(handle: impl Into<VarRef>, output: impl Into<VarRef>) => FileRead {
+            handle: handle.into(), output: output.into(), max_len: None, read_byte: true
+        };
+        file_seek(handle: impl Into<VarRef>, offset: impl Into<StringExpr>, origin: FileSeekOrigin, position_output: Option<VarRef>) => FileSeek {
+            handle: handle.into(), offset: offset.into(), origin, position_output
+        };
+        file_write_utf16le(handle: impl Into<VarRef>, data: impl Into<StringExpr>, write_bom: bool) => FileWriteUtf16Le {
+            handle: handle.into(), data: data.into(), write_word: false, write_bom
+        };
+        file_read_utf16le(handle: impl Into<VarRef>, output: impl Into<VarRef>, max_len: Option<StringExpr>) => FileReadUtf16Le {
+            handle: handle.into(), output: output.into(), max_len, read_word: false
+        };
+        find_first(handle_output: impl Into<VarRef>, filename_output: impl Into<VarRef>, filespec: impl Into<StringExpr>) => FindFirst {
+            handle_output: handle_output.into(), filename_output: filename_output.into(), filespec: filespec.into()
+        };
+        find_next(handle: impl Into<VarRef>, filename_output: impl Into<VarRef>) => FindNext {
+            handle: handle.into(), filename_output: filename_output.into()
+        };
+        find_close(handle: impl Into<VarRef>) => FindClose { handle: handle.into() };
+        write_uninstaller(path: impl Into<StringExpr>) => WriteUninstaller { path: path.into() };
+        section_set(section: SectionRef, mode: SectionSetMode) => SectionSet { section, mode };
+        inst_type_set(mode: InstTypeSetMode) => InstTypeSet { mode };
+        get_known_folder_path(output: impl Into<VarRef>, folder_id: impl Into<StringExpr>) => GetOsInfo {
+            output: output.into(), op: GetOsInfoOp::KnownFolderPath { folder_id: folder_id.into() }
+        };
+        get_win_ver(output: impl Into<VarRef>, field: WinVerField) => GetOsInfo {
+            output: output.into(), op: GetOsInfoOp::WinVer(field)
+        };
+        read_memory(output: impl Into<VarRef>, address: impl Into<StringExpr>, spec: impl Into<StringExpr>) => GetOsInfo {
+            output: output.into(), op: GetOsInfoOp::ReadMemory { address: address.into(), spec: spec.into() }
+        };
+        lock_window(locked: bool) => LockWindow { locked };
+        get_label_addr(output: impl Into<VarRef>, target: JumpTarget) => GetLabelAddr { output: output.into(), target };
+        get_function_addr(output: impl Into<VarRef>, function: impl Into<FunctionRef>) => GetFunctionAddr {
+            output: output.into(), function: function.into()
+        };
+    );
 }

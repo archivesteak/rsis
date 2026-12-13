@@ -24,7 +24,11 @@ use crate::tchar::to_wide;
 #[inline]
 fn rgb_parts(color: i32) -> (i32, i32, i32) {
     let c = color as u32;
-    ((c & 0xFF) as i32, ((c >> 8) & 0xFF) as i32, ((c >> 16) & 0xFF) as i32)
+    (
+        (c & 0xFF) as i32,
+        ((c >> 8) & 0xFF) as i32,
+        ((c >> 16) & 0xFF) as i32,
+    )
 }
 
 #[inline]
@@ -65,13 +69,25 @@ pub unsafe extern "system" fn bg_wnd_proc(
             if l_param != 0 {
                 let wp = &mut *(l_param as *mut WINDOWPOS);
                 wp.flags |= SWP_NOACTIVATE;
-                if let Some(parent) = with_active_state(|s| s.hwnd_parent) {
+                if let Some(parent) = with_active_state(|s| s.hwnd_parent()) {
                     wp.hwndInsertAfter = parent;
                 }
             }
         }
         WM_PAINT => {
-            let _ = with_active_state(|state| {
+            // Snapshot colors, font, and caption under a short lock, then release before GDI calls.
+            let paint_info = with_active_state(|state| {
+                let core = state.lock_core();
+                (
+                    core.header.bg_color1,
+                    core.header.bg_color2,
+                    core.header.bg_textcolor,
+                    core.caption.clone(),
+                    state.bg_font.clone(),
+                )
+            });
+
+            if let Some((bg_color1, bg_color2, bg_textcolor, caption, bg_font)) = paint_info {
                 let mut ps: PAINTSTRUCT = zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let mut r: RECT = zeroed();
@@ -79,8 +95,8 @@ pub unsafe extern "system" fn bg_wnd_proc(
 
                 let ry = r.bottom;
                 if ry > 0 {
-                    let (r1, g1, b1) = rgb_parts(state.header.bg_color1);
-                    let (r2, g2, b2) = rgb_parts(state.header.bg_color2);
+                    let (r1, g1, b1) = rgb_parts(bg_color1);
+                    let (r2, g2, b2) = rgb_parts(bg_color2);
                     let mut strip = RECT {
                         left: r.left,
                         top: 0,
@@ -104,9 +120,8 @@ pub unsafe extern "system" fn bg_wnd_proc(
                     }
                 }
 
-                if state.header.bg_textcolor != -1 {
-                    let bg_font = state.bg_font.clone().unwrap_or_default();
-                    let lf = bg_font_to_logfontw(&bg_font);
+                if bg_textcolor != -1 {
+                    let lf = bg_font_to_logfontw(&bg_font.unwrap_or_default());
                     let new_font = CreateFontIndirectW(&lf);
                     if !new_font.is_null() {
                         let mut text_rect = RECT {
@@ -116,9 +131,9 @@ pub unsafe extern "system" fn bg_wnd_proc(
                             bottom: r.bottom,
                         };
                         SetBkMode(hdc, TRANSPARENT as i32);
-                        SetTextColor(hdc, state.header.bg_textcolor as u32);
+                        SetTextColor(hdc, bg_textcolor as u32);
                         let old_font = SelectObject(hdc, new_font as _);
-                        let cap_w = to_wide(&state.caption);
+                        let cap_w = to_wide(&caption);
                         DrawTextW(
                             hdc,
                             cap_w.as_ptr(),
@@ -132,7 +147,7 @@ pub unsafe extern "system" fn bg_wnd_proc(
                 }
 
                 EndPaint(hwnd, &ps);
-            });
+            }
             return 0;
         }
         _ => {}
@@ -143,16 +158,17 @@ pub unsafe extern "system" fn bg_wnd_proc(
 
 /// Registers the `"_Nb"` window class and creates the hidden background gradient window
 /// if `header.bg_color1 != -1`. Returns `false` if class registration failed.
-pub fn create_bg_window(state: &mut StubState) -> bool {
-    if !state.header.has_bg_gradient() {
+pub fn create_bg_window(state: &StubState) -> bool {
+    if !state.lock_core().header.has_bg_gradient() {
         return true;
     }
     let class_name = to_wide("_Nb");
+    let hicon = state.hicon();
     unsafe {
         let mut wc: WNDCLASSW = zeroed();
         wc.lpfnWndProc = Some(bg_wnd_proc);
         wc.hInstance = state.hinstance;
-        wc.hIcon = state.hicon;
+        wc.hIcon = hicon;
         wc.lpszClassName = class_name.as_ptr();
         if RegisterClassW(&wc) == 0 {
             return false;
@@ -161,7 +177,7 @@ pub fn create_bg_window(state: &mut StubState) -> bool {
         let mut vp: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut vp as *mut RECT as *mut _, 0);
 
-        state.hwnd_bg = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             null(),
@@ -175,6 +191,7 @@ pub fn create_bg_window(state: &mut StubState) -> bool {
             state.hinstance,
             null(),
         );
+        state.set_hwnd_bg(hwnd);
     }
     true
 }

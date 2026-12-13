@@ -1,10 +1,14 @@
-//! Built-in NSIS NLF string identifiers (`NlfStringId`) in exact `NLFStrings[]` index order.
+//! Built-in NSIS string identifiers (`BuiltinStringId`, aliased as `NlfStringId`) in exact
+//! `NLFStrings[]` index order.
 //!
 //! Order, internal `^Name` identifiers, English defaults, and static slot flags match
 //! `ref/nsis/Source/lang.h`, `ref/nsis/Source/lang.cpp`, and `ref/nsis/Source/exehead/lang.h`
 //! from NSIS v3.12.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::lang::{NLF_STRINGS_NO_SPECIAL, NLF_STRING_COUNT, STATIC_LANG_STRING_COUNT};
@@ -46,8 +50,8 @@ impl StaticSlotScope {
 
 /// Metadata entry corresponding to `struct NLFString` in NSIS `lang.cpp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NlfStringMeta {
-    pub id: NlfStringId,
+pub struct BuiltinStringMeta {
+    pub id: BuiltinStringId,
     /// NSIS internal LangString name (e.g., `"^Branding"`, `"^NextBtn"`).
     pub lang_string_name: &'static str,
     /// Default English text from `NLFStrings[]`, or `None` for virtual strings (`^NameDA`, `^LicenseData`).
@@ -56,811 +60,157 @@ pub struct NlfStringMeta {
     pub static_scope: StaticSlotScope,
 }
 
-/// Every built-in NSIS NLF string identifier in exact `enum` / `NLFStrings[]` index order (`0..95`).
-///
-/// Serializes as the PascalCase variant name (e.g., `"BtnNext"`) for clean NLF-agnostic JSON,
-/// and also accepts NSIS internal names (e.g., `"^NextBtn"`) as serde aliases on deserialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[repr(usize)]
-pub enum NlfStringId {
-    #[serde(alias = "^Branding")]
-    Branding = 0,
-    #[serde(alias = "^SetupCaption")]
-    Caption = 1,
-    #[serde(alias = "^UninstallCaption")]
-    UninstallCaption = 2,
-    #[serde(alias = "^LicenseSubCaption")]
-    SubCaptionLicense = 3,
-    #[serde(alias = "^ComponentsSubCaption")]
-    SubCaptionOptions = 4,
-    #[serde(alias = "^DirSubCaption")]
-    SubCaptionDir = 5,
-    #[serde(alias = "^InstallingSubCaption")]
-    SubCaptionInstFiles = 6,
-    #[serde(alias = "^CompletedSubCaption")]
-    SubCaptionCompleted = 7,
-    #[serde(alias = "^UnComponentsSubCaption")]
-    UnSubCaptionOptions = 8,
-    #[serde(alias = "^UnDirSubCaption")]
-    UnSubCaptionDir = 9,
-    #[serde(alias = "^ConfirmSubCaption")]
-    UnSubCaptionConfirm = 10,
-    #[serde(alias = "^UninstallingSubCaption")]
-    UnSubCaptionInstFiles = 11,
-    #[serde(alias = "^UnCompletedSubCaption")]
-    UnSubCaptionCompleted = 12,
-    #[serde(alias = "^BackBtn")]
-    BtnBack = 13,
-    #[serde(alias = "^NextBtn")]
-    BtnNext = 14,
-    #[serde(alias = "^AgreeBtn")]
-    BtnLicense = 15,
-    #[serde(alias = "^AcceptBtn")]
-    BtnLicenseAgree = 16,
-    #[serde(alias = "^DontAcceptBtn")]
-    BtnLicenseDisagree = 17,
-    #[serde(alias = "^InstallBtn")]
-    BtnInstall = 18,
-    #[serde(alias = "^UninstallBtn")]
-    BtnUninstall = 19,
-    #[serde(alias = "^CancelBtn")]
-    BtnCancel = 20,
-    #[serde(alias = "^CloseBtn")]
-    BtnClose = 21,
-    #[serde(alias = "^BrowseBtn")]
-    BtnBrowse = 22,
-    #[serde(alias = "^ShowDetailsBtn")]
-    BtnDetails = 23,
-    #[serde(alias = "^ClickNext")]
-    ClickNext = 24,
-    #[serde(alias = "^ClickInstall")]
-    ClickInstall = 25,
-    #[serde(alias = "^ClickUninstall")]
-    ClickUninstall = 26,
-    #[serde(alias = "^Name")]
-    Name = 27,
-    /// Virtual string: name with doubled ampersands (`^NameDA`). Not stored in `.nlf` files.
-    #[serde(alias = "^NameDA")]
-    NameDA = 28,
-    #[serde(alias = "^Completed")]
-    Completed = 29,
-    #[serde(alias = "^LicenseText")]
-    LicenseText = 30,
-    #[serde(alias = "^LicenseTextCB")]
-    LicenseTextFsCb = 31,
-    #[serde(alias = "^LicenseTextRB")]
-    LicenseTextFsRb = 32,
-    #[serde(alias = "^UnLicenseText")]
-    UnLicenseText = 33,
-    #[serde(alias = "^UnLicenseTextCB")]
-    UnLicenseTextFsCb = 34,
-    #[serde(alias = "^UnLicenseTextRB")]
-    UnLicenseTextFsRb = 35,
-    /// Virtual string: raw license text/RTF (`^LicenseData`, unprocessed). Not stored in `.nlf` files.
-    #[serde(alias = "^LicenseData")]
-    LicenseData = 36,
-    #[serde(alias = "^Custom")]
-    CompCustom = 37,
-    #[serde(alias = "^ComponentsText")]
-    CompText = 38,
-    #[serde(alias = "^ComponentsSubText1")]
-    CompSubText1 = 39,
-    #[serde(alias = "^ComponentsSubText2_NoInstTypes")]
-    CompSubText1NoInstTypes = 40,
-    #[serde(alias = "^ComponentsSubText2")]
-    CompSubText2 = 41,
-    #[serde(alias = "^UnComponentsText")]
-    UnCompText = 42,
-    #[serde(alias = "^UnComponentsSubText1")]
-    UnCompSubText1 = 43,
-    #[serde(alias = "^UnComponentsSubText2_NoInstTypes")]
-    UnCompSubText1NoInstTypes = 44,
-    #[serde(alias = "^UnComponentsSubText2")]
-    UnCompSubText2 = 45,
-    #[serde(alias = "^DirText")]
-    DirText = 46,
-    #[serde(alias = "^DirSubText")]
-    DirSubText = 47,
-    #[serde(alias = "^DirBrowseText")]
-    DirBrowseText = 48,
-    #[serde(alias = "^UnDirText")]
-    UnDirText = 49,
-    #[serde(alias = "^UnDirSubText")]
-    UnDirSubText = 50,
-    #[serde(alias = "^UnDirBrowseText")]
-    UnDirBrowseText = 51,
-    #[serde(alias = "^SpaceAvailable")]
-    SpaceAvail = 52,
-    #[serde(alias = "^SpaceRequired")]
-    SpaceReq = 53,
-    #[serde(alias = "^UninstallingText")]
-    UninstText = 54,
-    #[serde(alias = "^UninstallingSubText")]
-    UninstSubText = 55,
-    #[serde(alias = "^FileError")]
-    FileError = 56,
-    #[serde(alias = "^FileError_NoIgnore")]
-    FileErrorNoIgnore = 57,
-    #[serde(alias = "^CantWrite")]
-    CantWrite = 58,
-    #[serde(alias = "^CopyFailed")]
-    CopyFailed = 59,
-    #[serde(alias = "^CopyTo")]
-    CopyTo = 60,
-    #[serde(alias = "^Registering")]
-    Registering = 61,
-    #[serde(alias = "^Unregistering")]
-    Unregistering = 62,
-    #[serde(alias = "^SymbolNotFound")]
-    SymbolNotFound = 63,
-    #[serde(alias = "^CouldNotLoad")]
-    CouldNotLoad = 64,
-    #[serde(alias = "^CreateFolder")]
-    CreateDir = 65,
-    #[serde(alias = "^CreateShortcut")]
-    CreateShortcut = 66,
-    #[serde(alias = "^CreatedUninstaller")]
-    CreatedUninst = 67,
-    #[serde(alias = "^Delete")]
-    DelFile = 68,
-    #[serde(alias = "^DeleteOnReboot")]
-    DelOnReboot = 69,
-    #[serde(alias = "^ErrorCreatingShortcut")]
-    ErrCreatingShortcut = 70,
-    #[serde(alias = "^ErrorCreating")]
-    ErrCreating = 71,
-    #[serde(alias = "^ErrorDecompressing")]
-    ErrDecompressing = 72,
-    #[serde(alias = "^ErrorRegistering")]
-    ErrRegDll = 73,
-    #[serde(alias = "^ExecShell")]
-    ExecShell = 74,
-    #[serde(alias = "^Exec")]
-    Exec = 75,
-    #[serde(alias = "^Extract")]
-    Extract = 76,
-    #[serde(alias = "^ErrorWriting")]
-    ErrWriting = 77,
-    #[serde(alias = "^InvalidOpcode")]
-    InstCorrupted = 78,
-    #[serde(alias = "^NoOLE")]
-    NoOle = 79,
-    #[serde(alias = "^OutputFolder")]
-    OutputDir = 80,
-    #[serde(alias = "^RemoveFolder")]
-    RemoveDir = 81,
-    #[serde(alias = "^RenameOnReboot")]
-    RenameOnReboot = 82,
-    #[serde(alias = "^Rename")]
-    Rename = 83,
-    #[serde(alias = "^Skipped")]
-    Skipped = 84,
-    #[serde(alias = "^CopyDetails")]
-    CopyDetails = 85,
-    #[serde(alias = "^LogInstall")]
-    LogInstallProcess = 86,
-    #[serde(alias = "^Byte")]
-    Byte = 87,
-    #[serde(alias = "^Kilo")]
-    Kilo = 88,
-    #[serde(alias = "^Mega")]
-    Mega = 89,
-    #[serde(alias = "^Giga")]
-    Giga = 90,
-    // Special entries (index >= NLF_STRINGS_NO_SPECIAL = 91)
-    #[serde(alias = "^Font")]
-    Font = 91,
-    #[serde(alias = "^FontSize")]
-    FontSize = 92,
-    #[serde(alias = "^RTL")]
-    Rtl = 93,
-    #[serde(alias = "^Language")]
-    Language = 94,
+/// Compatibility alias for [`BuiltinStringMeta`].
+pub type NlfStringMeta = BuiltinStringMeta;
+
+macro_rules! define_builtin_strings {
+    (
+        $(
+            $(#[$meta:meta])*
+            $variant:ident = $idx:expr => ($name:literal, $default:expr, $scope:ident)
+        ),* $(,)?
+    ) => {
+        /// Every built-in NSIS string identifier in exact `NLFStrings[]` index order (`0..95`).
+        ///
+        /// Serializes as the PascalCase variant name (e.g., `"BtnNext"`) for clean NLF-agnostic
+        /// JSON, and also accepts NSIS internal names (e.g., `"^NextBtn"`) as serde aliases on
+        /// deserialization.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[repr(usize)]
+        pub enum BuiltinStringId {
+            $(
+                $(#[$meta])*
+                #[serde(alias = $name)]
+                $variant = $idx,
+            )*
+        }
+
+        /// Complete metadata table matching `NLFStrings[NLF_STRINGS]` in `ref/nsis/Source/lang.cpp`.
+        pub const BUILTIN_STRING_TABLE: [BuiltinStringMeta; NLF_STRING_COUNT] = [
+            $(
+                BuiltinStringMeta {
+                    id: BuiltinStringId::$variant,
+                    lang_string_name: $name,
+                    default_english: $default,
+                    static_scope: StaticSlotScope::$scope,
+                },
+            )*
+        ];
+    };
 }
 
-/// Complete metadata table matching `NLFStrings[NLF_STRINGS]` in `ref/nsis/Source/lang.cpp`.
-pub const NLF_STRING_TABLE: [NlfStringMeta; NLF_STRING_COUNT] = [
-    NlfStringMeta {
-        id: NlfStringId::Branding,
-        lang_string_name: "^Branding",
-        default_english: Some("Nullsoft Install System %s"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Caption,
-        lang_string_name: "^SetupCaption",
-        default_english: Some("$(^Name) Setup"),
-        static_scope: StaticSlotScope::Install,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UninstallCaption,
-        lang_string_name: "^UninstallCaption",
-        default_english: Some("$(^Name) Uninstall"),
-        static_scope: StaticSlotScope::Uninstall,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SubCaptionLicense,
-        lang_string_name: "^LicenseSubCaption",
-        default_english: Some(": License Agreement"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SubCaptionOptions,
-        lang_string_name: "^ComponentsSubCaption",
-        default_english: Some(": Installation Options"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SubCaptionDir,
-        lang_string_name: "^DirSubCaption",
-        default_english: Some(": Installation Folder"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SubCaptionInstFiles,
-        lang_string_name: "^InstallingSubCaption",
-        default_english: Some(": Installing"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SubCaptionCompleted,
-        lang_string_name: "^CompletedSubCaption",
-        default_english: Some(": Completed"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnSubCaptionOptions,
-        lang_string_name: "^UnComponentsSubCaption",
-        default_english: Some(": Uninstallation Options"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnSubCaptionDir,
-        lang_string_name: "^UnDirSubCaption",
-        default_english: Some(": Uninstallation Folder"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnSubCaptionConfirm,
-        lang_string_name: "^ConfirmSubCaption",
-        default_english: Some(": Confirmation"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnSubCaptionInstFiles,
-        lang_string_name: "^UninstallingSubCaption",
-        default_english: Some(": Uninstalling"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnSubCaptionCompleted,
-        lang_string_name: "^UnCompletedSubCaption",
-        default_english: Some(": Completed"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnBack,
-        lang_string_name: "^BackBtn",
-        default_english: Some("< &Back"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnNext,
-        lang_string_name: "^NextBtn",
-        default_english: Some("&Next >"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnLicense,
-        lang_string_name: "^AgreeBtn",
-        default_english: Some("I &Agree"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnLicenseAgree,
-        lang_string_name: "^AcceptBtn",
-        default_english: Some("I &accept the terms of the License Agreement"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnLicenseDisagree,
-        lang_string_name: "^DontAcceptBtn",
-        default_english: Some("I &do not accept the terms of the License Agreement"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnInstall,
-        lang_string_name: "^InstallBtn",
-        default_english: Some("&Install"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnUninstall,
-        lang_string_name: "^UninstallBtn",
-        default_english: Some("&Uninstall"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnCancel,
-        lang_string_name: "^CancelBtn",
-        default_english: Some("Cancel"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnClose,
-        lang_string_name: "^CloseBtn",
-        default_english: Some("&Close"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnBrowse,
-        lang_string_name: "^BrowseBtn",
-        default_english: Some("B&rowse..."),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::BtnDetails,
-        lang_string_name: "^ShowDetailsBtn",
-        default_english: Some("Show &details"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ClickNext,
-        lang_string_name: "^ClickNext",
-        default_english: Some("Click Next to continue."),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ClickInstall,
-        lang_string_name: "^ClickInstall",
-        default_english: Some("Click Install to start the installation."),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ClickUninstall,
-        lang_string_name: "^ClickUninstall",
-        default_english: Some("Click Uninstall to start the uninstallation."),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Name,
-        lang_string_name: "^Name",
-        default_english: Some("Name"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::NameDA,
-        lang_string_name: "^NameDA",
-        default_english: None,
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Completed,
-        lang_string_name: "^Completed",
-        default_english: Some("Completed"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::LicenseText,
-        lang_string_name: "^LicenseText",
-        default_english: Some(
-            "Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, click I Agree.",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::LicenseTextFsCb,
-        lang_string_name: "^LicenseTextCB",
-        default_english: Some(
-            "Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, click the check box below. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::LicenseTextFsRb,
-        lang_string_name: "^LicenseTextRB",
-        default_english: Some(
-            "Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, select the first option below. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnLicenseText,
-        lang_string_name: "^UnLicenseText",
-        default_english: Some(
-            "Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, click I Agree.",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnLicenseTextFsCb,
-        lang_string_name: "^UnLicenseTextCB",
-        default_english: Some(
-            "Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, click the check box below. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnLicenseTextFsRb,
-        lang_string_name: "^UnLicenseTextRB",
-        default_english: Some(
-            "Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, select the first option below. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::LicenseData,
-        lang_string_name: "^LicenseData",
-        default_english: None,
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CompCustom,
-        lang_string_name: "^Custom",
-        default_english: Some("Custom"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CompText,
-        lang_string_name: "^ComponentsText",
-        default_english: Some(
-            "Check the components you want to install and uncheck the components you don't want to install. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CompSubText1,
-        lang_string_name: "^ComponentsSubText1",
-        default_english: Some("Select the type of install:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CompSubText1NoInstTypes,
-        lang_string_name: "^ComponentsSubText2_NoInstTypes",
-        default_english: Some("Select components to install:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CompSubText2,
-        lang_string_name: "^ComponentsSubText2",
-        default_english: Some("Or, select the optional components you wish to install:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnCompText,
-        lang_string_name: "^UnComponentsText",
-        default_english: Some(
-            "Check the components you want to uninstall and uncheck the components you don't want to uninstall. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnCompSubText1,
-        lang_string_name: "^UnComponentsSubText1",
-        default_english: Some("Select the type of uninstall:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnCompSubText1NoInstTypes,
-        lang_string_name: "^UnComponentsSubText2_NoInstTypes",
-        default_english: Some("Select components to uninstall:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnCompSubText2,
-        lang_string_name: "^UnComponentsSubText2",
-        default_english: Some("Or, select the optional components you wish to uninstall:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::DirText,
-        lang_string_name: "^DirText",
-        default_english: Some(
-            "Setup will install $(^NameDA) in the following folder. To install in a different folder, click Browse and select another folder. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::DirSubText,
-        lang_string_name: "^DirSubText",
-        default_english: Some("Destination Folder"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::DirBrowseText,
-        lang_string_name: "^DirBrowseText",
-        default_english: Some("Select the folder to install $(^NameDA) in:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnDirText,
-        lang_string_name: "^UnDirText",
-        default_english: Some(
-            "Setup will uninstall $(^NameDA) from the following folder. To uninstall from a different folder, click Browse and select another folder. $_CLICK",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnDirSubText,
-        lang_string_name: "^UnDirSubText",
-        default_english: Some(""),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UnDirBrowseText,
-        lang_string_name: "^UnDirBrowseText",
-        default_english: Some("Select the folder to uninstall $(^NameDA) from:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SpaceAvail,
-        lang_string_name: "^SpaceAvailable",
-        default_english: Some("Space available: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SpaceReq,
-        lang_string_name: "^SpaceRequired",
-        default_english: Some("Space required: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UninstText,
-        lang_string_name: "^UninstallingText",
-        default_english: Some("This wizard will uninstall $(^NameDA) from your computer. $_CLICK"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::UninstSubText,
-        lang_string_name: "^UninstallingSubText",
-        default_english: Some("Uninstalling from:"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::FileError,
-        lang_string_name: "^FileError",
-        default_english: Some(
-            "Error opening file for writing: \r\n\r\n$0\r\n\r\nClick Abort to stop the installation,\r\nRetry to try again, or\r\nIgnore to skip this file.",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::FileErrorNoIgnore,
-        lang_string_name: "^FileError_NoIgnore",
-        default_english: Some(
-            "Error opening file for writing: \r\n\r\n$0\r\n\r\nClick Retry to try again, or\r\nCancel to stop the installation.",
-        ),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CantWrite,
-        lang_string_name: "^CantWrite",
-        default_english: Some("Can't write: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CopyFailed,
-        lang_string_name: "^CopyFailed",
-        default_english: Some("Copy failed"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CopyTo,
-        lang_string_name: "^CopyTo",
-        default_english: Some("Copy to "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Registering,
-        lang_string_name: "^Registering",
-        default_english: Some("Registering: "),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Unregistering,
-        lang_string_name: "^Unregistering",
-        default_english: Some("Unregistering: "),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::SymbolNotFound,
-        lang_string_name: "^SymbolNotFound",
-        default_english: Some("Could not find symbol: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CouldNotLoad,
-        lang_string_name: "^CouldNotLoad",
-        default_english: Some("Could not load: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CreateDir,
-        lang_string_name: "^CreateFolder",
-        default_english: Some("Create folder: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CreateShortcut,
-        lang_string_name: "^CreateShortcut",
-        default_english: Some("Create shortcut: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CreatedUninst,
-        lang_string_name: "^CreatedUninstaller",
-        default_english: Some("Created uninstaller: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::DelFile,
-        lang_string_name: "^Delete",
-        default_english: Some("Delete file: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::DelOnReboot,
-        lang_string_name: "^DeleteOnReboot",
-        default_english: Some("Delete on reboot: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ErrCreatingShortcut,
-        lang_string_name: "^ErrorCreatingShortcut",
-        default_english: Some("Error creating shortcut: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ErrCreating,
-        lang_string_name: "^ErrorCreating",
-        default_english: Some("Error creating: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ErrDecompressing,
-        lang_string_name: "^ErrorDecompressing",
-        default_english: Some("Error decompressing data! Corrupted installer?"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ErrRegDll,
-        lang_string_name: "^ErrorRegistering",
-        default_english: Some("Error registering DLL"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ExecShell,
-        lang_string_name: "^ExecShell",
-        default_english: Some("ExecShell: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Exec,
-        lang_string_name: "^Exec",
-        default_english: Some("Execute: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Extract,
-        lang_string_name: "^Extract",
-        default_english: Some("Extract: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::ErrWriting,
-        lang_string_name: "^ErrorWriting",
-        default_english: Some("Extract: error writing to file "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::InstCorrupted,
-        lang_string_name: "^InvalidOpcode",
-        default_english: Some("Installer corrupted: invalid opcode"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::NoOle,
-        lang_string_name: "^NoOLE",
-        default_english: Some("No OLE for: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::OutputDir,
-        lang_string_name: "^OutputFolder",
-        default_english: Some("Output folder: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::RemoveDir,
-        lang_string_name: "^RemoveFolder",
-        default_english: Some("Remove folder: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::RenameOnReboot,
-        lang_string_name: "^RenameOnReboot",
-        default_english: Some("Rename on reboot: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Rename,
-        lang_string_name: "^Rename",
-        default_english: Some("Rename: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Skipped,
-        lang_string_name: "^Skipped",
-        default_english: Some("Skipped: "),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::CopyDetails,
-        lang_string_name: "^CopyDetails",
-        default_english: Some("Copy Details To Clipboard"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::LogInstallProcess,
-        lang_string_name: "^LogInstall",
-        default_english: Some("Log install process"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Byte,
-        lang_string_name: "^Byte",
-        default_english: Some("B"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Kilo,
-        lang_string_name: "^Kilo",
-        default_english: Some(" K"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Mega,
-        lang_string_name: "^Mega",
-        default_english: Some(" M"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Giga,
-        lang_string_name: "^Giga",
-        default_english: Some(" G"),
-        static_scope: StaticSlotScope::Both,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Font,
-        lang_string_name: "^Font",
-        default_english: Some("MS Shell Dlg"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::FontSize,
-        lang_string_name: "^FontSize",
-        default_english: Some("8"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Rtl,
-        lang_string_name: "^RTL",
-        default_english: Some("0"),
-        static_scope: StaticSlotScope::None,
-    },
-    NlfStringMeta {
-        id: NlfStringId::Language,
-        lang_string_name: "^Language",
-        default_english: Some("English"),
-        static_scope: StaticSlotScope::None,
-    },
-];
+define_builtin_strings! {
+    Branding = 0 => ("^Branding", Some("Nullsoft Install System %s"), Both),
+    Caption = 1 => ("^SetupCaption", Some("$(^Name) Setup"), Install),
+    UninstallCaption = 2 => ("^UninstallCaption", Some("$(^Name) Uninstall"), Uninstall),
+    SubCaptionLicense = 3 => ("^LicenseSubCaption", Some(": License Agreement"), None),
+    SubCaptionOptions = 4 => ("^ComponentsSubCaption", Some(": Installation Options"), None),
+    SubCaptionDir = 5 => ("^DirSubCaption", Some(": Installation Folder"), None),
+    SubCaptionInstFiles = 6 => ("^InstallingSubCaption", Some(": Installing"), None),
+    SubCaptionCompleted = 7 => ("^CompletedSubCaption", Some(": Completed"), None),
+    UnSubCaptionOptions = 8 => ("^UnComponentsSubCaption", Some(": Uninstallation Options"), None),
+    UnSubCaptionDir = 9 => ("^UnDirSubCaption", Some(": Uninstallation Folder"), None),
+    UnSubCaptionConfirm = 10 => ("^ConfirmSubCaption", Some(": Confirmation"), None),
+    UnSubCaptionInstFiles = 11 => ("^UninstallingSubCaption", Some(": Uninstalling"), None),
+    UnSubCaptionCompleted = 12 => ("^UnCompletedSubCaption", Some(": Completed"), None),
+    BtnBack = 13 => ("^BackBtn", Some("< &Back"), None),
+    BtnNext = 14 => ("^NextBtn", Some("&Next >"), None),
+    BtnLicense = 15 => ("^AgreeBtn", Some("I &Agree"), None),
+    BtnLicenseAgree = 16 => ("^AcceptBtn", Some("I &accept the terms of the License Agreement"), None),
+    BtnLicenseDisagree = 17 => ("^DontAcceptBtn", Some("I &do not accept the terms of the License Agreement"), None),
+    BtnInstall = 18 => ("^InstallBtn", Some("&Install"), None),
+    BtnUninstall = 19 => ("^UninstallBtn", Some("&Uninstall"), None),
+    BtnCancel = 20 => ("^CancelBtn", Some("Cancel"), None),
+    BtnClose = 21 => ("^CloseBtn", Some("&Close"), None),
+    BtnBrowse = 22 => ("^BrowseBtn", Some("B&rowse..."), None),
+    BtnDetails = 23 => ("^ShowDetailsBtn", Some("Show &details"), None),
+    ClickNext = 24 => ("^ClickNext", Some("Click Next to continue."), None),
+    ClickInstall = 25 => ("^ClickInstall", Some("Click Install to start the installation."), None),
+    ClickUninstall = 26 => ("^ClickUninstall", Some("Click Uninstall to start the uninstallation."), None),
+    Name = 27 => ("^Name", Some("Name"), Both),
+    /// Virtual string: name with doubled ampersands (`^NameDA`). Not stored in `.nlf` files.
+    NameDA = 28 => ("^NameDA", Option::None, None),
+    Completed = 29 => ("^Completed", Some("Completed"), None),
+    LicenseText = 30 => ("^LicenseText", Some("Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, click I Agree."), None),
+    LicenseTextFsCb = 31 => ("^LicenseTextCB", Some("Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, click the check box below. $_CLICK"), None),
+    LicenseTextFsRb = 32 => ("^LicenseTextRB", Some("Please review the license agreement before installing $(^NameDA). If you accept all terms of the agreement, select the first option below. $_CLICK"), None),
+    UnLicenseText = 33 => ("^UnLicenseText", Some("Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, click I Agree."), None),
+    UnLicenseTextFsCb = 34 => ("^UnLicenseTextCB", Some("Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, click the check box below. $_CLICK"), None),
+    UnLicenseTextFsRb = 35 => ("^UnLicenseTextRB", Some("Please review the license agreement before uninstalling $(^NameDA). If you accept all terms of the agreement, select the first option below. $_CLICK"), None),
+    /// Virtual string: raw license text/RTF (`^LicenseData`, unprocessed). Not stored in `.nlf` files.
+    LicenseData = 36 => ("^LicenseData", Option::None, None),
+    CompCustom = 37 => ("^Custom", Some("Custom"), None),
+    CompText = 38 => ("^ComponentsText", Some("Check the components you want to install and uncheck the components you don't want to install. $_CLICK"), None),
+    CompSubText1 = 39 => ("^ComponentsSubText1", Some("Select the type of install:"), None),
+    CompSubText1NoInstTypes = 40 => ("^ComponentsSubText2_NoInstTypes", Some("Select components to install:"), None),
+    CompSubText2 = 41 => ("^ComponentsSubText2", Some("Or, select the optional components you wish to install:"), None),
+    UnCompText = 42 => ("^UnComponentsText", Some("Check the components you want to uninstall and uncheck the components you don't want to uninstall. $_CLICK"), None),
+    UnCompSubText1 = 43 => ("^UnComponentsSubText1", Some("Select the type of uninstall:"), None),
+    UnCompSubText1NoInstTypes = 44 => ("^UnComponentsSubText2_NoInstTypes", Some("Select components to uninstall:"), None),
+    UnCompSubText2 = 45 => ("^UnComponentsSubText2", Some("Or, select the optional components you wish to uninstall:"), None),
+    DirText = 46 => ("^DirText", Some("Setup will install $(^NameDA) in the following folder. To install in a different folder, click Browse and select another folder. $_CLICK"), None),
+    DirSubText = 47 => ("^DirSubText", Some("Destination Folder"), None),
+    DirBrowseText = 48 => ("^DirBrowseText", Some("Select the folder to install $(^NameDA) in:"), None),
+    UnDirText = 49 => ("^UnDirText", Some("Setup will uninstall $(^NameDA) from the following folder. To uninstall from a different folder, click Browse and select another folder. $_CLICK"), None),
+    UnDirSubText = 50 => ("^UnDirSubText", Some(""), None),
+    UnDirBrowseText = 51 => ("^UnDirBrowseText", Some("Select the folder to uninstall $(^NameDA) from:"), None),
+    SpaceAvail = 52 => ("^SpaceAvailable", Some("Space available: "), Both),
+    SpaceReq = 53 => ("^SpaceRequired", Some("Space required: "), Both),
+    UninstText = 54 => ("^UninstallingText", Some("This wizard will uninstall $(^NameDA) from your computer. $_CLICK"), None),
+    UninstSubText = 55 => ("^UninstallingSubText", Some("Uninstalling from:"), None),
+    FileError = 56 => ("^FileError", Some("Error opening file for writing: \r\n\r\n$0\r\n\r\nClick Abort to stop the installation,\r\nRetry to try again, or\r\nIgnore to skip this file."), None),
+    FileErrorNoIgnore = 57 => ("^FileError_NoIgnore", Some("Error opening file for writing: \r\n\r\n$0\r\n\r\nClick Retry to try again, or\r\nCancel to stop the installation."), None),
+    CantWrite = 58 => ("^CantWrite", Some("Can't write: "), Both),
+    CopyFailed = 59 => ("^CopyFailed", Some("Copy failed"), Both),
+    CopyTo = 60 => ("^CopyTo", Some("Copy to "), Both),
+    Registering = 61 => ("^Registering", Some("Registering: "), None),
+    Unregistering = 62 => ("^Unregistering", Some("Unregistering: "), None),
+    SymbolNotFound = 63 => ("^SymbolNotFound", Some("Could not find symbol: "), Both),
+    CouldNotLoad = 64 => ("^CouldNotLoad", Some("Could not load: "), Both),
+    CreateDir = 65 => ("^CreateFolder", Some("Create folder: "), Both),
+    CreateShortcut = 66 => ("^CreateShortcut", Some("Create shortcut: "), Both),
+    CreatedUninst = 67 => ("^CreatedUninstaller", Some("Created uninstaller: "), Both),
+    DelFile = 68 => ("^Delete", Some("Delete file: "), Both),
+    DelOnReboot = 69 => ("^DeleteOnReboot", Some("Delete on reboot: "), Both),
+    ErrCreatingShortcut = 70 => ("^ErrorCreatingShortcut", Some("Error creating shortcut: "), Both),
+    ErrCreating = 71 => ("^ErrorCreating", Some("Error creating: "), Both),
+    ErrDecompressing = 72 => ("^ErrorDecompressing", Some("Error decompressing data! Corrupted installer?"), Both),
+    ErrRegDll = 73 => ("^ErrorRegistering", Some("Error registering DLL"), Both),
+    ExecShell = 74 => ("^ExecShell", Some("ExecShell: "), Both),
+    Exec = 75 => ("^Exec", Some("Execute: "), Both),
+    Extract = 76 => ("^Extract", Some("Extract: "), Both),
+    ErrWriting = 77 => ("^ErrorWriting", Some("Extract: error writing to file "), Both),
+    InstCorrupted = 78 => ("^InvalidOpcode", Some("Installer corrupted: invalid opcode"), Both),
+    NoOle = 79 => ("^NoOLE", Some("No OLE for: "), Both),
+    OutputDir = 80 => ("^OutputFolder", Some("Output folder: "), Both),
+    RemoveDir = 81 => ("^RemoveFolder", Some("Remove folder: "), Both),
+    RenameOnReboot = 82 => ("^RenameOnReboot", Some("Rename on reboot: "), Both),
+    Rename = 83 => ("^Rename", Some("Rename: "), Both),
+    Skipped = 84 => ("^Skipped", Some("Skipped: "), Both),
+    CopyDetails = 85 => ("^CopyDetails", Some("Copy Details To Clipboard"), Both),
+    LogInstallProcess = 86 => ("^LogInstall", Some("Log install process"), Both),
+    Byte = 87 => ("^Byte", Some("B"), Both),
+    Kilo = 88 => ("^Kilo", Some(" K"), Both),
+    Mega = 89 => ("^Mega", Some(" M"), Both),
+    Giga = 90 => ("^Giga", Some(" G"), Both),
+    // Special entries (index >= NLF_STRINGS_NO_SPECIAL = 91)
+    Font = 91 => ("^Font", Some("MS Shell Dlg"), None),
+    FontSize = 92 => ("^FontSize", Some("8"), None),
+    Rtl = 93 => ("^RTL", Some("0"), None),
+    Language = 94 => ("^Language", Some("English"), None),
+}
 
-impl NlfStringId {
-    /// Total number of `NlfStringId` variants (`NLF_STRINGS = 95`).
+/// Compatibility alias for [`BuiltinStringId`].
+pub type NlfStringId = BuiltinStringId;
+
+/// Compatibility alias for [`BUILTIN_STRING_TABLE`].
+pub const NLF_STRING_TABLE: [BuiltinStringMeta; NLF_STRING_COUNT] = BUILTIN_STRING_TABLE;
+
+impl BuiltinStringId {
+    /// Total number of `BuiltinStringId` variants (`NLF_STRINGS = 95`).
     pub const COUNT: usize = NLF_STRING_COUNT;
 
-    /// Number of non-special `NlfStringId` variants (`NLF_STRINGS_NO_SPECIAL = 91`).
+    /// Number of non-special `BuiltinStringId` variants (`NLF_STRINGS_NO_SPECIAL = 91`).
     pub const NO_SPECIAL_COUNT: usize = NLF_STRINGS_NO_SPECIAL;
 
     /// Number of string lines stored in an `.nlf` v6 file (`91 - 2 virtual = 89`).
@@ -875,11 +225,11 @@ impl NlfStringId {
         self as usize
     }
 
-    /// Convert a zero-based `NLFStrings[]` index back into `NlfStringId`.
+    /// Convert a zero-based `NLFStrings[]` index back into `BuiltinStringId`.
     #[inline]
     pub const fn from_index(index: usize) -> Option<Self> {
-        if index < NLF_STRING_TABLE.len() {
-            Some(NLF_STRING_TABLE[index].id)
+        if index < BUILTIN_STRING_TABLE.len() {
+            Some(BUILTIN_STRING_TABLE[index].id)
         } else {
             None
         }
@@ -887,8 +237,8 @@ impl NlfStringId {
 
     /// Returns the full metadata record for this ID.
     #[inline]
-    pub const fn meta(self) -> &'static NlfStringMeta {
-        &NLF_STRING_TABLE[self as usize]
+    pub const fn meta(self) -> &'static BuiltinStringMeta {
+        &BUILTIN_STRING_TABLE[self as usize]
     }
 
     /// Returns the NSIS internal LangString name (e.g., `"^Branding"`, `"^NextBtn"`).
@@ -931,33 +281,47 @@ impl NlfStringId {
     /// Matches NSIS `lang.cpp`: `^LicenseData` is virtual and not processed.
     #[inline]
     pub const fn is_processed(self) -> bool {
-        !matches!(self, NlfStringId::LicenseData)
+        !matches!(self, BuiltinStringId::LicenseData)
     }
 
-    /// Look up an `NlfStringId` by its NSIS internal LangString name (case-insensitive, e.g. `"^NextBtn"`).
+    /// O(1) case-insensitive lookup of a `BuiltinStringId` by its NSIS internal LangString name
+    /// (e.g. `"^NextBtn"`).
     pub fn from_lang_string_name(name: &str) -> Option<Self> {
-        NLF_STRING_TABLE
-            .iter()
-            .find(|m| m.lang_string_name.eq_ignore_ascii_case(name))
-            .map(|m| m.id)
+        static BY_LOWER_NAME: OnceLock<HashMap<String, BuiltinStringId>> = OnceLock::new();
+        // All built-in internal names start with '^' and are <= 33 ASCII bytes.
+        if !name.starts_with('^') || name.len() > 48 {
+            return None;
+        }
+        let map = BY_LOWER_NAME.get_or_init(|| {
+            BUILTIN_STRING_TABLE
+                .iter()
+                .map(|m| (m.lang_string_name.to_ascii_lowercase(), m.id))
+                .collect()
+        });
+        let mut buf = [0u8; 48];
+        for (dst, &src) in buf.iter_mut().zip(name.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let key = std::str::from_utf8(&buf[..name.len()]).ok()?;
+        map.get(key).copied()
     }
 
-    /// Iterator over all 95 `NlfStringId` variants in exact `NLFStrings[]` index order.
-    pub fn all() -> impl ExactSizeIterator<Item = NlfStringId> {
-        NLF_STRING_TABLE.iter().map(|m| m.id)
+    /// Iterator over all 95 `BuiltinStringId` variants in exact `NLFStrings[]` index order.
+    pub fn all() -> impl ExactSizeIterator<Item = BuiltinStringId> {
+        BUILTIN_STRING_TABLE.iter().map(|m| m.id)
     }
 
     /// Iterator over the 89 non-virtual, non-special entries stored in `.nlf` v6 files in exact line order.
-    pub fn file_entries() -> impl Iterator<Item = NlfStringId> {
-        NLF_STRING_TABLE
+    pub fn file_entries() -> impl Iterator<Item = BuiltinStringId> {
+        BUILTIN_STRING_TABLE
             .iter()
             .filter(|m| m.id.is_file_entry())
             .map(|m| m.id)
     }
 
-    /// Iterator over the 36 static `NlfStringId`s pre-allocated in `mode` in exact slot order (`0..36`).
-    pub fn static_ids(mode: TableMode) -> impl Iterator<Item = NlfStringId> {
-        NLF_STRING_TABLE
+    /// Iterator over the 36 static `BuiltinStringId`s pre-allocated in `mode` in exact slot order (`0..36`).
+    pub fn static_ids(mode: TableMode) -> impl Iterator<Item = BuiltinStringId> {
+        BUILTIN_STRING_TABLE
             .iter()
             .filter(move |m| m.static_scope.is_static_in(mode))
             .map(|m| m.id)
@@ -974,7 +338,7 @@ impl NlfStringId {
     }
 }
 
-impl fmt::Display for NlfStringId {
+impl fmt::Display for BuiltinStringId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.lang_string_name())
     }

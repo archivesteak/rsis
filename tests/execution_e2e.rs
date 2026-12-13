@@ -9,15 +9,20 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use rsis::compress::CompressionMethod;
+use rsis::format::Opcode;
+use rsis::ir::FrontendOptions;
+use rsis::pe::{Machine, PeFile, PeFormat};
 use common::{
-    compile_nsi_str_with_rsis, resolve_shortcut, run_installer_silent, run_uninstaller_silent,
-    sha256_bytes, sha256_file, HkcuTestKeyGuard, ParsedInstaller,
+    assert_no_crt_dll_imports, compile_nsi_str_with_options, compile_nsi_str_with_rsis,
+    resolve_shortcut, run_installer_raw_args, run_installer_silent, run_uninstaller_silent,
+    sha256_bytes, sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
 };
 use tempfile::TempDir;
 use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
@@ -822,4 +827,614 @@ SectionEnd
         Some("RSIS_PLUGIN_OK"),
         "nsExec::ExecToStack stdout mismatch:\n{raw}"
     );
+}
+
+#[test]
+fn all_stubs_have_zero_crt_imports_and_distinct_slim_codecs() {
+    let dir = stub_dir();
+    let expected_exes = [
+        "zlib-x86-unicode.exe",
+        "bzip2-x86-unicode.exe",
+        "lzma-x86-unicode.exe",
+        "zlib_solid-x86-unicode.exe",
+        "bzip2_solid-x86-unicode.exe",
+        "lzma_solid-x86-unicode.exe",
+        "zlib-x86-ansi.exe",
+        "bzip2-x86-ansi.exe",
+        "lzma-x86-ansi.exe",
+        "zlib_solid-x86-ansi.exe",
+        "bzip2_solid-x86-ansi.exe",
+        "lzma_solid-x86-ansi.exe",
+        "stub-x86-unicode.exe",
+        "zlib-amd64-unicode.exe",
+        "bzip2-amd64-unicode.exe",
+        "lzma-amd64-unicode.exe",
+        "zlib_solid-amd64-unicode.exe",
+        "bzip2_solid-amd64-unicode.exe",
+        "lzma_solid-amd64-unicode.exe",
+        "stub-amd64-unicode.exe",
+    ];
+
+    assert!(
+        dir.join("uninst.ico").is_file(),
+        "expected uninst.ico in '{}'",
+        dir.display()
+    );
+
+    // Ensure ZERO stale fat `rsis-stub-*.exe` binaries remain and every `.exe` has zero CRT DLL imports.
+    let mut found_exes = BTreeSet::new();
+    for entry in fs::read_dir(&dir).expect("read target/stubs") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("rsis-stub-"),
+                "stale legacy stub '{}' should have been removed",
+                path.display()
+            );
+            assert_no_crt_dll_imports(&path);
+
+            let bytes = fs::read(&path).expect("read stub bytes");
+            let pe = PeFile::parse(&bytes)
+                .unwrap_or_else(|e| panic!("failed to parse stub PE '{name}': {e}"));
+            if name.contains("amd64") {
+                assert_eq!(pe.machine(), Machine::Amd64, "{name} should be AMD64 PE32+");
+                assert_eq!(pe.format(), PeFormat::Pe32Plus);
+            } else {
+                assert_eq!(pe.machine(), Machine::I386, "{name} should be i386 PE32");
+                assert_eq!(pe.format(), PeFormat::Pe32);
+            }
+            found_exes.insert(name);
+        }
+    }
+
+    for expected in expected_exes {
+        assert!(
+            found_exes.contains(expected),
+            "missing expected stub '{expected}' in '{}' (found: {found_exes:?})",
+            dir.display()
+        );
+    }
+
+    // Verify single-codec stubs are distinct binaries AND slimmer than the universal all-codecs stub.
+    let check_triplet = |zlib_name: &str, bzip2_name: &str, lzma_name: &str, universal_name: &str| {
+        let p_z = dir.join(zlib_name);
+        let p_b = dir.join(bzip2_name);
+        let p_l = dir.join(lzma_name);
+        let p_u = dir.join(universal_name);
+
+        let h_z = sha256_file(&p_z);
+        let h_b = sha256_file(&p_b);
+        let h_l = sha256_file(&p_l);
+        assert_ne!(h_z, h_b, "{zlib_name} and {bzip2_name} must be distinct binaries");
+        assert_ne!(h_z, h_l, "{zlib_name} and {lzma_name} must be distinct binaries");
+        assert_ne!(h_b, h_l, "{bzip2_name} and {lzma_name} must be distinct binaries");
+
+        let u_len = fs::metadata(&p_u).unwrap().len();
+        for (name, p) in [(zlib_name, &p_z), (bzip2_name, &p_b), (lzma_name, &p_l)] {
+            let len = fs::metadata(p).unwrap().len();
+            assert!(
+                len < u_len,
+                "single-codec slim stub {name} ({len} B) should be smaller than universal {universal_name} ({u_len} B)"
+            );
+        }
+    };
+
+    check_triplet(
+        "zlib-x86-unicode.exe",
+        "bzip2-x86-unicode.exe",
+        "lzma-x86-unicode.exe",
+        "stub-x86-unicode.exe",
+    );
+    check_triplet(
+        "zlib_solid-x86-unicode.exe",
+        "bzip2_solid-x86-unicode.exe",
+        "lzma_solid-x86-unicode.exe",
+        "stub-x86-unicode.exe",
+    );
+    check_triplet(
+        "zlib-amd64-unicode.exe",
+        "bzip2-amd64-unicode.exe",
+        "lzma-amd64-unicode.exe",
+        "stub-amd64-unicode.exe",
+    );
+    check_triplet(
+        "zlib_solid-amd64-unicode.exe",
+        "bzip2_solid-amd64-unicode.exe",
+        "lzma_solid-amd64-unicode.exe",
+        "stub-amd64-unicode.exe",
+    );
+}
+
+/// Builds a minimal real 64-bit NSIS `System.dll` exporting `Int64Op` (matching the exact
+/// NSIS 64-bit Unicode plugin ABI) so `IntPtrOp` can execute live inside an `amd64-unicode` stub.
+fn build_test_x64_system_dll(out_dll: &Path) {
+    let src_rs = out_dll.with_extension("rs");
+    fs::write(
+        &src_rs,
+        r#"
+use std::ffi::c_void;
+
+#[repr(C)]
+struct StackT {
+    next: *mut StackT,
+    text: [u16; 1024],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+unsafe fn pop_wstr(stacktop: *mut *mut StackT) -> Option<String> {
+    let node = *stacktop;
+    if node.is_null() {
+        return None;
+    }
+    let slice = &(*node).text;
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = String::from_utf16_lossy(&slice[..len]);
+    *stacktop = (*node).next;
+    GlobalFree(node.cast());
+    Some(s)
+}
+
+unsafe fn push_wstr(stacktop: *mut *mut StackT, s: &str) {
+    const GPTR: u32 = 0x0040;
+    let node = GlobalAlloc(GPTR, std::mem::size_of::<StackT>()).cast::<StackT>();
+    if node.is_null() {
+        return;
+    }
+    for (dst, ch) in (*node).text.iter_mut().take(1023).zip(s.encode_utf16()) {
+        *dst = ch;
+    }
+    (*node).next = *stacktop;
+    *stacktop = node;
+}
+
+fn parse_i64(s: &str) -> i64 {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).unwrap_or(0) as i64
+    } else {
+        t.parse::<i64>().unwrap_or(0)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Int64Op(
+    _hwnd_parent: *mut c_void,
+    _string_size: i32,
+    _variables: *mut u16,
+    stacktop: *mut *mut StackT,
+    _extra: *mut c_void,
+) {
+    let lhs_s = pop_wstr(stacktop).unwrap_or_default();
+    let op_s = pop_wstr(stacktop).unwrap_or_default();
+    let lhs = parse_i64(&lhs_s);
+    let result: i64 = match op_s.trim() {
+        "!" => i64::from(lhs == 0),
+        "~" => !lhs,
+        op => {
+            let rhs_s = pop_wstr(stacktop).unwrap_or_default();
+            let rhs = parse_i64(&rhs_s);
+            match op {
+                "+" => lhs.wrapping_add(rhs),
+                "-" => lhs.wrapping_sub(rhs),
+                "*" => lhs.wrapping_mul(rhs),
+                "^" => lhs ^ rhs,
+                "&" => lhs & rhs,
+                "|" => lhs | rhs,
+                _ => 0,
+            }
+        }
+    };
+    push_wstr(stacktop, &result.to_string());
+}
+"#,
+    )
+    .expect("write System.rs");
+
+    let out = Command::new("rustc")
+        .args([
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "-C",
+            "target-feature=+crt-static",
+            "-O",
+            "-o",
+        ])
+        .arg(out_dll)
+        .arg(&src_rs)
+        .output()
+        .expect("invoke rustc for x64 System.dll");
+    assert!(
+        out.status.success(),
+        "failed to build test x64 System.dll:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out_dll.is_file());
+}
+
+#[test]
+fn x64_amd64_unicode_live_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let install_dir = work.path().join("x64_inst");
+    let exe_path = work.path().join("x64_live.exe");
+    let reg_guard = HkcuTestKeyGuard::new("x64live");
+    let key = reg_guard.subkey();
+
+    // Build real 64-bit System.dll exporting Int64Op for live 64-bit IntPtrOp execution.
+    let plug_dir = work.path().join("Plugins").join("amd64-unicode");
+    fs::create_dir_all(&plug_dir).expect("mkdir x64 plugins");
+    build_test_x64_system_dll(&plug_dir.join("System.dll"));
+
+    let payload_bytes = b"AMD64 Unicode RSIS payload 0123456789\r\n".repeat(64);
+    fs::write(work.path().join("x64_payload.bin"), &payload_bytes).expect("write payload");
+
+    let script = format!(
+        r#"
+Target amd64-unicode
+!addplugindir /amd64-unicode "{plug_dir}"
+
+!if ${{NSIS_PTR_SIZE}} != 8
+  !error "expected NSIS_PTR_SIZE=8 on amd64-unicode"
+!endif
+
+Name "RSIS X64 Live E2E"
+OutFile "ignored.exe"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+; 64-bit BGGradient WITHOUT SetCtlColors (regression test for NB_CTLCOLORS.num == 0 / 64-bit CtlColors)
+BGGradient 000080 000000 FFFFFF
+BGFont "Arial" 24 700
+
+Page directory
+Page instfiles
+
+Section "Main64"
+  SetOutPath "$INSTDIR"
+  File "x64_payload.bin"
+
+  SetRegView 64
+  WriteRegStr HKCU "{key}" "Arch" "${{NSIS_CPU}}"
+  WriteRegDWORD HKCU "{key}" "PtrSize" ${{NSIS_PTR_SIZE}}
+  ReadRegStr $R0 HKCU "{key}" "Arch"
+  ReadRegDWORD $R1 HKCU "{key}" "PtrSize"
+
+  ; 64-bit IntPtrOp (> 32-bit values!) lowered via System::Int64Op on amd64-unicode
+  IntPtrOp $0 4294967296 + 123456789
+  IntPtrOp $1 100 - 37
+  IntPtrOp $2 0 !
+  Int64Fmt $3 "0x%I64X" $0
+
+  StrCpy $4 "CMP_FAIL"
+  Int64Cmp $0 4418424085 cmp_eq cmp_fail cmp_fail
+cmp_eq:
+  StrCpy $4 "CMP_OK"
+cmp_fail:
+
+  FileOpen $9 "$INSTDIR\x64_report.txt" w
+  FileWrite $9 "REG_ARCH=$R0$\r$\n"
+  FileWrite $9 "REG_PTR=$R1$\r$\n"
+  FileWrite $9 "INTPTR_ADD=$0$\r$\n"
+  FileWrite $9 "INTPTR_SUB=$1$\r$\n"
+  FileWrite $9 "INTPTR_NOT=$2$\r$\n"
+  FileWrite $9 "INT64_FMT=$3$\r$\n"
+  FileWrite $9 "INT64_CMP=$4$\r$\n"
+  FileClose $9
+SectionEnd
+"#,
+        plug_dir = plug_dir.display()
+    );
+
+    let opts = FrontendOptions {
+        base_dir: Some(work.path().to_path_buf()),
+        ..FrontendOptions::default()
+    };
+    let (ir, report) = compile_nsi_str_with_options(&script, "x64_live.nsi", &opts, &exe_path);
+    assert!(ir.config.target_arch.is_64bit());
+    assert!(ir.config.unicode);
+    assert_no_crt_dll_imports(&exe_path);
+
+    let parsed = ParsedInstaller::from_file(
+        &exe_path,
+        CompressionMethod::Lzma,
+        true,
+        true,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("failed to parse x64 installer (stub={}): {e}", report.stub_source));
+    assert_eq!(parsed.pe.format(), PeFormat::Pe32Plus);
+    assert_eq!(parsed.pe.machine(), Machine::Amd64);
+    assert!(parsed.ctl_colors.is_empty(), "expected 0 CtlColors without SetCtlColors");
+    assert!(parsed.bg_font.is_some(), "expected BgFont present for BGGradient");
+
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(
+        status.success(),
+        "x64 installer exited with {:?} (stub={})",
+        status.code(),
+        report.stub_source
+    );
+
+    // Verify extracted file SHA-256
+    let extracted = install_dir.join("x64_payload.bin");
+    assert_eq!(sha256_file(&extracted), sha256_bytes(&payload_bytes));
+
+    // Verify Win32 64-bit registry values
+    assert_eq!(
+        reg_guard.read_string(None, "Arch"),
+        Some((REG_SZ, "amd64".to_string()))
+    );
+    assert_eq!(reg_guard.read_dword(None, "PtrSize"), Some(8));
+
+    // Verify live 64-bit IntPtrOp, Int64Fmt, and Int64Cmp outputs
+    let kv = parse_kv_file(&install_dir.join("x64_report.txt"));
+    assert_eq!(kv.get("REG_ARCH").map(String::as_str), Some("amd64"));
+    assert_eq!(kv.get("REG_PTR").map(String::as_str), Some("8"));
+    assert_eq!(kv.get("INTPTR_ADD").map(String::as_str), Some("4418424085"));
+    assert_eq!(kv.get("INTPTR_SUB").map(String::as_str), Some("63"));
+    assert_eq!(kv.get("INTPTR_NOT").map(String::as_str), Some("1"));
+    assert_eq!(kv.get("INT64_FMT").map(String::as_str), Some("0x1075BCD15"));
+    assert_eq!(kv.get("INT64_CMP").map(String::as_str), Some("CMP_OK"));
+}
+
+#[test]
+fn runtime_crc32_failure_and_ncrc_bypass_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    fs::write(work.path().join("marker.txt"), b"CRC_MARKER_OK").expect("write marker.txt");
+
+    // 1. CRCCheck on
+    let on_script = r#"
+Name "RSIS CRC On Test"
+OutFile "ignored.exe"
+RequestExecutionLevel user
+CRCCheck on
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "marker.txt"
+SectionEnd
+"#;
+    let exe_on = work.path().join("crc_on.exe");
+    let (_ir, _rep) = compile_nsi_str_with_rsis(on_script, "crc_on.nsi", work.path(), &exe_on);
+
+    // Clean run succeeds
+    let dir_clean = work.path().join("inst_clean");
+    let (_pid, st_clean) = run_installer_silent(&exe_on, &dir_clean, EXEC_TIMEOUT);
+    assert!(st_clean.success(), "clean CRCCheck on installer failed");
+    assert_eq!(
+        fs::read(dir_clean.join("marker.txt")).expect("read marker.txt"),
+        b"CRC_MARKER_OK"
+    );
+
+    // Corrupt trailing CRC32 byte so payload stays intact but CRC mismatches
+    let exe_on_bad = work.path().join("crc_on_corrupt.exe");
+    let mut bad_bytes = fs::read(&exe_on).expect("read crc_on.exe");
+    let last = bad_bytes.len() - 1;
+    bad_bytes[last] ^= 0xFF;
+    fs::write(&exe_on_bad, &bad_bytes).expect("write crc_on_corrupt.exe");
+
+    // Without /NCRC -> MUST fail with exit code 2 and NOT extract marker.txt
+    let dir_fail = work.path().join("inst_fail");
+    let (_pid, st_fail) = run_installer_silent(&exe_on_bad, &dir_fail, EXEC_TIMEOUT);
+    assert_eq!(
+        st_fail.code(),
+        Some(2),
+        "corrupted CRCCheck on installer must fail with exit code 2, got {:?}",
+        st_fail.code()
+    );
+    assert!(
+        !dir_fail.join("marker.txt").exists(),
+        "corrupted installer should not extract files when CRC fails"
+    );
+
+    // With /NCRC -> bypasses `CRCCheck on` and succeeds!
+    let dir_bypass = work.path().join("inst_bypass");
+    let (_pid, st_bypass) = run_installer_raw_args(
+        &exe_on_bad,
+        &format!("/S /NCRC /D={}", dir_bypass.display()),
+        EXEC_TIMEOUT,
+    );
+    assert!(
+        st_bypass.success(),
+        "corrupted CRCCheck on installer with /NCRC should succeed, got {:?}",
+        st_bypass.code()
+    );
+    assert_eq!(
+        fs::read(dir_bypass.join("marker.txt")).expect("read bypassed marker.txt"),
+        b"CRC_MARKER_OK"
+    );
+
+    // 2. CRCCheck force -> rejects corrupted installer EVEN WITH /NCRC!
+    let force_script = r#"
+Name "RSIS CRC Force Test"
+OutFile "ignored.exe"
+RequestExecutionLevel user
+CRCCheck force
+Section "Main"
+  SetOutPath "$INSTDIR"
+  File "marker.txt"
+SectionEnd
+"#;
+    let exe_force = work.path().join("crc_force.exe");
+    let (_ir_f, _rep_f) =
+        compile_nsi_str_with_rsis(force_script, "crc_force.nsi", work.path(), &exe_force);
+
+    let exe_force_bad = work.path().join("crc_force_corrupt.exe");
+    let mut force_bytes = fs::read(&exe_force).expect("read crc_force.exe");
+    let flast = force_bytes.len() - 1;
+    force_bytes[flast] ^= 0xFF;
+    fs::write(&exe_force_bad, &force_bytes).expect("write crc_force_corrupt.exe");
+
+    let dir_force = work.path().join("inst_force");
+    let (_pid, st_force) = run_installer_raw_args(
+        &exe_force_bad,
+        &format!("/S /NCRC /D={}", dir_force.display()),
+        EXEC_TIMEOUT,
+    );
+    assert_eq!(
+        st_force.code(),
+        Some(2),
+        "corrupted CRCCheck force installer must fail even with /NCRC, got {:?}",
+        st_force.code()
+    );
+    assert!(
+        !dir_force.join("marker.txt").exists(),
+        "CRCCheck force installer must not extract files on CRC mismatch"
+    );
+}
+
+#[test]
+fn nsis_parity_regressions_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let install_dir = work.path().join("parity_inst");
+    let exe_path = work.path().join("parity_reg.exe");
+
+    // 1. Setup File /r directory tree with top folder, empty dir, and `$` in filename
+    let pkg_dir = work.path().join("pkg");
+    fs::create_dir_all(pkg_dir.join("empty_sub")).expect("mkdir empty_sub");
+    fs::create_dir_all(pkg_dir.join("nested")).expect("mkdir nested");
+    fs::write(pkg_dir.join("price$100.txt"), b"DOLLAR_FILENAME_OK").expect("write price$100.txt");
+    fs::write(pkg_dir.join(r"nested\inner.txt"), b"NESTED_OK").expect("write inner.txt");
+
+    // 2. Setup SetOverwrite lastused files (pre-seed install_dir before running installer!)
+    fs::create_dir_all(&install_dir).expect("mkdir parity_inst");
+    fs::write(install_dir.join("ow_off.txt"), b"ORIG_OFF").expect("seed ow_off.txt");
+    fs::write(install_dir.join("ow_on.txt"), b"ORIG_ON").expect("seed ow_on.txt");
+    fs::write(install_dir.join("ow_last.txt"), b"ORIG_LAST").expect("seed ow_last.txt");
+    fs::write(work.path().join("ow_off.txt"), b"NEW_OFF").expect("write src ow_off.txt");
+    fs::write(work.path().join("ow_on.txt"), b"NEW_ON").expect("write src ow_on.txt");
+    fs::write(work.path().join("ow_last.txt"), b"NEW_LAST").expect("write src ow_last.txt");
+
+    let script = r#"
+Name "Alpha & Beta"
+OutFile "ignored.exe"
+RequestExecutionLevel user
+SetCompressor /SOLID zlib
+SetCompress off
+
+Section "Main"
+  ; Set $1 to prove File /r escapes `$` in `price$100.txt` (does NOT expand `$1`!)
+  StrCpy $1 "SHOULD_NOT_EXPAND"
+
+  SetOutPath "$INSTDIR"
+  File /r "pkg"
+
+  ; Verify SetOverwrite off -> on -> lastused (reverts back to off!)
+  SetOverwrite off
+  File "ow_off.txt"
+  SetOverwrite on
+  File "ow_on.txt"
+  SetOverwrite lastused
+  File "ow_last.txt"
+
+  ; Verify Call :+N relative call + Return
+  StrCpy $R0 "BEFORE"
+  Call :+2
+  Goto after_rel_sub
+  StrCpy $R0 "CALLED_REL_OK"
+  Return
+after_rel_sub:
+
+  ; Guarded BringToFront & Reboot (verified in compiled opcode stream for single expansion)
+  Goto skip_ui_reboot
+  BringToFront
+  Reboot
+skip_ui_reboot:
+
+  FileOpen $9 "$INSTDIR\parity_out.txt" w
+  FileWrite $9 "CALL_REL=$R0$\r$\n"
+  FileWrite $9 "NAME_DA=$(^NameDA)$\r$\n"
+  FileClose $9
+SectionEnd
+"#;
+
+    let (ir, report) = compile_nsi_str_with_rsis(script, "parity_reg.nsi", work.path(), &exe_path);
+
+    // Verify `SetCompress off` + `/SOLID` emitted compiler warning!
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("SetCompress off") && w.contains("whole compression")),
+        "expected SetCompress off + solid warning in report.warnings, got {:?}",
+        report.warnings
+    );
+
+    // Parse binary and verify BringToFront/Reboot single expansion & ^NameDA non-negative slots
+    let parsed = ParsedInstaller::from_file(
+        &exe_path,
+        ir.config.compression,
+        ir.config.solid,
+        ir.config.unicode,
+        ir.config.target_arch.is_64bit(),
+    )
+    .expect("parse parity_reg.exe");
+
+    let btf_count = parsed
+        .entries
+        .iter()
+        .filter(|e| e.which == Opcode::BringToFront)
+        .count();
+    let reboot_count = parsed
+        .entries
+        .iter()
+        .filter(|e| e.which == Opcode::Reboot)
+        .count();
+    assert_eq!(btf_count, 1, "BringToFront should expand to exactly 1 opcode");
+    assert_eq!(reboot_count, 1, "Reboot should expand to exactly 1 opcode");
+
+    // Every slot in every NB_LANGTABLES table (including ^NameDA) must be resolved non-negative!
+    for lt in &parsed.lang_tables {
+        for (slot_idx, &val) in lt.strings.iter().enumerate() {
+            assert!(
+                val >= 0,
+                "LANGID {} slot #{slot_idx} has unresolved negative reference {val}",
+                lt.lang_id
+            );
+        }
+    }
+
+    // Execute live Windows installer (even with SetCompress off + /SOLID zlib!)
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(
+        status.success(),
+        "parity_reg.exe exited with {:?}",
+        status.code()
+    );
+
+    // Verify File /r preserved top folder `pkg`, created `pkg\empty_sub`, and escaped `$` in filename!
+    assert!(
+        install_dir.join(r"pkg\empty_sub").is_dir(),
+        "File /r failed to create empty directory pkg\\empty_sub"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(r"pkg\price$100.txt")).expect("read price$100.txt"),
+        b"DOLLAR_FILENAME_OK"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(r"pkg\nested\inner.txt")).expect("read nested\\inner.txt"),
+        b"NESTED_OK"
+    );
+
+    // Verify SetOverwrite off -> on -> lastused (reverted to off!)
+    assert_eq!(
+        fs::read(install_dir.join("ow_off.txt")).unwrap(),
+        b"ORIG_OFF"
+    );
+    assert_eq!(fs::read(install_dir.join("ow_on.txt")).unwrap(), b"NEW_ON");
+    assert_eq!(
+        fs::read(install_dir.join("ow_last.txt")).unwrap(),
+        b"ORIG_LAST"
+    );
+
+    // Verify Call :+2 and ^NameDA (ampersand doubled!)
+    let kv = parse_kv_file(&install_dir.join("parity_out.txt"));
+    assert_eq!(kv.get("CALL_REL").map(String::as_str), Some("CALLED_REL_OK"));
+    assert_eq!(kv.get("NAME_DA").map(String::as_str), Some("Alpha && Beta"));
 }

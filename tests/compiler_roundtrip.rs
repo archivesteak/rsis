@@ -7,38 +7,46 @@
 
 use std::path::{Path, PathBuf};
 
-use rsis::compiler::{compile_ir, compile_ir_to_bytes, CompileOptions};
+use rsis::compiler::{compile_ir, compile_ir_to_bytes, CompileError, CompileOptions};
 use rsis::compress::{decompress_nsis_payload, CompressionMethod};
 use rsis::format::header::{
     BlockKind, CallbackKind, CommonHeader, BLOCKS_NUM, CH_FLAGS_AUTO_CLOSE,
     CH_FLAGS_DETAILS_SHOWDETAILS, COMMON_HEADER_SIZE, COMMON_HEADER_SIZE_64, FH_FLAGS_FORCE_CRC,
-    FH_FLAGS_NO_CRC, FH_FLAGS_UNINSTALL, NSIS_MAX_STRLEN,
+    FH_FLAGS_NO_CRC, FH_FLAGS_UNINSTALL, NSIS_MAX_INST_TYPES, NSIS_MAX_STRLEN,
 };
 use rsis::format::lang::{LangTable, LANG_TABLE_HEADER_SIZE};
 use rsis::format::opcode::{Entry, Opcode, DELREGKEYFLAGSSHIFT, DELREGKEY_ONLYIFNOSUBKEYS, DELREG_KEY, ENTRY_SIZE};
 use rsis::format::overlay::parse_installer_overlay;
-use rsis::format::page::{Page, PageWndProc, PAGE_SIZE};
-use rsis::format::section::{Section, SECTION_SIZE_ANSI, SECTION_SIZE_UNICODE};
+use rsis::format::page::{Page, PageWndProc, PF_LICENSE_FORCE_SELECTION, PAGE_SIZE};
+use rsis::format::section::{
+    Section, SECTION_SIZE_ANSI, SECTION_SIZE_UNICODE, SF_RO, SF_SECGRPEND, SF_SELECTED,
+};
 use rsis::format::strings::{NsisToken, StringTable};
 use rsis::format::ui::{BgFont, CtlColors, CTLCOLORS_SIZE_32, CTLCOLORS_SIZE_64};
+use rsis::format::FormatError;
 use rsis::ir::{
-    colorref_from_nsis_rgb, BuiltinVar, CallTarget, CompressMode, CrcCheckMode, CtlColorsIr,
-    DelRegAction, DirTextSpec, InstallerIrBuilder, IntCmpWidth, IntFmtMode, IntOpKind,
-    IrInstruction, JumpTarget, LicenseData, LicenseForceSelection, ManifestSpec, OverwriteMode,
-    PageBuilder, RegBinaryData, RegRoot, RegView, RegWriteValue, SectionRef, SectionSetMode,
-    ShowDetailsMode, TargetArch, VarRef, VersionInfoSpec,
+    colorref_from_nsis_rgb, AddResourceMode, BrandingTrimMode, BuiltinVar, CallTarget,
+    CompressMode, CrcCheckMode, CtlColorsIr, DelRegAction, DirTextSpec, InstallerIrBuilder,
+    IntCmpWidth, IntFmtMode, IntOpKind, IrInstruction, IrStmt, JumpTarget, LayoutUnit, LicenseData,
+    LicenseForceSelection, ManifestSpec, OverwriteMode, PageBuilder, PageKind, RegBinaryData,
+    RegRoot, RegView, RegWriteValue, ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr,
+    SectionRef, SectionSetMode, ShowDetailsMode, ShowWindowCmd, SupportedOsSpec, TargetArch,
+    VarRef, VersionInfoSpec,
 };
-use rsis::lang::{NlfStringId, ProgrammaticLanguageSource};
+use rsis::lang::{JsonLanguageSource, NlfStringId, ProgrammaticLanguageSource};
 use rsis::pe::{
-    calculate_pe_checksum_auto, serialize_rsrc_section, BrandingPosition, DialogTemplate, DpiAware,
-    ExecutionLevel, IconEditor, IconGroup, ParsedVersionInfo, PeFile, ResourceDataEntry, ResourceDirectory,
-    ResourceDirectoryEntry, ResourceEditor, ResourceId, ResourceNode, ES_RIGHT, IDC_BRANDIMAGE,
-    IDC_DIR, IDD_DIR, IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_UNINST, IDI_ICON2,
-    IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
+    calculate_pe_checksum_auto, serialize_rsrc_section, BrandingPosition, DialogItemTemplate,
+    DialogStringOrId, DialogTemplate, DpiAware, ExecutionLevel, IconEditor, IconGroup,
+    LongPathAware, ParsedVersionInfo, PeError, PeFile, ResourceDataEntry, ResourceDirectory,
+    ResourceDirectoryEntry, ResourceEditor, ResourceId, ResourceNode, ATOM_CLASS_EDIT,
+    ATOM_CLASS_STATIC, DS_SETFONT, ES_LEFT, ES_RIGHT, IDC_BRANDIMAGE, IDC_DIR, IDC_VERSTR, IDD_DIR,
+    IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY,
+    IDI_ICON2, IMAGE_DOS_SIGNATURE, IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386,
     IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
     NSIS_DEFAULT_LANG, NSIS_VARS_SECTION, RT_DIALOG, RT_MANIFEST, RT_MANIFEST_ID, RT_RCDATA,
-    RT_VERSION, VS_VERSION_INFO_ID, WS_EX_RTLREADING,
+    RT_VERSION, SS_CENTER, VS_VERSION_INFO_ID, WS_CHILD, WS_EX_LEFTSCROLLBAR, WS_EX_RTLREADING,
+    WS_VISIBLE,
 };
 
 const HOST_NSIS_DIR: &str = r"D:\NSIS";
@@ -1534,12 +1542,12 @@ fn compile_change_ui_check_bitmap_extra_icon_and_resource_patches() {
         .ui_file("modern.exe")
         .check_bitmap(&bmp_path)
         .extra_icon(200, &extra_ico_path, None)
-        .resource_patch(rsis::ir::ResourcePatch::Add {
-            res_type: rsis::ir::ResourcePatchId::Id(RT_RCDATA),
-            res_name: rsis::ir::ResourcePatchId::Name("CUSTOM_BLOB".into()),
+        .resource_patch(ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(RT_RCDATA),
+            res_name: ResourcePatchId::Name("CUSTOM_BLOB".into()),
             lang_id: NSIS_DEFAULT_LANG,
-            data: rsis::ir::ResourcePatchData::Bytes(b"HELLO_RCDATA_PAYLOAD".to_vec()),
-            overwrite: true,
+            data: ResourcePatchData::Bytes(b"HELLO_RCDATA_PAYLOAD".to_vec()),
+            mode: AddResourceMode::Overwrite,
         });
 
     b.install(|p| {
@@ -1574,5 +1582,1042 @@ fn compile_change_ui_check_bitmap_extra_icon_and_resource_patches() {
     // ExtraIcon present at resource ID 200
     let extra_grp = IconGroup::from_pe_resource(&re, 200, NSIS_DEFAULT_LANG).expect("extra icon #200");
     assert_eq!(extra_grp.len(), 1);
+}
+
+/// Build a synthetic PE32 stub populated with standard NSIS dialogs (`IDD_INST`, `IDD_DIR`,
+/// `IDD_INSTFILES`, `IDD_VERIFY`) and an initial `RT_MANIFEST` so dialog/PE parity tests run
+/// deterministically without external NSIS installations.
+fn build_synthetic_dialog_stub(dir_edit_style: u32, with_initial_manifest: bool) -> Vec<u8> {
+    let base = build_synthetic_pe_stub(false);
+    let mut editor = ResourceEditor::from_pe_bytes(&base).expect("parse synthetic stub");
+
+    let mk_dialog = |width: i16, height: i16, items: Vec<DialogItemTemplate>| -> DialogTemplate {
+        DialogTemplate {
+            extended: true,
+            help_id: 0,
+            style: DS_SETFONT,
+            ex_style: 0,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            menu: DialogStringOrId::None,
+            class: DialogStringOrId::None,
+            title: DialogStringOrId::None,
+            font_size: 8,
+            font_weight: 0,
+            font_italic: 0,
+            font_charset: 1,
+            font_name: DialogStringOrId::Text("MS Shell Dlg".to_string()),
+            items,
+        }
+    };
+
+    let inst_dlg = mk_dialog(
+        280,
+        162,
+        vec![DialogItemTemplate {
+            style: WS_CHILD | WS_VISIBLE | SS_CENTER,
+            x: 59,
+            y: 145,
+            width: 108,
+            height: 8,
+            id: IDC_VERSTR,
+            class: DialogStringOrId::Id(ATOM_CLASS_STATIC),
+            ..DialogItemTemplate::default()
+        }],
+    );
+    editor.update_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG, inst_dlg.to_bytes());
+
+    let dir_dlg = mk_dialog(
+        266,
+        130,
+        vec![DialogItemTemplate {
+            style: WS_CHILD | WS_VISIBLE | dir_edit_style,
+            x: 10,
+            y: 60,
+            width: 180,
+            height: 12,
+            id: IDC_DIR,
+            class: DialogStringOrId::Id(ATOM_CLASS_EDIT),
+            ..DialogItemTemplate::default()
+        }],
+    );
+    editor.update_resource(RT_DIALOG, IDD_DIR, NSIS_DEFAULT_LANG, dir_dlg.to_bytes());
+
+    let instfiles_dlg = mk_dialog(266, 130, Vec::new());
+    editor.update_resource(
+        RT_DIALOG,
+        IDD_INSTFILES,
+        NSIS_DEFAULT_LANG,
+        instfiles_dlg.to_bytes(),
+    );
+
+    let verify_dlg = mk_dialog(160, 40, Vec::new());
+    editor.update_resource(
+        RT_DIALOG,
+        IDD_VERIFY,
+        NSIS_DEFAULT_LANG,
+        verify_dlg.to_bytes(),
+    );
+
+    if with_initial_manifest {
+        editor.update_resource(
+            RT_MANIFEST,
+            RT_MANIFEST_ID,
+            NSIS_DEFAULT_LANG,
+            b"<assembly>stub-default</assembly>".to_vec(),
+        );
+    }
+
+    editor.save().expect("save synthetic dialog stub")
+}
+
+#[test]
+fn prepare_inst_types_always_sets_custom_and_handles_section_group_and_hidden() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // 1. Empty `inst_types` with default flags still sets `install_types[NSIS_MAX_INST_TYPES]` to CompCustom (< 0)
+    let mut b_empty = InstallerIrBuilder::new("No InstTypes", "no_it.exe");
+    b_empty.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let ir_empty = b_empty.build_validated().unwrap();
+    let (exe_empty, _) = compile_ir_to_bytes(
+        &ir_empty,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+    let ov_empty = parse_installer_overlay(&exe_empty).unwrap();
+    let pl_empty =
+        decompress_nsis_payload(ov_empty.payload(&exe_empty), CompressionMethod::Zlib, false)
+            .unwrap();
+    let parsed_empty = parse_header_blocks(&pl_empty.header, true, false);
+    assert!(
+        parsed_empty.header.install_types[NSIS_MAX_INST_TYPES] < 0,
+        "install_types[NSIS_MAX_INST_TYPES] must default to CompCustom lang ref even with no InstType"
+    );
+
+    // 2. `no_custom_inst_type(true)` keeps `install_types[NSIS_MAX_INST_TYPES] == 0`
+    let mut b_nocust = InstallerIrBuilder::new("No Custom", "no_cust.exe")
+        .no_custom_inst_type(true);
+    b_nocust.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let ir_nocust = b_nocust.build_validated().unwrap();
+    let (exe_nocust, _) = compile_ir_to_bytes(
+        &ir_nocust,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+    let ov_nocust = parse_installer_overlay(&exe_nocust).unwrap();
+    let pl_nocust =
+        decompress_nsis_payload(ov_nocust.payload(&exe_nocust), CompressionMethod::Zlib, false)
+            .unwrap();
+    let parsed_nocust = parse_header_blocks(&pl_nocust.header, true, false);
+    assert_eq!(parsed_nocust.header.install_types[NSIS_MAX_INST_TYPES], 0);
+
+    // 3. SectionGroup + SectionGroupEnd (without SF_SELECTED and inst_types_mask = 0) + hidden section
+    //    (empty name, inst_types_mask = 0) + RO section + InstType 1 / InstType 2 sections
+    let mut b = InstallerIrBuilder::new("InstTypes Parity", "insttypes.exe");
+    b.install(|p| {
+        p.inst_type("Minimal")
+            .inst_type("Full")
+            .section_group_start("Features", true)
+            .section("Core", |s| {
+                s.inst_types_mask(0b01).body(|cb| {
+                    cb.nop();
+                });
+            })
+            .section("Extras", |s| {
+                s.inst_types_mask(0b10).body(|cb| {
+                    cb.nop();
+                });
+            });
+    });
+    let mut ir = b.build();
+    // Manually push a SectionGroupEnd with flags = SF_SECGRPEND (no SF_SELECTED) and mask = 0,
+    // plus a hidden section with mask = 0 and a read-only section with mask = 0.
+    ir.install.sections.push(SectionIr {
+        id: None,
+        name: String::new(),
+        flags: SF_SECGRPEND,
+        inst_types_mask: 0,
+        extra_size_kb: 0,
+        body: Vec::new(),
+    });
+    ir.install.sections.push(SectionIr {
+        id: None,
+        name: String::new(),
+        flags: SF_SELECTED,
+        inst_types_mask: 0,
+        extra_size_kb: 0,
+        body: vec![IrStmt::Instruction(IrInstruction::Nop)],
+    });
+    ir.install.sections.push(SectionIr {
+        id: None,
+        name: "Mandatory".into(),
+        flags: SF_SELECTED | SF_RO,
+        inst_types_mask: 0,
+        extra_size_kb: 0,
+        body: vec![IrStmt::Instruction(IrInstruction::Nop)],
+    });
+    ir.validate().expect("valid IR");
+
+    let (exe, _) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let pl = decompress_nsis_payload(ov.payload(&exe), CompressionMethod::Zlib, false).unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+
+    // sections: [0]=GroupStart, [1]=Core (mask 0b01), [2]=Extras (mask 0b10), [3]=GroupEnd, [4]=Hidden, [5]=RO
+    assert_eq!(parsed.sections[3].install_types, u32::MAX, "SF_SECGRPEND normalized to u32::MAX");
+    assert_eq!(parsed.sections[4].install_types, u32::MAX, "hidden section normalized to u32::MAX");
+    assert_eq!(parsed.sections[5].install_types, u32::MAX, "SF_RO section normalized to u32::MAX");
+
+    // SF_SECGRPEND lacking SF_SELECTED must NOT disable InstType 1 auto-selection!
+    assert_ne!(parsed.sections[1].flags & SF_SELECTED, 0, "Core (InstType 1) stays selected");
+    assert_eq!(
+        parsed.sections[2].flags & SF_SELECTED,
+        0,
+        "Extras (InstType 2 only) must be deselected when InstType 1 is applied"
+    );
+    assert_ne!(parsed.sections[4].flags & SF_SELECTED, 0, "hidden section stays selected");
+    assert_ne!(parsed.sections[5].flags & SF_SELECTED, 0, "RO section stays selected");
+}
+
+#[test]
+fn warnings_for_solid_compress_off_and_unused_uninstaller_code() {
+    let stub = build_synthetic_pe_stub(false);
+
+    let mut b = InstallerIrBuilder::new("Warnings Test", "warn.exe")
+        .compression(CompressionMethod::Zlib)
+        .solid(true)
+        .compress_mode(CompressMode::Off);
+    let asset = b.add_asset_bytes(b"solid payload compressed despite SetCompress off".to_vec());
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.extract_file("data.bin", asset, OverwriteMode::On);
+            });
+        });
+    });
+    // Define uninstaller code without ever emitting `WriteUninstaller`
+    b.uninstall(|u| {
+        u.section("Uninstall", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+
+    let ir = b.build_validated().unwrap();
+    let (exe, report) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+
+    assert!(
+        report.warnings.iter().any(|w| w.contains("'SetCompress off' encountered, and in whole compression mode. Effectively ignored.")),
+        "expected SetCompress off + /SOLID warning, got: {:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("WriteUninstaller never used")),
+        "expected DW_UNCODE_WITHOUT_UNEXE warning, got: {:?}",
+        report.warnings
+    );
+    assert!(report.uninstall.is_none(), "no uninstaller should be generated without WriteUninstaller");
+
+    // Verify solid payload still decompresses with Zlib
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let pl = decompress_nsis_payload(ov.payload(&exe), CompressionMethod::Zlib, true)
+        .expect("solid stream must still use Zlib when SetCompress off");
+    assert_eq!(pl.entries[0].data, b"solid payload compressed despite SetCompress off");
+}
+
+#[test]
+fn add_branding_image_pixels_vs_dlus_and_branding_text_trim() {
+    let stub = build_synthetic_dialog_stub(ES_LEFT, false);
+
+    // 1. AddBrandingImage Top: 65px vs 65 DLUs
+    let compile_branding = |pos: BrandingPosition, size: u16, unit: LayoutUnit| -> DialogTemplate {
+        let mut b = InstallerIrBuilder::new("Brand Unit", "brand.exe")
+            .add_branding_image_with_unit(pos, size, Some(2), unit);
+        b.install(|p| {
+            p.page(PageBuilder::inst_files()).section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+        });
+        let ir = b.build_validated().unwrap();
+        let (exe, report) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .write_output(false),
+        )
+        .unwrap();
+        let re = ResourceEditor::from_pe_bytes(&exe[..report.overlay_offset]).unwrap();
+        DialogTemplate::parse(re.get_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG).unwrap())
+            .unwrap()
+    };
+
+    // At 8pt MS Shell Dlg: baseunit_y = 13 -> round(65 * 8 / 13) = 40 DLUs
+    let dlg_px_top = compile_branding(BrandingPosition::Top, 65, LayoutUnit::Pixels);
+    let ctl_px_top = dlg_px_top.get_item(IDC_BRANDIMAGE).unwrap();
+    assert_eq!(ctl_px_top.height, 40, "65px top branding image must convert to 40 DLUs");
+    assert_eq!(dlg_px_top.height(), 162 + 40 + 4);
+
+    // DialogUnits passes 65 directly without pixel conversion
+    let dlg_dlu_top = compile_branding(BrandingPosition::Top, 65, LayoutUnit::DialogUnits);
+    let ctl_dlu_top = dlg_dlu_top.get_item(IDC_BRANDIMAGE).unwrap();
+    assert_eq!(ctl_dlu_top.height, 65, "65u top branding image must remain 65 DLUs");
+    assert_eq!(dlg_dlu_top.height(), 162 + 65 + 4);
+
+    // At 8pt MS Shell Dlg: baseunit_x = 6 -> round(60 * 4 / 6) = 40 DLUs for Left
+    let dlg_px_left = compile_branding(BrandingPosition::Left, 60, LayoutUnit::Pixels);
+    let ctl_px_left = dlg_px_left.get_item(IDC_BRANDIMAGE).unwrap();
+    assert_eq!(ctl_px_left.width, 40, "60px left branding image must convert via X baseunit to 40 DLUs");
+    assert_eq!(dlg_px_left.width(), 280 + 40 + 4);
+
+    // 2. BrandingText /TRIMRIGHT, /TRIMLEFT, /TRIMCENTER on IDC_VERSTR (initial x=59, width=108)
+    let compile_trim = |trim: BrandingTrimMode| -> DialogItemTemplate {
+        let mut b = InstallerIrBuilder::new("Brand Trim", "trim.exe")
+            .branding_text_trimmed("Short", trim);
+        b.install(|p| {
+            p.page(PageBuilder::inst_files()).section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+        });
+        let ir = b.build_validated().unwrap();
+        let (exe, report) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .write_output(false),
+        )
+        .unwrap();
+        let re = ResourceEditor::from_pe_bytes(&exe[..report.overlay_offset]).unwrap();
+        let dlg =
+            DialogTemplate::parse(re.get_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG).unwrap())
+                .unwrap();
+        dlg.get_item(IDC_VERSTR).unwrap().clone()
+    };
+
+    let right_trimmed = compile_trim(BrandingTrimMode::Right);
+    assert_eq!(right_trimmed.x, 59, "/TRIMRIGHT preserves left edge x");
+    assert!(right_trimmed.width < 108 && right_trimmed.width > 0);
+
+    let left_trimmed = compile_trim(BrandingTrimMode::Left);
+    assert_eq!(
+        left_trimmed.x + left_trimmed.width,
+        59 + 108,
+        "/TRIMLEFT preserves right edge (x + width)"
+    );
+    assert!(left_trimmed.x > 59);
+    assert_eq!(left_trimmed.width, right_trimmed.width);
+
+    let center_trimmed = compile_trim(BrandingTrimMode::Center);
+    assert!(center_trimmed.x > 59 && center_trimmed.x < left_trimmed.x);
+    assert_eq!(center_trimmed.width, right_trimmed.width);
+    assert_eq!(center_trimmed.x, 59 + (108 / 2) - (center_trimmed.width / 2));
+}
+
+#[test]
+fn idd_verify_retained_in_solid_crc_off_and_pruned_in_nonsolid_crc_off() {
+    let stub = build_synthetic_dialog_stub(ES_LEFT, false);
+
+    let compile_with_solid = |solid: bool| -> bool {
+        let mut b = InstallerIrBuilder::new("Verify Dialog", "verify.exe")
+            .compression(CompressionMethod::Zlib)
+            .solid(solid)
+            .crc_check(CrcCheckMode::Off);
+        b.install(|p| {
+            p.page(PageBuilder::inst_files()).section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+        });
+        let ir = b.build_validated().unwrap();
+        let (exe, report) = compile_ir_to_bytes(
+            &ir,
+            &CompileOptions::new()
+                .with_stub_bytes(stub.clone())
+                .write_output(false),
+        )
+        .unwrap();
+        let re = ResourceEditor::from_pe_bytes(&exe[..report.overlay_offset]).unwrap();
+        re.get_resource(RT_DIALOG, IDD_VERIFY, NSIS_DEFAULT_LANG)
+            .is_some()
+    };
+
+    assert!(
+        compile_with_solid(true),
+        "IDD_VERIFY must be retained in solid mode even when CRCCheck off"
+    );
+    assert!(
+        !compile_with_solid(false),
+        "IDD_VERIFY should be pruned in non-solid mode when CRCCheck off"
+    );
+}
+
+#[test]
+fn ansi_string_pool_uses_catalog_default_codepage_and_errors_on_unmappable_chars() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // 1. ANSI CP1252 + unmappable Cyrillic in raw unprocessed string (`InstallDirRegKey`) -> AnsiEncodingFailed
+    let mut b_bad_raw = InstallerIrBuilder::new("ANSI Error", "ansi_err.exe")
+        .unicode(false)
+        .install_dir_reg_key(RegRoot::Hklm, "Software\\Привет", "Dir");
+    b_bad_raw.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let err_raw = compile_ir_to_bytes(
+        &b_bad_raw.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_raw,
+            CompileError::Format(FormatError::AnsiEncodingFailed { .. })
+        ),
+        "expected FormatError::AnsiEncodingFailed on unmappable raw ANSI chars, got: {err_raw:?}"
+    );
+
+    // 2. ANSI CP1252 + unmappable Japanese in `LicenseData` -> AnsiEncodingFailed
+    let mut b_bad_lic = InstallerIrBuilder::new("ANSI Lic Error", "ansi_lic.exe")
+        .unicode(false)
+        .license_text("日本語ライセンス");
+    b_bad_lic.install(|p| {
+        p.page(PageBuilder::license())
+            .page(PageBuilder::inst_files())
+            .section("Main", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+    });
+    let err_lic = compile_ir_to_bytes(
+        &b_bad_lic.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_lic,
+            CompileError::Format(FormatError::AnsiEncodingFailed { .. })
+        ),
+        "expected FormatError::AnsiEncodingFailed on unmappable license ANSI chars, got: {err_lic:?}"
+    );
+
+    // 3. ANSI installer whose first language is Russian (CP1251) encodes Cyrillic cleanly via `catalog.default_codepage()`
+    let russian = ProgrammaticLanguageSource::new(1049)
+        .name("Russian")
+        .codepage(1251)
+        .string(NlfStringId::BtnNext, "Далее >");
+    let mut cat = rsis::lang::LanguageCatalog::new();
+    cat.add_source(&russian).unwrap();
+
+    let mut b_ru = InstallerIrBuilder::new("Русский", "ru_ansi.exe")
+        .unicode(false)
+        .with_languages(cat)
+        .install_dir_reg_key(RegRoot::Hklm, "Software\\Привет", "Путь");
+    b_ru.install(|p| {
+        p.section("Основной", |s| {
+            s.body(|cb| {
+                cb.detail_print("Установка завершена");
+            });
+        });
+    });
+    let (exe_ru, _) = compile_ir_to_bytes(
+        &b_ru.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .expect("CP1251 ANSI installer must encode Cyrillic using catalog.default_codepage()");
+    let ov_ru = parse_installer_overlay(&exe_ru).unwrap();
+    let pl_ru =
+        decompress_nsis_payload(ov_ru.payload(&exe_ru), CompressionMethod::Zlib, false).unwrap();
+    let parsed_ru = parse_header_blocks(&pl_ru.header, false, false);
+    assert_eq!(parsed_ru.lang_tables[0].lang_id, 1049);
+    assert!(parsed_ru.header.install_reg_key_ptr > 0);
+}
+
+#[test]
+fn codegen_extract_add_size_shellexec_allow_error_ui_and_call_relative() {
+    let stub = build_synthetic_pe_stub(false);
+
+    let mut b = InstallerIrBuilder::new("Codegen Parity", "cg.exe");
+    let asset_counted = b.add_asset_bytes(vec![0xAA; 4096]); // 4 KiB
+    let asset_plugin = b.add_asset_bytes(vec![0xBB; 8192]); // 8 KiB (add_size = false!)
+
+    b.install(|p| {
+        p.section("Main", |s| {
+            s.body(|cb| {
+                // Entry 0: ExtractFile with add_size = true (+4 KiB)
+                cb.emit(IrInstruction::ExtractFile {
+                    output_name: "counted.bin".into(),
+                    asset: asset_counted,
+                    overwrite: OverwriteMode::On,
+                    allow_skip_files: true,
+                    timestamp: None,
+                    add_size: true,
+                })
+                // Entry 1: ExtractFile with add_size = false (+0 KiB)
+                .emit(IrInstruction::ExtractFile {
+                    output_name: "$PLUGINSDIR\\plugin.dll".into(),
+                    asset: asset_plugin,
+                    overwrite: OverwriteMode::On,
+                    allow_skip_files: true,
+                    timestamp: None,
+                    add_size: false,
+                })
+                // Entry 2: ShellExec with allow_error_ui = false (SEE_MASK_FLAG_NO_UI set)
+                .emit(IrInstruction::ShellExec {
+                    verb: "open".into(),
+                    file: "https://example.com".into(),
+                    parameters: None,
+                    show_cmd: ShowWindowCmd::ShowNormal,
+                    wait: false,
+                    see_mask_flags: 0,
+                    allow_error_ui: false,
+                })
+                // Entry 3: ShellExec with allow_error_ui = true (SEE_MASK_FLAG_NO_UI omitted)
+                .emit(IrInstruction::ShellExec {
+                    verb: "open".into(),
+                    file: "https://example.com".into(),
+                    parameters: None,
+                    show_cmd: ShowWindowCmd::ShowNormal,
+                    wait: true,
+                    see_mask_flags: 0,
+                    allow_error_ui: true,
+                })
+                // Entry 4: Call :+2 (skips over 3-entry ExchVar at 5,6,7 -> lands on Entry 8 (+1 = 9)!)
+                .emit(IrInstruction::Call {
+                    target: CallTarget::Relative(2),
+                })
+                // Entries 5, 6, 7: ExchVar (6 & 7 marked continuation in skip_map)
+                .exch_var(VarRef::r0())
+                // Entry 8: Ret (target of Call :+2)
+                .ret();
+            });
+        });
+    });
+
+    let ir = b.build_validated().unwrap();
+    let (exe, _) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let pl = decompress_nsis_payload(ov.payload(&exe), CompressionMethod::Zlib, false).unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+
+    // 1. ExtractFile::add_size = false must NOT contribute to section.size_kb
+    assert_eq!(parsed.sections[0].size_kb, 4, "only add_size=true file (4 KiB) should count");
+
+    // 2. ShellExec allow_error_ui toggles SEE_MASK_FLAG_NO_UI (0x0400)
+    const SEE_MASK_FLAG_DDEWAIT: i32 = 0x0100;
+    const SEE_MASK_FLAG_NO_UI: i32 = 0x0400;
+    const SEE_MASK_NOCLOSEPROCESS: i32 = 0x0040;
+    assert_eq!(parsed.entries[2].which, Opcode::ShellExec);
+    assert_ne!(parsed.entries[2].offsets[4] & SEE_MASK_FLAG_DDEWAIT, 0);
+    assert_ne!(
+        parsed.entries[2].offsets[4] & SEE_MASK_FLAG_NO_UI,
+        0,
+        "allow_error_ui=false must set SEE_MASK_FLAG_NO_UI"
+    );
+    assert_eq!(parsed.entries[3].which, Opcode::ShellExec);
+    assert_ne!(parsed.entries[3].offsets[4] & SEE_MASK_FLAG_DDEWAIT, 0);
+    assert_ne!(parsed.entries[3].offsets[4] & SEE_MASK_NOCLOSEPROCESS, 0);
+    assert_eq!(
+        parsed.entries[3].offsets[4] & SEE_MASK_FLAG_NO_UI,
+        0,
+        "allow_error_ui=true must omit SEE_MASK_FLAG_NO_UI"
+    );
+
+    // 3. CallTarget::Relative(2) skipped over ExchVar(5,6,7) -> entry 8 (1-based = 9), offsets[1] = 1
+    assert_eq!(parsed.entries[4].which, Opcode::Call);
+    assert_eq!(parsed.entries[4].offsets[0], 9);
+    assert_eq!(parsed.entries[4].offsets[1], 1);
+
+    // Out-of-bounds CallTarget::Relative returns InvalidRelativeJump
+    let mut b_oob = InstallerIrBuilder::new("Bad Rel Call", "badcall.exe");
+    b_oob.install(|p| {
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.call_relative(50);
+            });
+        });
+    });
+    let err_oob = compile_ir_to_bytes(
+        &b_oob.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err_oob, CompileError::InvalidRelativeJump { .. }));
+}
+
+#[test]
+fn resource_patch_add_mode_replace_only_and_fail_if_exists() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // 1. ReplaceOnly on missing resource fails with PeError::ResourceNotFound
+    let mut b_missing = InstallerIrBuilder::new("Replace Missing", "rep_miss.exe")
+        .resource_patch(ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(RT_RCDATA),
+            res_name: ResourcePatchId::Name("DOES_NOT_EXIST".into()),
+            lang_id: NSIS_DEFAULT_LANG,
+            data: ResourcePatchData::Bytes(b"NEW".to_vec()),
+            mode: AddResourceMode::ReplaceOnly,
+        });
+    b_missing.install(|p| {
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let err_miss = compile_ir_to_bytes(
+        &b_missing.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_miss, CompileError::Pe(PeError::ResourceNotFound { .. })),
+        "ReplaceOnly on missing resource must return PeError::ResourceNotFound, got: {err_miss:?}"
+    );
+
+    // 2. ReplaceOnly on existing resource `(RT_RCDATA, 1, 1033)` succeeds and replaces bytes
+    let mut b_ok = InstallerIrBuilder::new("Replace Existing", "rep_ok.exe").resource_patch(
+        ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(RT_RCDATA),
+            res_name: ResourcePatchId::Id(1),
+            lang_id: NSIS_DEFAULT_LANG,
+            data: ResourcePatchData::Bytes(b"REPLACED_PAYLOAD".to_vec()),
+            mode: AddResourceMode::ReplaceOnly,
+        },
+    );
+    b_ok.install(|p| {
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let (exe_ok, rep_ok) = compile_ir_to_bytes(
+        &b_ok.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+    let re = ResourceEditor::from_pe_bytes(&exe_ok[..rep_ok.overlay_offset]).unwrap();
+    assert_eq!(
+        re.get_resource(RT_RCDATA, 1, NSIS_DEFAULT_LANG),
+        Some(b"REPLACED_PAYLOAD".as_slice())
+    );
+
+    // 3. FailIfExists on existing resource `(RT_RCDATA, 1, 1033)` fails with InvalidConfig
+    let mut b_dup = InstallerIrBuilder::new("Fail Dup", "dup.exe").resource_patch(
+        ResourcePatch::Add {
+            res_type: ResourcePatchId::Id(RT_RCDATA),
+            res_name: ResourcePatchId::Id(1),
+            lang_id: NSIS_DEFAULT_LANG,
+            data: ResourcePatchData::Bytes(b"CONFLICT".to_vec()),
+            mode: AddResourceMode::FailIfExists,
+        },
+    );
+    b_dup.install(|p| {
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let err_dup = compile_ir_to_bytes(
+        &b_dup.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err_dup, CompileError::InvalidConfig(_)));
+}
+
+#[test]
+fn page_ctl_colors_and_nb_langtables_resolved_name_da_and_preserved_localization() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // Add French via JsonLanguageSource (zero .nlf!) with localized Caption & BtnNext
+    let french_json = r#"{
+        "lang_id": 1036,
+        "name": "French",
+        "codepage": 1252,
+        "strings": {
+            "^SetupCaption": "Installation de $(^Name)",
+            "^NextBtn": "&Suivant >"
+        }
+    }"#;
+    let fr_src = JsonLanguageSource::from_json(french_json);
+
+    let prog_cc = CtlColorsIr::solid(
+        colorref_from_nsis_rgb(0xFF0000),
+        colorref_from_nsis_rgb(0x000000),
+    );
+    let page_cc = CtlColorsIr::transparent(colorref_from_nsis_rgb(0x00AAFF));
+
+    // Name WITHOUT '&' -> `^NameDA` defaults to `"$(^Name)"` and MUST resolve in `NB_LANGTABLES`
+    // to a non-negative `NB_STRINGS` offset pointing directly to `"PlainApp"`!
+    let mut b = InstallerIrBuilder::new("PlainApp", "plain.exe");
+    b.add_language_source(&fr_src).unwrap();
+    // Explicitly put default English Caption in config; `prepare_language_catalog` MUST NOT clobber French!
+    let mut ir = b.build();
+    ir.config.caption = Some("$(^Name) Setup".to_string());
+    let mut pb = InstallerIrBuilder::from_ir(ir);
+    pb.install(|p| {
+        let idx = p.add_ctl_colors(prog_cc);
+        p.page(
+            PageBuilder::directory()
+                .ctl_colors(page_cc)
+                .ctl_colors(prog_cc), // duplicate of prog_cc -> deduplicated!
+        )
+        .page(PageBuilder::inst_files())
+        .section("Main", |s| {
+            s.body(|cb| {
+                cb.set_ctl_colors("$HWNDPARENT", idx);
+            });
+        });
+    });
+
+    let ir = pb.build_validated().unwrap();
+    let (exe, report) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap();
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let pl = decompress_nsis_payload(ov.payload(&exe), CompressionMethod::Zlib, false).unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+
+    // 1. PageIr::ctl_colors wired into NB_CTLCOLORS (deduplicated; index 0 preserved for SetCtlColors)
+    assert_eq!(report.install.ctl_colors_count, 2);
+    assert_eq!(parsed.ctl_colors.len(), 2);
+    assert_eq!(parsed.ctl_colors[0], prog_cc.to_format());
+    assert_eq!(parsed.ctl_colors[1], page_cc.to_format());
+    let set_cc = parsed
+        .entries
+        .iter()
+        .find(|e| e.which == Opcode::SetCtlColors)
+        .unwrap();
+    assert_eq!(set_cc.offsets[1], 0, "program.ctl_colors[0] offset must remain 0");
+
+    // 2. NB_LANGTABLES has NO negative alias refs AND `^NameDA` resolves to `"PlainApp"`
+    for lt in &parsed.lang_tables {
+        for (slot, &off) in lt.strings.iter().enumerate() {
+            assert!(
+                off >= 0,
+                "NB_LANGTABLES lang {} slot {} must not contain unresolved negative alias ref {}",
+                lt.lang_id,
+                slot,
+                off
+            );
+        }
+    }
+    // Find French (1036) table and verify localized Caption was NOT clobbered by default English!
+    let fr_table = parsed
+        .lang_tables
+        .iter()
+        .find(|t| t.lang_id == 1036)
+        .expect("French lang table");
+    // Static slot 1 = LANG_CAPTION (-2), slot 2 = LANG_NAME (-3)
+    let fr_cap_off = fr_table.strings[1] as u32;
+    let fr_cap_tokens = parsed.strings.get_tokens(fr_cap_off).unwrap();
+    assert!(
+        fr_cap_tokens
+            .iter()
+            .any(|t| matches!(t, NsisToken::Literal(s) if s.contains("Installation de "))),
+        "French ^SetupCaption must be preserved, got: {fr_cap_tokens:?}"
+    );
+    let fr_name_off = fr_table.strings[2] as u32;
+    assert_eq!(
+        parsed.strings.get_tokens(fr_name_off).unwrap(),
+        vec![NsisToken::Literal("PlainApp".into())]
+    );
+
+    // Verify `^NameDA` slot (referenced by default DirText `"Setup will install $(^NameDA)..."`)
+    // resolves directly to the same `"PlainApp"` string offset as `^Name`!
+    let en_table = parsed
+        .lang_tables
+        .iter()
+        .find(|t| t.lang_id == 1033)
+        .expect("English lang table");
+    let en_name_off = en_table.strings[2];
+    assert!(
+        en_table.strings[36..].contains(&en_name_off),
+        "resolved ^NameDA slot in NB_LANGTABLES must dereference $(^Name) to PlainApp offset ({en_name_off})"
+    );
+
+    // 3. Name WITH '&' ("Rock & Roll") -> ^NameDA resolves to "Rock && Roll"
+    let mut b_amp = InstallerIrBuilder::new("Rock & Roll", "rock.exe");
+    b_amp.install(|p| {
+        p.page(PageBuilder::directory())
+            .page(PageBuilder::inst_files())
+            .section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+    });
+    let (exe_amp, _) = compile_ir_to_bytes(
+        &b_amp.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+    let ov_amp = parse_installer_overlay(&exe_amp).unwrap();
+    let pl_amp =
+        decompress_nsis_payload(ov_amp.payload(&exe_amp), CompressionMethod::Zlib, false).unwrap();
+    let parsed_amp = parse_header_blocks(&pl_amp.header, true, false);
+    let amp_en = &parsed_amp.lang_tables[0];
+    let has_doubled = amp_en.strings.iter().any(|&off| {
+        off > 0
+            && parsed_amp
+                .strings
+                .get_tokens(off as u32)
+                .is_ok_and(|toks| toks == vec![NsisToken::Literal("Rock && Roll".into())])
+    });
+    assert!(
+        has_doubled,
+        "NB_LANGTABLES must contain resolved ^NameDA 'Rock && Roll'"
+    );
+}
+
+#[test]
+fn manifest_ansi_long_path_rejected_disabled_manifest_stripped_and_rtl_dir_xor() {
+    // 1. ANSI + ManifestLongPathAware::True must be rejected
+    let stub = build_synthetic_dialog_stub(ES_RIGHT, true);
+    let mut b_lpa = InstallerIrBuilder::new("ANSI LPA", "lpa.exe")
+        .unicode(false)
+        .manifest(ManifestSpec {
+            long_path_aware: LongPathAware::True,
+            ..ManifestSpec::default()
+        });
+    b_lpa.install(|p| {
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.nop();
+            });
+        });
+    });
+    let err_lpa = compile_ir_to_bytes(
+        &b_lpa.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub.clone())
+            .write_output(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_lpa, CompileError::InvalidConfig(_)),
+        "ANSI + LongPathAware::True must fail with InvalidConfig, got: {err_lpa:?}"
+    );
+
+    // 2. Disabled manifest strips pre-existing stub `RT_MANIFEST`, AND RTL `IDC_DIR` XOR preserves initial `ES_RIGHT`
+    let arabic = ProgrammaticLanguageSource::new(1025)
+        .name("Arabic")
+        .codepage(1200)
+        .rtl(true);
+    let mut b_strip = InstallerIrBuilder::new("Manifest Strip & RTL", "strip.exe")
+        .manifest(ManifestSpec {
+            xp_style: false,
+            execution_level: ExecutionLevel::None,
+            supported_os: SupportedOsSpec::None,
+            ..ManifestSpec::default()
+        });
+    b_strip.add_language_source(&arabic).unwrap();
+    b_strip.install(|p| {
+        p.page(PageBuilder::directory())
+            .page(PageBuilder::inst_files())
+            .section("S", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+    });
+    let (exe_strip, rep_strip) = compile_ir_to_bytes(
+        &b_strip.build_validated().unwrap(),
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+    let re = ResourceEditor::from_pe_bytes(&exe_strip[..rep_strip.overlay_offset]).unwrap();
+    assert!(
+        re.get_resource(RT_MANIFEST, RT_MANIFEST_ID, NSIS_DEFAULT_LANG)
+            .is_none(),
+        "disabled manifest must remove pre-existing stub RT_MANIFEST"
+    );
+
+    // RTL cloned IDD_DIR at IDD_DIR + 100: original IDC_DIR had ES_RIGHT; ConvertToRTL XORed it off,
+    // and exact lang.cpp:779 XOR restores ES_RIGHT while clearing WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR!
+    let rtl_dir = DialogTemplate::parse(
+        re.get_resource(RT_DIALOG, IDD_DIR + 100, NSIS_DEFAULT_LANG)
+            .expect("RTL IDD_DIR cloned"),
+    )
+    .unwrap();
+    let dir_edit = rtl_dir.get_item(IDC_DIR).expect("IDC_DIR present");
+    assert_ne!(
+        dir_edit.style & ES_RIGHT,
+        0,
+        "exact XOR on ES_RIGHT IDC_DIR must restore ES_RIGHT"
+    );
+    assert_eq!(dir_edit.ex_style & (WS_EX_RTLREADING | WS_EX_LEFTSCROLLBAR), 0);
+}
+
+#[test]
+fn process_pages_default_synthesis_from_catalog_and_global_lfs_and_uninst_subcaptions() {
+    let stub = build_synthetic_pe_stub(false);
+
+    // 1. Default page synthesis via `catalog.has_inner_override(...)` + global LicenseForceSelection
+    let mut b = InstallerIrBuilder::new("Default Pages", "defpages.exe")
+        .license_force_selection(LicenseForceSelection::Checkbox {
+            accept_text: Some("I Agree".into()),
+        });
+    b.set_inner_string(NlfStringId::LicenseText, "Read license")
+        .set_inner_string(NlfStringId::LicenseData, "Terms body")
+        .set_inner_string(NlfStringId::CompText, "Pick components")
+        .set_inner_string(NlfStringId::DirText, "Pick dir");
+    b.install(|p| {
+        // Note: `p.pages` left EMPTY so ProcessPages synthesizes default pages!
+        p.section("S", |s| {
+            s.body(|cb| {
+                cb.write_uninstaller("uninst.exe");
+            });
+        });
+    });
+    // Also test uninstall `SelCom` & `Dir` pages use `SubCaptionOptions` / `SubCaptionDir` (`build.cpp:2022-2025`)
+    b.uninstall(|u| {
+        u.page(PageBuilder::components())
+            .page(PageBuilder::directory())
+            .page(PageBuilder::inst_files())
+            .section("Uninstall", |s| {
+                s.body(|cb| {
+                    cb.nop();
+                });
+            });
+    });
+    // Override SubCaptionOptions (index 1) and SubCaptionDir (index 2)
+    let mut ir = b.build();
+    ir.config.subcaptions[1] = Some(": Custom Options SubCap".into());
+    ir.config.subcaptions[2] = Some(": Custom Dir SubCap".into());
+    ir.validate().unwrap();
+
+    let (exe, _) = compile_ir_to_bytes(
+        &ir,
+        &CompileOptions::new()
+            .with_stub_bytes(stub)
+            .write_output(false),
+    )
+    .unwrap();
+    let ov = parse_installer_overlay(&exe).unwrap();
+    let pl = decompress_nsis_payload(ov.payload(&exe), CompressionMethod::Zlib, false).unwrap();
+    let parsed = parse_header_blocks(&pl.header, true, false);
+
+    // Synthesized: License (IDD_LICENSE_FSCB via global LFS!), Components, Directory, InstFiles, Completed
+    assert_eq!(parsed.pages.len(), 5);
+    assert_eq!(parsed.pages[0].wndproc(), Some(PageWndProc::License));
+    assert_eq!(parsed.pages[0].dlg_id, IDD_LICENSE_FSCB as i32);
+    assert_ne!(parsed.pages[0].flags & PF_LICENSE_FORCE_SELECTION, 0);
+    assert_eq!(parsed.pages[1].wndproc(), Some(PageWndProc::SelCom));
+    assert_eq!(parsed.pages[1].dlg_id, IDD_SELCOM as i32);
+    assert_eq!(parsed.pages[2].wndproc(), Some(PageWndProc::Dir));
+    assert_eq!(parsed.pages[2].dlg_id, IDD_DIR as i32);
+    assert_eq!(parsed.pages[3].wndproc(), Some(PageWndProc::InstFiles));
+    assert_eq!(parsed.pages[4].wndproc(), Some(PageWndProc::Completed));
+
+    // Reconstruct uninstaller and verify its SelCom & Dir captions used SubCaptionOptions & SubCaptionDir!
+    let wu = parsed
+        .entries
+        .iter()
+        .find(|e| e.which == Opcode::WriteUninstaller)
+        .unwrap();
+    let unicon_pos = pl
+        .entries
+        .iter()
+        .position(|e| e.offset == wu.offsets[1] as u32)
+        .unwrap();
+    let mut u_exe = exe[..ov.overlay_offset].to_vec();
+    IconEditor::apply_uninstaller_icon_patch(&mut u_exe, &pl.entries[unicon_pos].data).unwrap();
+    u_exe.extend_from_slice(&pl.entries[unicon_pos + 1].data);
+    let u_ov = parse_installer_overlay(&u_exe).unwrap();
+    let u_pl =
+        decompress_nsis_payload(u_ov.payload(&u_exe), CompressionMethod::Zlib, false).unwrap();
+    let u_parsed = parse_header_blocks(&u_pl.header, true, false);
+    assert_eq!(u_parsed.pages[0].wndproc(), Some(PageWndProc::SelCom));
+    assert_eq!(u_parsed.pages[1].wndproc(), Some(PageWndProc::Dir));
+
+    let resolve_page_caption = |cap_ref: i32| -> Vec<NsisToken> {
+        let slot = (-cap_ref - 1) as usize;
+        let off = u_parsed.lang_tables[0].strings[slot] as u32;
+        u_parsed.strings.get_tokens(off).unwrap()
+    };
+    assert_eq!(
+        resolve_page_caption(u_parsed.pages[0].caption),
+        vec![NsisToken::Literal(": Custom Options SubCap".into())],
+        "uninstall Components page must use SubCaptionOptions (build.cpp:2023)"
+    );
+    assert_eq!(
+        resolve_page_caption(u_parsed.pages[1].caption),
+        vec![NsisToken::Literal(": Custom Dir SubCap".into())],
+        "uninstall Directory page must use SubCaptionDir (build.cpp:2025)"
+    );
+
+    // Silence unused import warning if PageKind isn't otherwise named directly
+    let _ = PageKind::License;
 }
 

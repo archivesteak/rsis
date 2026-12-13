@@ -138,12 +138,20 @@ impl IconGroup {
         group_id: u16,
         lang_id: u16,
     ) -> Result<Self> {
-        let group_bytes = editor
-            .get_resource(RT_GROUP_ICON, group_id, lang_id)
+        let found_lang = editor
+            .resource_exists(RT_GROUP_ICON, group_id, lang_id)
+            .or_else(|| editor.resource_exists(RT_GROUP_ICON, group_id, ANY_LANG_ID))
             .ok_or_else(|| PeError::ResourceNotFound {
                 res_type: format!("#{RT_GROUP_ICON}"),
                 name: format!("#{group_id}"),
                 lang: lang_id,
+            })?;
+        let group_bytes = editor
+            .get_resource(RT_GROUP_ICON, group_id, found_lang)
+            .ok_or_else(|| PeError::ResourceNotFound {
+                res_type: format!("#{RT_GROUP_ICON}"),
+                name: format!("#{group_id}"),
+                lang: found_lang,
             })?;
 
         if group_bytes.len() < SIZEOF_ICON_GROUP_HEADER {
@@ -169,12 +177,12 @@ impl IconGroup {
             let rsrc_id = reader.read_u16("GRPICONDIRENTRY.nID")?;
 
             let raw = editor
-                .get_resource(RT_ICON, rsrc_id, lang_id)
+                .get_resource(RT_ICON, rsrc_id, found_lang)
                 .or_else(|| editor.get_resource(RT_ICON, rsrc_id, ANY_LANG_ID))
                 .ok_or_else(|| PeError::ResourceNotFound {
                     res_type: format!("#{RT_ICON}"),
                     name: format!("#{rsrc_id}"),
-                    lang: lang_id,
+                    lang: found_lang,
                 })?;
 
             let expected_size = meta.raw_size as usize;
@@ -480,17 +488,26 @@ impl IconEditor {
         let re = ResourceEditor::from_pe_bytes(inst_pe)?;
         let mut seeker = 0usize;
 
-        // 1. Patch RT_GROUP_ICON offset
-        let group_offset = re
-            .get_resource_offset(RT_GROUP_ICON, main_icon_id, lang_id)
+        // 1. Resolve actual LANGID of RT_GROUP_ICON (supporting ANY_LANG_ID / LANGID=0 fallback)
+        let found_lang = re
+            .resource_exists(RT_GROUP_ICON, main_icon_id, lang_id)
+            .or_else(|| re.resource_exists(RT_GROUP_ICON, main_icon_id, ANY_LANG_ID))
             .ok_or_else(|| PeError::ResourceNotFound {
                 res_type: format!("#{RT_GROUP_ICON}"),
                 name: format!("#{main_icon_id}"),
                 lang: lang_id,
             })?;
-        let group_real_size = re
-            .get_resource_size(RT_GROUP_ICON, main_icon_id, lang_id)
-            .unwrap_or(0);
+        let group_entry = re
+            .get_resource_entry(RT_GROUP_ICON, main_icon_id, found_lang)
+            .ok_or_else(|| PeError::ResourceNotFound {
+                res_type: format!("#{RT_GROUP_ICON}"),
+                name: format!("#{main_icon_id}"),
+                lang: found_lang,
+            })?;
+        let group_offset = group_entry.file_offset.ok_or_else(|| {
+            PeError::InvalidIcon("missing file offset for RT_GROUP_ICON resource".into())
+        })?;
+        let group_real_size = group_entry.data.len();
 
         let group_size = read_u32_at(uninst_icon_data, seeker, "uninst icon group size")? as usize;
         if group_real_size < group_size {
@@ -522,13 +539,19 @@ impl IconEditor {
                 break;
             }
 
-            let offset = re
-                .get_resource_offset(RT_ICON, icon_index, lang_id)
+            let icon_entry = re
+                .get_resource_entry(RT_ICON, icon_index, found_lang)
+                .or_else(|| re.get_resource_entry(RT_ICON, icon_index, ANY_LANG_ID))
                 .ok_or_else(|| PeError::ResourceNotFound {
                     res_type: format!("#{RT_ICON}"),
                     name: format!("#{icon_index}"),
-                    lang: lang_id,
+                    lang: found_lang,
                 })?;
+            let offset = icon_entry.file_offset.ok_or_else(|| {
+                PeError::InvalidIcon(format!(
+                    "missing file offset for RT_ICON #{icon_index} resource"
+                ))
+            })?;
 
             if (offset as usize).saturating_add(size) > inst_pe.len() {
                 return Err(PeError::InvalidIcon(format!(
@@ -536,9 +559,7 @@ impl IconEditor {
                 )));
             }
 
-            let real_size = re
-                .get_resource_size(RT_ICON, icon_index, lang_id)
-                .unwrap_or(0);
+            let real_size = icon_entry.data.len();
             if real_size < size {
                 return Err(PeError::InvalidIcon(format!(
                     "invalid icon #{icon_index} size: installer has {real_size} bytes, uninstaller needs {size}"

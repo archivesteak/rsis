@@ -6,6 +6,7 @@
 //! scanning (`crate::pe::DllExportReader`), localization (`crate::lang::NlfFileSource`), and all
 //! NSIS attributes, pages, sections, functions, and script instructions.
 
+mod ascii_ci;
 pub mod compiler;
 pub mod error;
 pub mod lexer;
@@ -96,6 +97,42 @@ impl NsiFrontend {
     ) -> Result<CompileResult> {
         let nsis_dir = self.effective_nsis_dir(options);
         NsiCompiler::compile_str(content, virtual_name, nsis_dir, self.no_config, options)
+    }
+
+    /// Preprocess an `.nsi` file on disk (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`),
+    /// returning the preprocessed script text.
+    ///
+    /// When `safe_mode` is `true`, unsafe directives (`!system`, `!execute`, `!makensis`,
+    /// `!packhdr`, `!finalize`, `!uninstfinalize`, `!tempfile`, `!delfile`, `!appendfile`)
+    /// are emitted verbatim without executing.
+    pub fn preprocess_file(
+        &self,
+        path: &Path,
+        options: &FrontendOptions,
+        safe_mode: bool,
+    ) -> Result<String> {
+        let nsis_dir = self.effective_nsis_dir(options);
+        NsiCompiler::preprocess_file(path, nsis_dir, self.no_config, options, safe_mode)
+    }
+
+    /// Preprocess an in-memory `.nsi` script (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`),
+    /// returning the preprocessed script text.
+    pub fn preprocess_str(
+        &self,
+        content: &str,
+        virtual_name: &str,
+        options: &FrontendOptions,
+        safe_mode: bool,
+    ) -> Result<String> {
+        let nsis_dir = self.effective_nsis_dir(options);
+        NsiCompiler::preprocess_str(
+            content,
+            virtual_name,
+            nsis_dir,
+            self.no_config,
+            options,
+            safe_mode,
+        )
     }
 }
 

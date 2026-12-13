@@ -31,7 +31,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use rsis::format::{CallbackKind, DEL_DIR, FH_FLAGS_SILENT, NSIS_MAX_STRLEN};
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -67,7 +67,7 @@ use crate::resource_ids::{MSG_ERROR_WRITING_TEMP, MSG_UNINST_INIT_ERROR};
 use crate::state::{ActiveStateGuard, StubState};
 use crate::string_eval::get_nsis_string;
 use crate::tchar::{
-    add_trailing_slash, from_wide, from_wide_ptr, to_wide, trim_slash_to_end,
+    add_trailing_slash, from_wide, from_wide_ptr, push_u16_hex_upper, to_wide, trim_slash_to_end,
     validate_filename_str, validpathspec,
 };
 use crate::ui::ui_doinstall;
@@ -108,7 +108,8 @@ fn resolve_temp_dir() -> Option<String> {
     unsafe {
         GetWindowsDirectoryW(win_buf.as_mut_ptr(), (NSIS_MAX_STRLEN - 5) as u32);
     }
-    let mut win_temp = format!("{}\\Temp", from_wide(&win_buf));
+    let mut win_temp = from_wide(&win_buf);
+    win_temp.push_str("\\Temp");
     if let Some(probe_file) = validate_temp_dir(&mut win_temp) {
         let w = to_wide(&probe_file);
         unsafe {
@@ -125,7 +126,8 @@ fn resolve_temp_dir() -> Option<String> {
     unsafe {
         GetTempPathW((NSIS_MAX_STRLEN - 4) as u32, low_buf.as_mut_ptr());
     }
-    let mut low_temp = format!("{}Low", from_wide(&low_buf));
+    let mut low_temp = from_wide(&low_buf);
+    low_temp.push_str("Low");
     let k_temp = to_wide("TEMP");
     let k_tmp = to_wide("TMP");
     let v_low = to_wide(&low_temp);
@@ -148,13 +150,13 @@ fn resolve_temp_dir() -> Option<String> {
 /// - `Ok(true)` if we should continue running the uninstaller UI/logic (`_?=` was present)
 /// - `Ok(false)` if we spawned the temporary copy and should exit cleanly
 /// - `Err(msg)` on fatal uninstaller initialization error
-fn handle_uninstaller_bootstrap(state: &mut StubState) -> Result<bool, &'static str> {
+fn handle_uninstaller_bootstrap(state: &StubState) -> Result<bool, &'static str> {
     let cmdline = state.cmdline();
     if let Some((prefix, orig_dir)) = extract_uninstaller_orig_dir(&cmdline) {
-        let prefix_owned = prefix.to_string();
-        let orig_dir_owned = orig_dir.to_string();
+        let prefix_owned = String::from(prefix);
+        let orig_dir_owned = String::from(orig_dir);
         state.set_cmdline(&prefix_owned);
-        if is_valid_instpath(state.header.flags, &orig_dir_owned) {
+        if is_valid_instpath(state.header_flags(), &orig_dir_owned) {
             state.set_instdir(&orig_dir_owned);
             state.set_outdir(&orig_dir_owned);
             return Ok(true);
@@ -165,13 +167,17 @@ fn handle_uninstaller_bootstrap(state: &mut StubState) -> Result<bool, &'static 
     // Copy self to %TEMP%\~nsu%X.tmp\Un.exe and re-launch with _?=<orig_dir>
     let admin = user_is_admin_grp_member();
     let base_temp = state.temp_dir_var();
-    let real_cmds = state.real_cmds.clone();
-    state.set_var(0, &real_cmds);
+    state.set_var(0, &state.real_cmds);
 
     if state.instdir().is_empty() {
         let exedir = state.exedir();
         state.set_instdir(&exedir);
     }
+
+    let (str_uninstchild, str_uninstcmd) = {
+        let core = state.lock_core();
+        (core.header.str_uninstchild, core.header.str_uninstcmd)
+    };
 
     let exe_path = state.exe_path();
     let exe_path_w = to_wide(&exe_path);
@@ -179,9 +185,14 @@ fn handle_uninstaller_bootstrap(state: &mut StubState) -> Result<bool, &'static 
     for tries in 1u16..=u16::MAX {
         let mut retry = 0u32;
         loop {
-            let sub_temp = format!("{base_temp}~nsu{tries:X}.tmp");
+            let mut sub_temp = String::with_capacity(base_temp.len() + 14);
+            sub_temp.push_str(&base_temp);
+            sub_temp.push_str("~nsu");
+            push_u16_hex_upper(&mut sub_temp, tries);
+            sub_temp.push_str(".tmp");
+
             state.set_temp_dir_var(&sub_temp);
-            let unexe = get_nsis_string(state, state.header.str_uninstchild);
+            let unexe = get_nsis_string(state, str_uninstchild);
             let unexe_w = to_wide(&unexe);
 
             let ec = if admin {
@@ -213,7 +224,7 @@ fn handle_uninstaller_bootstrap(state: &mut StubState) -> Result<bool, &'static 
 
             if unsafe { CopyFileW(exe_path_w.as_ptr(), unexe_w.as_ptr(), 1) } != 0 {
                 move_file_on_reboot(&unexe, None, state);
-                let unexecmd = get_nsis_string(state, state.header.str_uninstcmd);
+                let unexecmd = get_nsis_string(state, str_uninstcmd);
                 if let Some(h_proc) = my_create_process(&unexecmd) {
                     unsafe {
                         CloseHandle(h_proc);
@@ -232,8 +243,8 @@ fn handle_uninstaller_bootstrap(state: &mut StubState) -> Result<bool, &'static 
 }
 
 /// Triggers system reboot when `EW_REBOOT` was invoked (`Main.c` lines 447-466).
-fn perform_reboot_if_requested(state: &mut StubState) {
-    if state.exec_flags().reboot_called == 0 {
+fn perform_reboot_if_requested(state: &StubState) {
+    if state.exec_flags_snapshot().reboot_called == 0 {
         return;
     }
 
@@ -326,9 +337,7 @@ fn run_stub() -> u32 {
 
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let mut state = StubState::new(hinstance, os_info);
-    state.ole_hr = ole_hr;
-
-    let _guard = ActiveStateGuard::install(&mut state);
+    state.set_ole_hr(ole_hr);
 
     // Parse raw Windows command line
     let raw_cmdline = unsafe {
@@ -339,7 +348,7 @@ fn run_stub() -> u32 {
     state.set_cmdline(&parsed_cmd.state_command_line);
     state.real_cmds = parsed_cmd.real_cmds;
     if parsed_cmd.silent {
-        state.exec_flags_mut().silent = 1;
+        state.with_exec_flags(|ef| ef.silent = 1);
     }
     if let Some(ref d) = parsed_cmd.install_dir {
         state.set_instdir(d);
@@ -381,34 +390,40 @@ fn run_stub() -> u32 {
         ) {
             Ok(loaded) => {
                 if (loaded.effective_flags & FH_FLAGS_SILENT) != 0 {
-                    state.exec_flags_mut().silent |= FH_FLAGS_SILENT as i32;
+                    state.with_exec_flags(|ef| ef.silent |= FH_FLAGS_SILENT as i32);
                 }
                 state.apply_parsed_headers(
                     loaded.first_header,
                     loaded.blocks,
                     loaded.datablock,
                 );
-
-                let should_run_ui = if state.is_uninstaller {
-                    match handle_uninstaller_bootstrap(&mut state) {
-                        Ok(proceed) => proceed,
-                        Err(msg) => {
-                            fatal_err = Some(msg);
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-
-                if should_run_ui {
-                    state.exec_flags_mut().errlvl = -1;
-                    ret = ui_doinstall(&mut state);
-                }
             }
             Err(e) => {
                 fatal_err = Some(e.nsis_message());
             }
+        }
+    }
+
+    // From this point on, `state` is strictly shared (`&StubState`); no `&mut StubState` exists.
+    let state = state;
+    let _guard = ActiveStateGuard::install(&state);
+
+    if fatal_err.is_none() {
+        let should_run_ui = if state.is_uninstaller {
+            match handle_uninstaller_bootstrap(&state) {
+                Ok(proceed) => proceed,
+                Err(msg) => {
+                    fatal_err = Some(msg);
+                    false
+                }
+            }
+        } else {
+            true
+        };
+
+        if should_run_ui {
+            state.with_exec_flags(|ef| ef.errlvl = -1);
+            ret = ui_doinstall(&state);
         }
     }
 
@@ -426,9 +441,9 @@ fn run_stub() -> u32 {
         return 2;
     }
 
-    perform_reboot_if_requested(&mut state);
+    perform_reboot_if_requested(&state);
 
-    let errlvl = state.exec_flags().errlvl;
+    let errlvl = state.exec_flags_snapshot().errlvl;
     if errlvl != -1 {
         errlvl as u32
     } else {
@@ -442,6 +457,3 @@ fn main() {
         ExitProcess(code);
     }
 }
-
-// Keep unused imports clean for test/non-test builds
-const _: fn(BOOL) -> bool = |b| b != 0;

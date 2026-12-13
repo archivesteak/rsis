@@ -5,15 +5,16 @@
 //! Faithfully mirrors `CEXEBuild::init_shellconstantvalues`, `CEXEBuild::add_string`,
 //! `CEXEBuild::ps_addtstack`, and `ExeHeadStringList` from `ref/nsis/Source/build.cpp`.
 
-use encoding_rs::{Encoding, WINDOWS_1252};
+use encoding_rs::Encoding;
 use indexmap::IndexMap;
 use crate::format::strings::{
     encode_nsis_string_ansi_with_encoding, encode_nsis_string_unicode, NsisToken, StringTable,
 };
+use crate::format::FormatError;
 use crate::ir::VariableTable;
 use crate::lang::{
-    encoding_for_codepage, parse_direct_lang_ref, LangTablePlanner, ResolvedLangTables,
-    DEFAULT_ASCII_CODEPAGE,
+    encoding_for_codepage, is_unicode_codepage, parse_direct_lang_ref, LangError, LangTablePlanner,
+    ResolvedLangTables,
 };
 
 use crate::compiler::error::CompileError;
@@ -69,6 +70,7 @@ const CSIDL_CDBURN_AREA: u8 = 0x3B;
 pub(crate) struct StringPool {
     table: StringTable,
     unicode: bool,
+    default_codepage: u32,
     shell_constants: IndexMap<String, (u8, u8)>,
 }
 
@@ -76,30 +78,42 @@ impl StringPool {
     /// Construct a new `StringPool` and pre-register the 6 NSIS shell-constant strings
     /// (`ProgramFilesDir`, `CommonFilesDir`, `C:\Program Files`, `$PROGRAMFILES`,
     /// `$PROGRAMFILES\Common Files`, `$COMMONFILES`) in exact `build.cpp:443-491` order.
-    pub(crate) fn new(unicode: bool, is_64bit: bool) -> Result<Self, CompileError> {
+    pub(crate) fn new(
+        unicode: bool,
+        is_64bit: bool,
+        default_codepage: u32,
+    ) -> Result<Self, CompileError> {
         let mut pool = Self {
             table: StringTable::new(unicode),
             unicode,
+            default_codepage,
             shell_constants: build_base_shell_constants(),
         };
         pool.init_programfiles_constants(is_64bit)?;
         Ok(pool)
     }
 
+    /// Return the default ANSI codepage for this string pool (from `LanguageCatalog::default_codepage`).
+    #[inline]
+    pub(crate) fn default_codepage(&self) -> u32 {
+        self.default_codepage
+    }
+
     fn init_programfiles_constants(&mut self, is_64bit: bool) -> Result<(), CompileError> {
         let reg: u8 = 0x80;
         let r32: u8 = if is_64bit { 0xC0 } else { reg };
         let r64: u8 = r32 ^ 0x40;
+        let default_cp = self.default_codepage;
 
         let empty_vars = VariableTable::new();
         let mut dummy_resolve = |_name: &str| -> Result<Option<i32>, CompileError> { Ok(None) };
 
-        let pf = self.add_unprocessed("ProgramFilesDir", DEFAULT_ASCII_CODEPAGE)?;
-        let cf = self.add_unprocessed("CommonFilesDir", DEFAULT_ASCII_CODEPAGE)?;
+        let pf = self.add_unprocessed("ProgramFilesDir", default_cp)?;
+        let cf = self.add_unprocessed("CommonFilesDir", default_cp)?;
         let pf_def = self.add_processed_with(
             "C:\\Program Files",
             &empty_vars,
-            DEFAULT_ASCII_CODEPAGE,
+            default_cp,
             &mut dummy_resolve,
         )?;
 
@@ -117,7 +131,7 @@ impl StringPool {
         let pf_var = self.add_processed_with(
             "$PROGRAMFILES",
             &empty_vars,
-            DEFAULT_ASCII_CODEPAGE,
+            default_cp,
             &mut dummy_resolve,
         )?;
         if !(0..=0xFF).contains(&pf_var) {
@@ -140,7 +154,7 @@ impl StringPool {
         let cf_def = self.add_processed_with(
             "$PROGRAMFILES\\Common Files",
             &empty_vars,
-            DEFAULT_ASCII_CODEPAGE,
+            default_cp,
             &mut dummy_resolve,
         )?;
         if !(0..=0xFF).contains(&cf_def) {
@@ -154,7 +168,7 @@ impl StringPool {
         let cf_var = self.add_processed_with(
             "$COMMONFILES",
             &empty_vars,
-            DEFAULT_ASCII_CODEPAGE,
+            default_cp,
             &mut dummy_resolve,
         )?;
         if !(0..=0xFF).contains(&cf_var) {
@@ -195,7 +209,8 @@ impl StringPool {
         variables: &VariableTable,
         planner: &mut LangTablePlanner,
     ) -> Result<i32, CompileError> {
-        self.add_processed_with(text, variables, DEFAULT_ASCII_CODEPAGE, &mut |name| {
+        let default_cp = self.default_codepage;
+        self.add_processed_with(text, variables, default_cp, &mut |name| {
             let neg = planner.define_lang_string(name)?;
             Ok(Some(neg))
         })
@@ -315,7 +330,7 @@ impl StringPool {
         let encoded = if self.unicode {
             encode_nsis_string_unicode(&tokens)?
         } else {
-            let enc = ansi_encoding(codepage);
+            let enc = ansi_encoding(codepage)?;
             encode_nsis_string_ansi_with_encoding(&tokens, enc)?
         };
         let off = self.table.add_raw(&encoded)?;
@@ -453,17 +468,19 @@ fn flush_lit(lit: &mut String, tokens: &mut Vec<NsisToken>) {
     }
 }
 
-fn ansi_encoding(codepage: u32) -> &'static Encoding {
-    encoding_for_codepage(codepage).unwrap_or(WINDOWS_1252)
+fn ansi_encoding(codepage: u32) -> Result<&'static Encoding, CompileError> {
+    if is_unicode_codepage(codepage) {
+        return Err(CompileError::Lang(LangError::UnsupportedCodepage(codepage)));
+    }
+    encoding_for_codepage(codepage)
+        .ok_or(CompileError::Lang(LangError::UnsupportedCodepage(codepage)))
 }
 
 fn encode_raw_utf16le(text: &str) -> Result<Vec<u8>, CompileError> {
     let mut out = Vec::with_capacity(text.len() * 2);
     for cu in text.encode_utf16() {
         if cu == 0 {
-            return Err(CompileError::Format(
-                crate::format::FormatError::EmbeddedNull,
-            ));
+            return Err(CompileError::Format(FormatError::EmbeddedNull));
         }
         out.extend_from_slice(&cu.to_le_bytes());
     }
@@ -472,17 +489,18 @@ fn encode_raw_utf16le(text: &str) -> Result<Vec<u8>, CompileError> {
 
 fn encode_raw_ansi(text: &str, codepage: u32) -> Result<Vec<u8>, CompileError> {
     if text.contains('\0') {
-        return Err(CompileError::Format(
-            crate::format::FormatError::EmbeddedNull,
-        ));
+        return Err(CompileError::Format(FormatError::EmbeddedNull));
     }
-    let enc = ansi_encoding(codepage);
-    let (encoded, _, _had_errors) = enc.encode(text);
+    let enc = ansi_encoding(codepage)?;
+    let (encoded, _, had_errors) = enc.encode(text);
+    if had_errors {
+        return Err(CompileError::Format(FormatError::AnsiEncodingFailed {
+            encoding: enc.name(),
+        }));
+    }
     let bytes = encoded.into_owned();
     if bytes.contains(&0) {
-        return Err(CompileError::Format(
-            crate::format::FormatError::EmbeddedNull,
-        ));
+        return Err(CompileError::Format(FormatError::EmbeddedNull));
     }
     Ok(bytes)
 }

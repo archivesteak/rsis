@@ -20,23 +20,30 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, FILETIME, GENERIC_WRITE, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE,
     LPARAM, WPARAM,
 };
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC,
     DEFAULT_CHARSET, LOGFONTW, LOGPIXELSY,
 };
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
+use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::Storage::FileSystem::{
     CompareFileTime, DeleteFileW, FindClose, FindFirstFileW, FindNextFileW, GetFullPathNameW,
-    GetShortPathNameW, MoveFileW, ReadFile, SearchPathW, SetFileAttributesW, SetFilePointer,
-    SetFileTime, CREATE_ALWAYS, CREATE_NEW, FILE_CURRENT, WIN32_FIND_DATAW,
+    GetShortPathNameW, MoveFileW, SearchPathW, SetFileAttributesW, SetFilePointer, SetFileTime,
+    CREATE_ALWAYS, CREATE_NEW, FILE_CURRENT, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Environment::{ExpandEnvironmentStringsW, SetCurrentDirectoryW};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use windows_sys::Win32::System::Registry::RegSetValueExA;
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
+use windows_sys::Win32::System::Registry::RegSetValueExW;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegEnumKeyW, RegEnumValueW, RegQueryValueExW, RegSetValueExW,
-    KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegDeleteValueW, RegEnumKeyW, RegEnumValueW, RegQueryValueExW, KEY_READ,
+    KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::Sleep;
 use windows_sys::Win32::System::WindowsProgramming::{
@@ -47,20 +54,29 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, FO_COPY, SEE_MASK_NOCLOSEPROCESS, SHFILEOPSTRUCTW,
 };
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageA, SendMessageTimeoutA};
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
+use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClientRect, GetDlgItem, IsWindow, LoadImageW, PostQuitMessage, SendMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, GWLP_USERDATA, IDIGNORE, IDOK, IDRETRY,
-    IMAGE_BITMAP, MB_ICONSTOP, MB_OK, SMTO_NORMAL, STM_SETIMAGE, WM_SETREDRAW,
+    SetForegroundWindow, ShowWindow, GWLP_USERDATA, IDIGNORE, IDOK, IDRETRY, IMAGE_BITMAP,
+    MB_ICONSTOP, MB_OK, SMTO_NORMAL, STM_SETIMAGE, WM_SETREDRAW,
 };
 
-use crate::components::{get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type};
-use crate::plugin::{exch_stack, pop_stack, push_stack, PluginEntryFn};
+use crate::components::{
+    get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type,
+};
+use crate::plugin::PluginEntryFn;
 use crate::resource_ids::EXEC_ERROR;
 use crate::state::StubState;
 use crate::string_eval::{get_nsis_filename, get_nsis_string};
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use crate::tchar::acp_bytes_to_str;
 use crate::tchar::{
-    add_trailing_slash, format_nsis_int, from_wide, iptrtostr, myatoi, myitoa, str_to_acp_bytes,
-    strtoiptr, to_acp_nul, to_wide, validate_filename_str, validpathspec, IS_UNICODE, TChar,
+    add_trailing_slash, format_nsis_int, from_wide, iptrtostr, myatoi, myitoa, push_u32_dec,
+    str_to_acp_bytes, strtoiptr, to_acp_nul, to_wide, tstr_eq_ignore_case, validate_filename_str,
+    validpathspec, IS_UNICODE, TChar,
 };
 use crate::ui::{set_window_long_ptr, update_status_text};
 use crate::win32_util::{
@@ -84,7 +100,7 @@ fn resolve_addr(state: &StubState, v: i32) -> i32 {
 
 /// Executes NSIS bytecode starting at entry index `pos`, updating optional `hwnd_progress`.
 /// Returns `0` on normal `EW_RET` / completion, or `EXEC_ERROR` on `Abort`/`Quit`/error.
-pub fn execute_code_segment(state: &mut StubState, mut pos: i32, hwnd_progress: HWND) -> i32 {
+pub fn execute_code_segment(state: &StubState, mut pos: i32, hwnd_progress: HWND) -> i32 {
     while pos >= 0 && (pos as usize) < state.entries.len() {
         let entry = state.entries[pos as usize];
         if entry.which == Opcode::Ret {
@@ -107,12 +123,15 @@ pub fn execute_code_segment(state: &mut StubState, mut pos: i32, hwnd_progress: 
         }
 
         if !hwnd_progress.is_null() {
-            state.progress_bar_pos = state.progress_bar_pos.wrapping_add(rv);
-            let denom = state.progress_bar_len;
-            let scaled = if denom > 0 {
-                ((state.progress_bar_pos as i64 * 30000) / denom as i64).clamp(0, 30000) as usize
-            } else {
-                0
+            let scaled = {
+                let mut core = state.lock_core();
+                core.progress_bar_pos = core.progress_bar_pos.wrapping_add(rv);
+                let denom = core.progress_bar_len;
+                if denom > 0 {
+                    ((core.progress_bar_pos as i64 * 30000) / denom as i64).clamp(0, 30000) as usize
+                } else {
+                    0
+                }
             };
             unsafe {
                 SendMessageW(hwnd_progress, PBM_SETPOS, scaled, 0);
@@ -123,8 +142,8 @@ pub fn execute_code_segment(state: &mut StubState, mut pos: i32, hwnd_progress: 
 }
 
 /// Executes one of the 10 built-in script callbacks (`CB_*`).
-pub fn execute_callback_function(state: &mut StubState, cb: CallbackKind) -> i32 {
-    let addr = state.header.callback(cb);
+pub fn execute_callback_function(state: &StubState, cb: CallbackKind) -> i32 {
+    let addr = state.lock_core().header.callback(cb);
     execute_code_segment(state, addr, null_mut())
 }
 
@@ -143,8 +162,39 @@ fn get_hwnd_from_parm(state: &StubState, strtab: i32) -> HWND {
     get_int_ptr_from_parm(state, strtab) as HWND
 }
 
+/// Shared slicing logic for `EW_ASSIGNVAR` (`StrCpy`) over native `TChar` units (`u16` or `u8`).
+fn slice_tchar_units<'a, T>(units: &'a [T], maxlen_str: &str, start_raw: i32) -> &'a [T] {
+    let srclen = units.len() as i32;
+    let mut newlen = if maxlen_str.is_empty() {
+        srclen
+    } else {
+        myatoi(maxlen_str)
+    };
+    if newlen == 0 {
+        return &[];
+    }
+    let mut start = start_raw;
+    if start < 0 {
+        start += srclen;
+    }
+    if start < 0 {
+        return &[];
+    }
+    let start_u = start.min(srclen) as usize;
+    let tail = &units[start_u..];
+    let tail_len = tail.len() as i32;
+    if newlen < 0 {
+        newlen += tail_len;
+    }
+    if newlen <= 0 {
+        return &[];
+    }
+    let take_n = (newlen as usize).min(tail.len()).min(NSIS_MAX_STRLEN - 1);
+    &tail[..take_n]
+}
+
 /// Executes a single NSIS bytecode instruction (`ExecuteEntry` in `exec.c`).
-pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
+pub fn execute_entry(state: &StubState, entry: Entry) -> i32 {
     let p = entry.offsets;
     let parm0 = p[0];
     let parm1 = p[1];
@@ -170,8 +220,8 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         }
 
         Opcode::Quit => {
-            state.quit_flag += 1;
-            if !state.hwnd_parent.is_null() {
+            state.inc_quit_flag();
+            if !state.hwnd_parent().is_null() {
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -196,22 +246,25 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         }
 
         Opcode::BringToFront => {
-            if !state.hwnd_parent.is_null() {
+            let parent = state.hwnd_parent();
+            if !parent.is_null() {
                 unsafe {
-                    SetForegroundWindow(state.hwnd_parent);
+                    SetForegroundWindow(parent);
                 }
             }
         }
 
         Opcode::ChDetailsView => {
-            if !state.hwnd_inst_button.is_null() {
+            let btn = state.hwnd_inst_button();
+            if !btn.is_null() {
                 unsafe {
-                    ShowWindow(state.hwnd_inst_button, parm1);
+                    ShowWindow(btn, parm1);
                 }
             }
-            if !state.hwnd_inst_list.is_null() {
+            let list = state.hwnd_inst_list();
+            if !list.is_null() {
                 unsafe {
-                    ShowWindow(state.hwnd_inst_list, parm0);
+                    ShowWindow(list, parm0);
                 }
             }
         }
@@ -253,20 +306,26 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         Opcode::SetFlag => {
             if parm2 <= 0 {
                 let cur = state.get_flag_by_id(parm0);
-                if parm2 < 0 {
-                    state.status_update_hack = cur;
-                } else if let Some(fid) = ExecFlagId::from_u32(parm0 as u32) {
-                    state.exec_flags_last_used.set_field(fid, cur);
-                }
                 let val = get_int_from_parm(state, parm1);
+                {
+                    let mut core = state.lock_core();
+                    if parm2 < 0 {
+                        core.status_update_hack = cur;
+                    } else if let Some(fid) = ExecFlagId::from_u32(parm0 as u32) {
+                        core.exec_flags_last_used.set_field(fid, cur);
+                    }
+                }
                 state.set_flag_by_id(parm0, val);
             } else {
-                let restored = if parm3 < 0 {
-                    state.status_update_hack
-                } else {
-                    ExecFlagId::from_u32(parm0 as u32)
-                        .map(|fid| state.exec_flags_last_used.get_field(fid))
-                        .unwrap_or(0)
+                let restored = {
+                    let core = state.lock_core();
+                    if parm3 < 0 {
+                        core.status_update_hack
+                    } else {
+                        ExecFlagId::from_u32(parm0 as u32)
+                            .map(|fid| core.exec_flags_last_used.get_field(fid))
+                            .unwrap_or(0)
+                    }
                 };
                 state.set_flag_by_id(parm0, restored);
             }
@@ -323,8 +382,8 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                         let actual_name = from_wide(&fd.cFileName);
                         let prefix_units =
                             unsafe { file_part.offset_from(out_buf.as_ptr()) }.max(0) as usize;
-                        let prefix = String::from_utf16_lossy(&out_buf[..prefix_units]);
-                        result = format!("{prefix}{actual_name}");
+                        result = String::from_utf16_lossy(&out_buf[..prefix_units]);
+                        result.push_str(&actual_name);
                     } else {
                         exec_error += 1;
                         result.clear();
@@ -334,7 +393,11 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                     let res_w = to_wide(&result);
                     let mut short_buf = [0u16; NSIS_MAX_STRLEN];
                     let sn = unsafe {
-                        GetShortPathNameW(res_w.as_ptr(), short_buf.as_mut_ptr(), short_buf.len() as u32)
+                        GetShortPathNameW(
+                            res_w.as_ptr(),
+                            short_buf.as_mut_ptr(),
+                            short_buf.len() as u32,
+                        )
                     };
                     if sn > 0 && (sn as usize) < short_buf.len() {
                         result = from_wide(&short_buf);
@@ -436,7 +499,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 match my_message_box(state, &err_msg, (parm0 as u32) >> 3) {
                     IDRETRY => continue,
                     IDIGNORE => {
-                        state.exec_flags_mut().exec_error += 1;
+                        state.add_exec_error(1);
                         return 0;
                     }
                     _ => {
@@ -448,22 +511,24 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
             if h_out != INVALID_HANDLE_VALUE {
                 update_status_text(state, LANG_EXTRACT, Some(&rel_name));
-                state.exec_flags_mut().status_update += 1;
+                state.with_exec_flags(|ef| ef.status_update += 1);
 
-                // Take datablock temporarily to allow progress callbacks to update UI status text.
-                let mut db = state.datablock.take();
-                let ret = if let Some(ref mut reader) = db {
-                    reader.extract_to_handle(parm2, h_out, |pct| {
-                        if (state.exec_flags().status_update & 1) != 0 {
-                            let pct_str = format!("... {pct}%");
+                let verify = state.solid_verify_ctx();
+                let ret = if let Some(mut db) = state.take_datablock() {
+                    let mut on_progress = |pct: u32| {
+                        if (state.exec_flags_snapshot().status_update & 1) != 0 {
+                            let mut pct_str = String::with_capacity(10);
+                            pct_str.push_str("... ");
+                            push_u32_dec(&mut pct_str, pct);
+                            pct_str.push('%');
                             update_status_text(state, 0, Some(&pct_str));
                         }
-                    })
+                    };
+                    db.extract_to_handle(parm2, h_out, verify, Some(&mut on_progress))
                 } else {
                     Err(-3)
                 };
-                state.datablock = db;
-                state.exec_flags_mut().status_update -= 1;
+                state.with_exec_flags(|ef| ef.status_update -= 1);
 
                 if parm3 != -1 || parm4 != -1 {
                     unsafe {
@@ -476,7 +541,9 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
                 if let Err(err_code) = ret {
                     let msg = if err_code == -2 {
-                        format!("{}{}", get_nsis_string(state, LANG_ERRORWRITING), rel_name)
+                        let mut s = get_nsis_string(state, LANG_ERRORWRITING);
+                        s.push_str(&rel_name);
+                        s
                     } else {
                         get_nsis_string(state, LANG_ERRORDECOMPRESSING)
                     };
@@ -529,34 +596,18 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let maxlen_str = get_nsis_string(state, parm2);
             let start_raw = get_int_from_parm(state, parm3);
             let src = get_nsis_string(state, parm1);
-            let units: Vec<u16> = src.encode_utf16().collect();
-            let srclen = units.len() as i32;
-
-            let mut newlen = if maxlen_str.is_empty() {
-                srclen
-            } else {
-                myatoi(&maxlen_str)
+            #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+            let result = {
+                let units: Vec<u16> = src.encode_utf16().collect();
+                let sliced = slice_tchar_units(&units, &maxlen_str, start_raw);
+                String::from_utf16_lossy(sliced)
             };
-
-            let mut result = String::new();
-            if newlen != 0 {
-                let mut start = start_raw;
-                if start < 0 {
-                    start += srclen;
-                }
-                if start >= 0 {
-                    let start_u = (start.min(srclen)) as usize;
-                    let tail = &units[start_u..];
-                    let tail_len = tail.len() as i32;
-                    if newlen < 0 {
-                        newlen += tail_len;
-                    }
-                    if newlen > 0 {
-                        let take_n = (newlen as usize).min(tail.len()).min(NSIS_MAX_STRLEN - 1);
-                        result = String::from_utf16_lossy(&tail[..take_n]);
-                    }
-                }
-            }
+            #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+            let result = {
+                let bytes = str_to_acp_bytes(&src);
+                let sliced = slice_tchar_units(&bytes, &maxlen_str, start_raw);
+                acp_bytes_to_str(sliced)
+            };
             state.set_var(parm0.max(0) as usize, &result);
         }
 
@@ -564,7 +615,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let s1 = get_nsis_string(state, parm0);
             let s2 = get_nsis_string(state, parm1);
             let eq = if parm4 == 0 {
-                s1.to_lowercase() == s2.to_lowercase()
+                tstr_eq_ignore_case(&s1, &s2)
             } else {
                 s1 == s2
             };
@@ -576,7 +627,11 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let src_w = to_wide(&src);
             let mut out_buf = [0u16; NSIS_MAX_STRLEN];
             let n = unsafe {
-                ExpandEnvironmentStringsW(src_w.as_ptr(), out_buf.as_mut_ptr(), out_buf.len() as u32)
+                ExpandEnvironmentStringsW(
+                    src_w.as_ptr(),
+                    out_buf.as_mut_ptr(),
+                    out_buf.len() as u32,
+                )
             };
             out_buf[NSIS_MAX_STRLEN - 1] = 0;
             let expanded = from_wide(&out_buf);
@@ -681,7 +736,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
         Opcode::PushPop => {
             if parm2 != 0 {
-                if exch_stack(&mut state.stack_top, parm2 as usize).is_err() {
+                if state.exch_stack(parm2 as usize).is_err() {
                     let msg = get_nsis_string(state, LANG_INSTCORRUPTED);
                     my_message_box(
                         state,
@@ -691,39 +746,68 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                     return EXEC_ERROR;
                 }
             } else if parm1 != 0 {
-                match pop_stack(&mut state.stack_top) {
+                match state.pop_stack() {
                     Some(s) => state.set_var(parm0.max(0) as usize, &s),
                     None => exec_error += 1,
                 }
             } else {
                 let s = get_nsis_string(state, parm0);
-                push_stack(&mut state.stack_top, &s);
+                state.push_stack(&s);
             }
         }
 
-        Opcode::FindWindow | Opcode::SendMessage => {
+        Opcode::FindWindow => {
+            let b3 = get_int_ptr_from_parm(state, parm3);
+            let b4 = get_int_ptr_from_parm(state, parm4);
+            let cls = get_nsis_string(state, parm1);
+            let title = get_nsis_string(state, parm2);
+            let cls_w = if cls.is_empty() {
+                None
+            } else {
+                Some(to_wide(&cls))
+            };
+            let title_w = if title.is_empty() {
+                None
+            } else {
+                Some(to_wide(&title))
+            };
+            let result = unsafe {
+                FindWindowExW(
+                    b3 as HWND,
+                    b4 as HWND,
+                    cls_w.as_ref().map_or(null(), |v| v.as_ptr()),
+                    title_w.as_ref().map_or(null(), |v| v.as_ptr()),
+                ) as isize
+            };
+            if parm0 >= 0 {
+                state.set_var(parm0 as usize, &iptrtostr(result));
+            }
+        }
+
+        Opcode::SendMessage => {
             let mut b3 = get_int_ptr_from_parm(state, parm3);
             let mut b4 = get_int_ptr_from_parm(state, parm4);
-            let s3_w: Option<Vec<u16>> = if (parm5 & 1) != 0 {
-                let v = to_wide(&get_nsis_string(state, parm3));
-                b3 = v.as_ptr() as isize;
-                Some(v)
-            } else {
-                None
-            };
-            let s4_w: Option<Vec<u16>> = if (parm5 & 2) != 0 {
-                let v = to_wide(&get_nsis_string(state, parm4));
-                b4 = v.as_ptr() as isize;
-                Some(v)
-            } else {
-                None
-            };
+            let hwnd = get_hwnd_from_parm(state, parm1);
+            let msg = get_int_from_parm(state, parm2) as u32;
+            let timeout = (parm5 as u32) >> 2;
 
-            let result: isize = if entry.which == Opcode::SendMessage {
-                let hwnd = get_hwnd_from_parm(state, parm1);
-                let msg = get_int_from_parm(state, parm2) as u32;
-                let timeout = (parm5 as u32) >> 2;
-                if timeout != 0 {
+            #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+            let result: isize = {
+                let s3_w = if (parm5 & 1) != 0 {
+                    let v = to_wide(&get_nsis_string(state, parm3));
+                    b3 = v.as_ptr() as isize;
+                    Some(v)
+                } else {
+                    None
+                };
+                let s4_w = if (parm5 & 2) != 0 {
+                    let v = to_wide(&get_nsis_string(state, parm4));
+                    b4 = v.as_ptr() as isize;
+                    Some(v)
+                } else {
+                    None
+                };
+                let res = if timeout != 0 {
                     let mut out_res: usize = 0;
                     let ok = unsafe {
                         SendMessageTimeoutW(
@@ -742,28 +826,52 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                     out_res as isize
                 } else {
                     unsafe { SendMessageW(hwnd, msg, b3 as WPARAM, b4 as LPARAM) }
-                }
-            } else {
-                let cls = get_nsis_string(state, parm1);
-                let title = get_nsis_string(state, parm2);
-                let cls_w = if cls.is_empty() { None } else { Some(to_wide(&cls)) };
-                let title_w = if title.is_empty() {
-                    None
-                } else {
-                    Some(to_wide(&title))
                 };
-                unsafe {
-                    FindWindowExW(
-                        b3 as HWND,
-                        b4 as HWND,
-                        cls_w.as_ref().map_or(null(), |v| v.as_ptr()),
-                        title_w.as_ref().map_or(null(), |v| v.as_ptr()),
-                    ) as isize
-                }
+                drop(s3_w);
+                drop(s4_w);
+                res
             };
 
-            drop(s3_w);
-            drop(s4_w);
+            #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+            let result: isize = {
+                let s3_a = if (parm5 & 1) != 0 {
+                    let v = to_acp_nul(&get_nsis_string(state, parm3));
+                    b3 = v.as_ptr() as isize;
+                    Some(v)
+                } else {
+                    None
+                };
+                let s4_a = if (parm5 & 2) != 0 {
+                    let v = to_acp_nul(&get_nsis_string(state, parm4));
+                    b4 = v.as_ptr() as isize;
+                    Some(v)
+                } else {
+                    None
+                };
+                let res = if timeout != 0 {
+                    let mut out_res: usize = 0;
+                    let ok = unsafe {
+                        SendMessageTimeoutA(
+                            hwnd,
+                            msg,
+                            b3 as WPARAM,
+                            b4 as LPARAM,
+                            SMTO_NORMAL,
+                            timeout,
+                            &mut out_res,
+                        )
+                    };
+                    if ok == 0 {
+                        exec_error += 1;
+                    }
+                    out_res as isize
+                } else {
+                    unsafe { SendMessageA(hwnd, msg, b3 as WPARAM, b4 as LPARAM) }
+                };
+                drop(s3_a);
+                drop(s4_a);
+                res
+            };
 
             if parm0 >= 0 {
                 state.set_var(parm0 as usize, &iptrtostr(result));
@@ -799,7 +907,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let h_ctl = if (flags & LASIF_HWND) != 0 {
                 get_hwnd_from_parm(state, parm2)
             } else {
-                unsafe { GetDlgItem(state.hwnd_parent, parm2) }
+                unsafe { GetDlgItem(state.hwnd_parent(), parm2) }
             };
             let img_type = flags & LASIM_IMAGE;
             let exeres = (flags & LASIF_EXERES) != 0;
@@ -817,7 +925,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 None => (parm1 as u16) as usize as *const u16,
             };
 
-            unsafe {
+            let h_new = unsafe {
                 let mut r = zeroed();
                 GetClientRect(h_ctl, &mut r);
                 let h_new = LoadImageW(
@@ -833,9 +941,10 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 if !h_prev.is_null() && img_type == IMAGE_BITMAP {
                     DeleteObject(h_prev);
                 }
-                if parm0 >= 0 {
-                    state.set_var(parm0 as usize, &iptrtostr(h_new as isize));
-                }
+                h_new
+            };
+            if parm0 >= 0 {
+                state.set_var(parm0 as usize, &iptrtostr(h_new as isize));
             }
         }
 
@@ -843,10 +952,11 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let face = get_nsis_string(state, parm1);
             let height_pt = get_int_from_parm(state, parm2);
             let weight = get_int_from_parm(state, parm3);
-            unsafe {
-                let hdc = GetDC(state.hwnd_parent);
+            let parent = state.hwnd_parent();
+            let hfont = unsafe {
+                let hdc = GetDC(parent);
                 let log_py = GetDeviceCaps(hdc, LOGPIXELSY as i32);
-                ReleaseDC(state.hwnd_parent, hdc);
+                ReleaseDC(parent, hdc);
 
                 let mut lf: LOGFONTW = zeroed();
                 let num = height_pt as i64 * log_py as i64;
@@ -864,9 +974,9 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 for (i, cu) in face.encode_utf16().take(31).enumerate() {
                     lf.lfFaceName[i] = cu;
                 }
-                let hfont = CreateFontIndirectW(&lf);
-                state.set_var(parm0.max(0) as usize, &iptrtostr(hfont as isize));
-            }
+                CreateFontIndirectW(&lf)
+            };
+            state.set_var(parm0.max(0) as usize, &iptrtostr(hfont as isize));
         }
 
         Opcode::ShowWindow => {
@@ -891,7 +1001,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let outdir = state.outdir();
             let mask = parm4 as u32;
             match my_shell_execute_ex(
-                state.hwnd_parent,
+                state.hwnd_parent(),
                 mask,
                 Some(&verb),
                 &file,
@@ -963,7 +1073,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
         Opcode::RegisterDll => {
             exec_error += 1;
-            if state.ole_hr >= 0 {
+            if state.ole_hr() >= 0 {
                 let dll_path = get_nsis_filename(state, parm0);
                 let func_name = get_nsis_string(state, parm1);
                 let dll_w = to_wide(&dll_path);
@@ -992,13 +1102,9 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                                 exec_error += 1;
                             }
                         } else {
-                            // NSIS plug-in call (`__cdecl` = `extern "C"`)
+                            // NSIS plug-in call (`__cdecl` = `extern "C"`) — ZERO locks held!
                             let plugin_fn: PluginEntryFn = unsafe { std::mem::transmute(fp) };
-                            let hwnd = state.hwnd_parent;
-                            let vars_ptr: *mut TChar = state.usrvars.as_mut_ptr();
-                            let stack_ptr: *mut *mut crate::plugin::StackT = &mut state.stack_top;
-                            let extra_ptr: *mut crate::plugin::ExtraParameters =
-                                state.extra_params.as_mut();
+                            let (hwnd, vars_ptr, stack_ptr, extra_ptr) = state.plugin_call_args();
                             unsafe {
                                 plugin_fn(
                                     hwnd,
@@ -1013,7 +1119,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                         update_status_text(state, LANG_CANNOTFINDSYMBOL, Some(&func_name));
                     }
 
-                    if parm3 == 0 && state.plugins.can_unload(h) {
+                    if parm3 == 0 && state.can_unload_plugin(h) {
                         unsafe {
                             FreeLibrary(h);
                         }
@@ -1080,7 +1186,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 update_status_text(state, 0, Some(&progress_title));
                 unsafe {
                     let mut op: SHFILEOPSTRUCTW = zeroed();
-                    op.hwnd = state.hwnd_parent;
+                    op.hwnd = state.hwnd_parent();
                     op.wFunc = FO_COPY;
                     op.pFrom = src_w.as_ptr();
                     op.pTo = dst_w.as_ptr();
@@ -1104,7 +1210,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 );
                 return EXEC_ERROR;
             }
-            state.exec_flags_mut().reboot_called += 1;
+            state.with_exec_flags(|ef| ef.reboot_called += 1);
         }
 
         Opcode::WriteIni => {
@@ -1166,12 +1272,14 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         Opcode::DelReg => {
             let root_key = parm1;
             let subkey = get_nsis_string(state, parm2);
+            let ef = state.exec_flags_snapshot();
+            let osi = state.os_info();
             let res = if parm4 == 0 {
                 // DeleteRegValue
-                let root = get_reg_root_key(root_key, state.exec_flags().all_user_var);
+                let root = get_reg_root_key(root_key, ef.all_user_var);
                 match reg_key_open(
-                    state.os_info(),
-                    state.exec_flags().alter_reg_view,
+                    &osi,
+                    ef.alter_reg_view,
                     root,
                     &subkey,
                     KEY_SET_VALUE | KEY_FROMSCRIPT,
@@ -1189,9 +1297,9 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             } else {
                 // DeleteRegKey
                 reg_delete_script_key(
-                    state.os_info(),
-                    state.exec_flags().alter_reg_view,
-                    state.exec_flags().all_user_var,
+                    &osi,
+                    ef.alter_reg_view,
+                    ef.all_user_var,
                     root_key,
                     &subkey,
                     (parm4 as u32) >> DELREGKEYFLAGSSHIFT,
@@ -1208,53 +1316,81 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let val_name = get_nsis_string(state, parm2);
             let kind = parm4 as u32;
             let rtype = parm5 as u32;
-            let root = get_reg_root_key(root_key, state.exec_flags().all_user_var);
+            let ef = state.exec_flags_snapshot();
+            let osi = state.os_info();
+            let root = get_reg_root_key(root_key, ef.all_user_var);
 
             exec_error += 1;
             if let Ok(hkey) = reg_key_create(
-                state.os_info(),
-                state.exec_flags().alter_reg_view,
+                &osi,
+                ef.alter_reg_view,
                 root,
                 &subkey,
                 KEY_SET_VALUE | KEY_FROMSCRIPT,
             ) {
                 let data_opt: Option<Vec<u8>> = if kind == REG_SZ {
                     let s = get_nsis_string(state, parm3);
-                    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
-                    for cu in s.encode_utf16() {
-                        bytes.extend_from_slice(&cu.to_le_bytes());
+                    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+                    {
+                        let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
+                        for cu in s.encode_utf16() {
+                            bytes.extend_from_slice(&cu.to_le_bytes());
+                        }
+                        bytes.extend_from_slice(&[0, 0]);
+                        Some(bytes)
                     }
-                    bytes.extend_from_slice(&[0, 0]);
-                    Some(bytes)
+                    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+                    {
+                        Some(to_acp_nul(&s))
+                    }
                 } else if kind == REG_DWORD {
                     let dw = get_int_from_parm(state, parm3) as u32;
                     Some(dw.to_le_bytes().to_vec())
                 } else if kind == REG_BINARY {
                     let max_sz = 3 * NSIS_MAX_STRLEN * size_of::<TChar>();
                     let mut buf = vec![0u8; max_sz];
-                    state
-                        .datablock
-                        .as_mut()
-                        .and_then(|db| db.extract_to_memory(parm3, &mut buf).ok())
-                        .map(|n| {
+                    let verify = state.solid_verify_ctx();
+                    state.take_datablock().and_then(|mut db| {
+                        db.extract_to_memory(parm3, &mut buf, verify).ok().map(|n| {
                             buf.truncate(n);
                             buf
                         })
+                    })
                 } else {
                     Some(Vec::new())
                 };
 
                 if let Some(bytes) = data_opt {
-                    let val_w = to_wide(&val_name);
-                    let ec = unsafe {
-                        RegSetValueExW(
-                            hkey,
-                            val_w.as_ptr(),
-                            0,
-                            rtype,
-                            bytes.as_ptr(),
-                            bytes.len() as u32,
-                        )
+                    // Use `RegSetValueExW` in Unicode stubs and `RegSetValueExA` in ANSI stubs
+                    // so `REG_MULTI_SZ` (stored as ACP double-NUL bytes in ANSI installers) is
+                    // properly converted to UTF-16LE by Windows (H3).
+                    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+                    let ec = {
+                        let val_w = to_wide(&val_name);
+                        unsafe {
+                            RegSetValueExW(
+                                hkey,
+                                val_w.as_ptr(),
+                                0,
+                                rtype,
+                                bytes.as_ptr(),
+                                bytes.len() as u32,
+                            )
+                        }
+                    };
+                    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+                    let ec = {
+                        let val_a = to_acp_nul(&val_name);
+                        unsafe {
+                            RegSetValueExA(
+                                hkey,
+                                val_a.as_ptr(),
+                                0,
+                                rtype,
+                                bytes.as_ptr(),
+                                bytes.len() as u32,
+                            )
+                        }
                     };
                     if ec == 0 {
                         exec_error -= 1;
@@ -1269,12 +1405,14 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         Opcode::ReadRegStr => {
             let subkey = get_nsis_string(state, parm2);
             let val_name = get_nsis_string(state, parm3);
-            let root = get_reg_root_key(parm1, state.exec_flags().all_user_var);
+            let ef = state.exec_flags_snapshot();
+            let osi = state.os_info();
+            let root = get_reg_root_key(parm1, ef.all_user_var);
             state.set_var(parm0.max(0) as usize, "");
 
             if let Ok(hkey) = reg_key_open(
-                state.os_info(),
-                state.exec_flags().alter_reg_view,
+                &osi,
+                ef.alter_reg_view,
                 root,
                 &subkey,
                 KEY_READ | KEY_FROMSCRIPT,
@@ -1334,12 +1472,14 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         Opcode::RegEnum => {
             let subkey = get_nsis_string(state, parm2);
             let idx = get_int_from_parm(state, parm3) as u32;
-            let root = get_reg_root_key(parm1, state.exec_flags().all_user_var);
+            let ef = state.exec_flags_snapshot();
+            let osi = state.os_info();
+            let root = get_reg_root_key(parm1, ef.all_user_var);
             state.set_var(parm0.max(0) as usize, "");
 
             if let Ok(hkey) = reg_key_open(
-                state.os_info(),
-                state.exec_flags().alter_reg_view,
+                &osi,
+                ef.alter_reg_view,
                 root,
                 &subkey,
                 KEY_READ | KEY_FROMSCRIPT,
@@ -1444,65 +1584,128 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
             let maxlen = get_int_from_parm(state, parm2).min((NSIS_MAX_STRLEN - 1) as i32);
             if maxlen >= 1 {
                 let handle_str = state.get_var(parm0.max(0) as usize);
+                // ANSI stub `EW_FGETS`: read raw 1-byte `u8` chunks (`exec.c:1486`, H5).
+                #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+                if ansi {
+                    let mut out_bytes: Vec<u8> = Vec::new();
+                    if !handle_str.is_empty() {
+                        let h = strtoiptr(&handle_str) as HANDLE;
+                        let mut lc: u8 = 0;
+                        while (out_bytes.len() as i32) < maxlen {
+                            let mut byte = [0u8; 1];
+                            if !my_read_file(h, &mut byte) {
+                                break;
+                            }
+                            let c = byte[0];
+                            if is_getchar {
+                                state.set_var(parm1.max(0) as usize, &myitoa(c as i32));
+                                return 0;
+                            }
+                            if lc == b'\r' || lc == b'\n' {
+                                if lc == c || (c != b'\r' && c != b'\n') {
+                                    unsafe {
+                                        SetFilePointer(h, -1, null_mut(), FILE_CURRENT);
+                                    }
+                                } else {
+                                    out_bytes.push(c);
+                                }
+                                break;
+                            }
+                            out_bytes.push(c);
+                            lc = c;
+                            if c == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    let s = acp_bytes_to_str(&out_bytes);
+                    state.set_var(parm1.max(0) as usize, &s);
+                    if out_bytes.is_empty() {
+                        exec_error += 1;
+                    }
+                    state.add_exec_error(exec_error);
+                    return 0;
+                }
+
                 let mut out_units: Vec<u16> = Vec::new();
                 if !handle_str.is_empty() {
                     let h = strtoiptr(&handle_str) as HANDLE;
                     let mut lc: u16 = 0;
 
                     while (out_units.len() as i32) < maxlen {
-                        let (c, unget_seek): (u16, i32) = if ansi {
-                            let mut tmpc = [0u8; 2];
-                            let mut cbio = 0u32;
-                            let to_read = if is_getchar { 1 } else { 2 };
-                            let read_ok = unsafe {
-                                ReadFile(h, tmpc.as_mut_ptr(), to_read, &mut cbio, null_mut())
-                            };
-                            if read_ok == 0 || cbio == 0 {
-                                break;
-                            }
-                            let mut unget = cbio as i32;
-                            let mut ch = tmpc[0] as u16;
-                            if !is_getchar {
-                                // Match exec.c DBCS probe: try 2 bytes, fallback to 1 byte
-                                loop {
-                                    let mut wc = 0u16;
-                                    let converted = unsafe {
-                                        MultiByteToWideChar(
-                                            CP_ACP,
-                                            MB_ERR_INVALID_CHARS,
-                                            tmpc.as_ptr(),
-                                            cbio as i32,
-                                            &mut wc,
-                                            1,
-                                        )
-                                    };
-                                    if converted != 0 {
-                                        ch = wc;
-                                        break;
-                                    }
-                                    ch = 0xFFFD;
-                                    cbio -= 1;
-                                    if cbio != 0 {
-                                        unget -= 1;
-                                        unsafe {
-                                            SetFilePointer(h, -unget, null_mut(), FILE_CURRENT);
+                        let (c, unget_seek): (u16, i32) = {
+                            #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+                            if ansi {
+                                let mut tmpc = [0u8; 2];
+                                let mut cbio = 0u32;
+                                let to_read = if is_getchar { 1 } else { 2 };
+                                let read_ok = unsafe {
+                                    ReadFile(h, tmpc.as_mut_ptr(), to_read, &mut cbio, null_mut())
+                                };
+                                if read_ok == 0 || cbio == 0 {
+                                    break;
+                                }
+                                let mut unget = cbio as i32;
+                                let mut ch = tmpc[0] as u16;
+                                if !is_getchar {
+                                    // Match exec.c DBCS probe: try 2 bytes, fallback to 1 byte
+                                    loop {
+                                        let mut wc = 0u16;
+                                        let converted = unsafe {
+                                            MultiByteToWideChar(
+                                                CP_ACP,
+                                                MB_ERR_INVALID_CHARS,
+                                                tmpc.as_ptr(),
+                                                cbio as i32,
+                                                &mut wc,
+                                                1,
+                                            )
+                                        };
+                                        if converted != 0 {
+                                            ch = wc;
+                                            break;
                                         }
-                                    } else {
-                                        break;
+                                        ch = 0xFFFD;
+                                        cbio -= 1;
+                                        if cbio != 0 {
+                                            unget -= 1;
+                                            unsafe {
+                                                SetFilePointer(h, -unget, null_mut(), FILE_CURRENT);
+                                            }
+                                        } else {
+                                            break;
+                                        }
                                     }
                                 }
+                                (ch, unget)
+                            } else {
+                                if !is_getchar
+                                    && out_units.is_empty()
+                                    && utf16le_bom(h, false).is_err()
+                                {
+                                    break;
+                                }
+                                let mut wbuf = [0u8; 2];
+                                if !my_read_file(h, &mut wbuf) {
+                                    break;
+                                }
+                                (u16::from_le_bytes(wbuf), 2)
                             }
-                            (ch, unget)
-                        } else {
-                            if !is_getchar && out_units.is_empty() && utf16le_bom(h, false).is_err()
+                            #[cfg(all(feature = "ansi", not(feature = "unicode")))]
                             {
-                                break;
+                                let _ = ansi;
+                                if !is_getchar
+                                    && out_units.is_empty()
+                                    && utf16le_bom(h, false).is_err()
+                                {
+                                    break;
+                                }
+                                let mut wbuf = [0u8; 2];
+                                if !my_read_file(h, &mut wbuf) {
+                                    break;
+                                }
+                                (u16::from_le_bytes(wbuf), 2)
                             }
-                            let mut wbuf = [0u8; 2];
-                            if !my_read_file(h, &mut wbuf) {
-                                break;
-                            }
-                            (u16::from_le_bytes(wbuf), 2)
                         };
 
                         if is_getchar {
@@ -1594,23 +1797,24 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
             if h_file != INVALID_HANDLE_VALUE {
                 let mut dboffset = parm1;
-                let exe_path = state.exe_path();
-                if let Some(ref mut db) = state.datablock {
+                let verify = state.solid_verify_ctx();
+                if let Some(mut db) = state.take_datablock() {
                     let mut prefix_ok = true;
                     if parm2 != 0 {
                         prefix_ok = false;
-                        if let Ok(mut filebuf) = db.read_stub_pe_prefix_with_path(&exe_path) {
+                        // Use shared self-file handle (H8); treat unicon_data extraction failure as failure.
+                        if let Ok(mut filebuf) = db.read_stub_pe_prefix() {
                             let mut unicon_data = vec![0u8; parm2.max(0) as usize];
-                            if db.extract_to_memory(parm1, &mut unicon_data).is_ok() {
+                            if db.extract_to_memory(parm1, &mut unicon_data, verify).is_ok() {
                                 apply_uninstaller_icon_patches(&mut filebuf, &unicon_data);
-                            }
-                            if my_write_file(h_file, &filebuf) {
-                                prefix_ok = true;
-                                dboffset = -1;
+                                if my_write_file(h_file, &filebuf) {
+                                    prefix_ok = true;
+                                    dboffset = -1;
+                                }
                             }
                         }
                     }
-                    if prefix_ok && db.extract_to_handle(dboffset, h_file, |_| {}).is_ok() {
+                    if prefix_ok && db.extract_to_handle(dboffset, h_file, verify, None).is_ok() {
                         ok = true;
                     }
                 }
@@ -1633,36 +1837,45 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
 
         Opcode::SectionSet => {
             let x = get_int_from_parm(state, parm0);
-            if x >= 0 && (x as usize) < state.sections.len() {
+            let num_sections = state.lock_core().sections.len();
+            if x >= 0 && (x as usize) < num_sections {
                 let idx = x as usize;
                 if parm2 >= 0 {
                     // Get section property
-                    if parm2 == 0 {
-                        let name = state.sections[idx].name.clone();
-                        state.set_var(parm1.max(0) as usize, &name);
-                    } else {
-                        let sec = &state.sections[idx].meta;
-                        let val = match parm2 {
-                            1 => sec.install_types as i32,
-                            2 => sec.flags as i32,
-                            3 => sec.code,
-                            4 => sec.code_size,
-                            5 => sec.size_kb,
-                            _ => 0,
-                        };
-                        state.set_var(parm1.max(0) as usize, &myitoa(val));
-                    }
+                    let out_str = {
+                        let core = state.lock_core();
+                        if parm2 == 0 {
+                            core.sections[idx].name.clone()
+                        } else {
+                            let sec = &core.sections[idx].meta;
+                            let val = match parm2 {
+                                1 => sec.install_types as i32,
+                                2 => sec.flags as i32,
+                                3 => sec.code,
+                                4 => sec.code_size,
+                                5 => sec.size_kb,
+                                _ => 0,
+                            };
+                            myitoa(val)
+                        }
+                    };
+                    state.set_var(parm1.max(0) as usize, &out_str);
                 } else {
                     // Set section property
                     let field = -parm2 - 1;
                     if field == 0 {
                         let new_name = get_nsis_string(state, parm4);
-                        state.sections[idx].name = new_name;
-                        state.sections[idx].meta.flags |= SF_NAMECHG;
-                        state.sections[idx].meta.name_ptr = parm1;
+                        let mut core = state.lock_core();
+                        core.sections[idx].name = new_name;
+                        core.sections[idx].meta.flags |= SF_NAMECHG;
+                        core.sections[idx].meta.name_ptr = parm1;
+                        if parm3 != 0 {
+                            section_flags_changed(&mut core.sections, idx);
+                        }
                     } else {
                         let val = get_int_from_parm(state, parm1);
-                        let sec = &mut state.sections[idx].meta;
+                        let mut core = state.lock_core();
+                        let sec = &mut core.sections[idx].meta;
                         match field {
                             1 => sec.install_types = val as u32,
                             2 => sec.flags = val as u32,
@@ -1671,9 +1884,9 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                             5 => sec.size_kb = val,
                             _ => {}
                         }
-                    }
-                    if parm3 != 0 {
-                        section_flags_changed(&mut state.sections, idx);
+                        if parm3 != 0 {
+                            section_flags_changed(&mut core.sections, idx);
+                        }
                     }
                 }
             } else {
@@ -1687,16 +1900,21 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 let idx = x as usize;
                 if parm3 != 0 {
                     if parm2 != 0 {
-                        set_inst_type(&mut state.sections, idx);
-                        refresh_section_groups(&mut state.sections);
+                        let mut core = state.lock_core();
+                        set_inst_type(&mut core.sections, idx);
+                        refresh_section_groups(&mut core.sections);
                     } else {
-                        let cur = get_inst_type(&state.header, &state.sections, None);
+                        let cur = {
+                            let core = state.lock_core();
+                            get_inst_type(&core.header, &core.sections, None)
+                        };
                         state.set_var(parm1.max(0) as usize, &myitoa(cur as i32));
                     }
                 } else if parm2 != 0 {
-                    state.header.install_types[idx] = parm1;
+                    state.lock_core().header.install_types[idx] = parm1;
                 } else {
-                    let text = get_nsis_string(state, state.header.install_types[idx]);
+                    let it_strtab = state.lock_core().header.install_types[idx];
+                    let text = get_nsis_string(state, it_strtab);
                     state.set_var(parm1.max(0) as usize, &text);
                 }
             } else {
@@ -1720,7 +1938,7 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
                 let cb = (spec & 0xFF).min(size_of::<usize>());
                 let offset = ((spec as u32) >> 24) as usize;
                 if addr == ABI_OSINFOADDRESS {
-                    addr = state.exec_flags_and_osinfo.as_ref() as *const _ as usize;
+                    addr = state.exec_flags_and_osinfo_addr();
                 }
                 let mut val: usize = 0;
                 if addr != 0 && cb > 0 {
@@ -1738,29 +1956,25 @@ pub fn execute_entry(state: &mut StubState, entry: Entry) -> i32 {
         },
 
         Opcode::LockWindow => {
-            if !state.hwnd_parent.is_null() {
-                let vis_bit = if state.ui_dlg_visible { 1usize } else { 0usize };
+            let parent = state.hwnd_parent();
+            if !parent.is_null() {
+                let vis_bit = if state.ui_dlg_visible() { 1usize } else { 0usize };
                 unsafe {
-                    SendMessageW(
-                        state.hwnd_parent,
-                        WM_SETREDRAW,
-                        (parm0 as usize) & vis_bit,
-                        0,
-                    );
+                    SendMessageW(parent, WM_SETREDRAW, (parm0 as usize) & vis_bit, 0);
                     if parm0 != 0 {
-                        InvalidateRect(state.hwnd_parent, null(), 0);
+                        InvalidateRect(parent, null(), 0);
                     }
                 }
             }
         }
     }
 
-    state.exec_flags_mut().exec_error += exec_error;
+    state.add_exec_error(exec_error);
     0
 }
 
 /// Applies NSIS `unicons_offsets` patch stream (`[dwSize: u32, dwOffset: u32, bytes...]* [0u32]`)
-/// onto `filebuf` (stub PE bytes `0..g_filehdrsize`).
+/// onto `filebuf` (stub PE bytes `0..g_filehdrsize`), using checked arithmetic against overflow.
 pub fn apply_uninstaller_icon_patches(filebuf: &mut [u8], unicon_data: &[u8]) {
     let mut pos = 0usize;
     while pos + 4 <= unicon_data.len() {
@@ -1773,7 +1987,10 @@ pub fn apply_uninstaller_icon_patches(filebuf: &mut [u8], unicon_data: &[u8]) {
         if size == 0 {
             break;
         }
-        if pos + 8 > unicon_data.len() {
+        let Some(hdr_end) = pos.checked_add(8) else {
+            break;
+        };
+        if hdr_end > unicon_data.len() {
             break;
         }
         let offset = u32::from_le_bytes([
@@ -1782,13 +1999,18 @@ pub fn apply_uninstaller_icon_patches(filebuf: &mut [u8], unicon_data: &[u8]) {
             unicon_data[pos + 6],
             unicon_data[pos + 7],
         ]) as usize;
-        pos += 8;
-        if pos + size > unicon_data.len() {
+        pos = hdr_end;
+        let Some(src_end) = pos.checked_add(size) else {
+            break;
+        };
+        if src_end > unicon_data.len() {
             break;
         }
-        if offset + size <= filebuf.len() {
-            filebuf[offset..offset + size].copy_from_slice(&unicon_data[pos..pos + size]);
+        if let Some(dst_end) = offset.checked_add(size) {
+            if dst_end <= filebuf.len() {
+                filebuf[offset..dst_end].copy_from_slice(&unicon_data[pos..src_end]);
+            }
         }
-        pos += size;
+        pos = src_end;
     }
 }

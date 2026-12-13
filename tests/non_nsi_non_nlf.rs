@@ -13,16 +13,16 @@ use std::time::Duration;
 use rsis::compiler::{compile_ir, CompileOptions};
 use rsis::compress::CompressionMethod;
 use rsis::ir::{
-    FrontendOptions, InstallerFrontend, InstallerIrBuilder, IrJsonFrontend, OverwriteMode,
-    PageBuilder, RegRoot,
+    CompressMode, FrontendOptions, InstallerFrontend, InstallerIrBuilder, IrJsonFrontend,
+    OverwriteMode, PageBuilder, RegRoot, TargetArch,
 };
 use rsis::lang::{
     JsonLanguageSource, LanguageSpec, NlfStringId, ProgrammaticLanguageSource, NSIS_DEFAULT_LANG,
 };
-use rsis::pe::ExecutionLevel;
+use rsis::pe::{ExecutionLevel, Machine, PeFormat};
 use common::{
-    assert_used_rust_stub, compile_ir_with_rsis, run_installer_silent, run_uninstaller_silent,
-    sha256_bytes, sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
+    assert_no_crt_dll_imports, assert_used_rust_stub, compile_ir_with_rsis, run_installer_silent,
+    run_uninstaller_silent, sha256_bytes, sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
 };
 use tempfile::TempDir;
 use windows_sys::Win32::System::Registry::REG_SZ;
@@ -116,6 +116,7 @@ fn programmatic_ir_and_language_source_e2e_with_uninstaller() {
         .with_out_path(&exe_path);
     let report = compile_ir(&ir, &opts).expect("compile pure programmatic IR");
     assert_used_rust_stub(&report);
+    assert_no_crt_dll_imports(&exe_path);
     assert!(
         report.uninstall.is_some(),
         "expected uninstaller to be embedded"
@@ -320,4 +321,65 @@ fn ir_json_and_json_language_source_roundtrip_e2e() {
         ini_text.contains("Lang=EnglishViaJson"),
         "meta.ini missing Lang=EnglishViaJson:\n{ini_text}"
     );
+}
+
+#[test]
+fn programmatic_x64_bggradient_solid_setcompress_off_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let install_dir = work.path().join("x64_prog_inst");
+    let exe_path = work.path().join("prog_x64_bg.exe");
+    let payload = b"Programmatic X64 solid+SetCompress off payload".to_vec();
+
+    let mut builder = InstallerIrBuilder::new("Alpha & Beta 64", &exe_path)
+        .target_arch(TargetArch::X64)
+        .unicode(true)
+        .compression(CompressionMethod::Zlib)
+        .solid(true)
+        .compress_mode(CompressMode::Off)
+        .bg_gradient(0x000080, 0x000000, Some(0xFFFFFF))
+        .request_execution_level(ExecutionLevel::User);
+
+    let asset = builder.add_asset_bytes(payload.clone());
+    builder.install(|prog| {
+        prog.page(PageBuilder::inst_files()).section("Main", |sec| {
+            sec.body(|code| {
+                code.set_out_path("$INSTDIR")
+                    .extract_file("prog64.bin", asset, OverwriteMode::On);
+            });
+        });
+    });
+
+    let ir = builder.build_validated().expect("validate x64 programmatic IR");
+    let opts = CompileOptions::new()
+        .with_stub_dir(stub_dir())
+        .with_out_path(&exe_path);
+    let report = compile_ir(&ir, &opts).expect("compile x64 programmatic IR");
+    assert_used_rust_stub(&report);
+    assert_no_crt_dll_imports(&exe_path);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("SetCompress off") && w.contains("whole compression")),
+        "expected solid+SetCompress off warning, got {:?}",
+        report.warnings
+    );
+
+    let parsed = ParsedInstaller::from_file(&exe_path, CompressionMethod::Zlib, true, true, true)
+        .expect("parse x64 programmatic installer");
+    assert_eq!(parsed.pe.format(), PeFormat::Pe32Plus);
+    assert_eq!(parsed.pe.machine(), Machine::Amd64);
+    assert!(parsed.ctl_colors.is_empty());
+    assert!(parsed.bg_font.is_some());
+    for lt in &parsed.lang_tables {
+        assert!(
+            lt.strings.iter().all(|&off| off >= 0),
+            "expected all NB_LANGTABLES offsets >= 0 in LANGID {}",
+            lt.lang_id
+        );
+    }
+
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(status.success(), "prog_x64_bg.exe exited with {:?}", status.code());
+    assert_eq!(fs::read(install_dir.join("prog64.bin")).unwrap(), payload);
 }

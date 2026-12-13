@@ -16,6 +16,88 @@ use crate::ir::error::IrError;
 /// Maximum number of user-declared variables (`Var`) encodable in NSIS (`MAX_CODED - INST_BASE_VARS_NUM`).
 pub const MAX_USER_VARS: usize = (MAX_CODED - INST_BASE_VARS_NUM) as usize;
 
+/// Canonical NSIS shell folder constant names (without leading `$`, matched case-insensitively).
+pub const SHELL_CONSTANT_NAMES: &[&str] = &[
+    "WINDIR",
+    "SYSDIR",
+    "SMPROGRAMS",
+    "SMSTARTUP",
+    "DESKTOP",
+    "STARTMENU",
+    "QUICKLAUNCH",
+    "DOCUMENTS",
+    "SENDTO",
+    "RECENT",
+    "FAVORITES",
+    "MUSIC",
+    "PICTURES",
+    "VIDEOS",
+    "NETHOOD",
+    "FONTS",
+    "TEMPLATES",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PRINTHOOD",
+    "INTERNET_CACHE",
+    "COOKIES",
+    "HISTORY",
+    "PROFILE",
+    "ADMINTOOLS",
+    "RESOURCES",
+    "RESOURCES_LOCALIZED",
+    "CDBURN_AREA",
+    "USERAPPDATA",
+    "USERLOCALAPPDATA",
+    "USERTEMPLATES",
+    "USERSTARTMENU",
+    "USERSMPROGRAMS",
+    "USERDESKTOP",
+    "COMMONLOCALAPPDATA",
+    "COMMONPROGRAMDATA",
+    "COMMONTEMPLATES",
+    "COMMONSTARTMENU",
+    "COMMONSMPROGRAMS",
+    "COMMONDESKTOP",
+    "PROGRAMFILES",
+    "PROGRAMFILES32",
+    "PROGRAMFILES64",
+    "COMMONFILES",
+    "COMMONFILES32",
+    "COMMONFILES64",
+];
+
+/// Returns `true` if `name` matches a built-in NSIS shell folder constant (case-insensitive;
+/// strips an optional leading `$`).
+pub fn is_shell_constant(name: &str) -> bool {
+    let stripped = name.strip_prefix('$').unwrap_or(name);
+    SHELL_CONSTANT_NAMES
+        .iter()
+        .any(|&c| c.eq_ignore_ascii_case(stripped))
+}
+
+/// Validates a canonical user variable name (without leading `$`).
+pub(crate) fn validate_user_var_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("variable name cannot be empty");
+    }
+    if name.starts_with('$') {
+        return Err("variable name must not start with '$'");
+    }
+    if name.contains('\0') {
+        return Err("variable name cannot contain NUL characters");
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("variable name cannot contain whitespace");
+    }
+    if BuiltinVar::from_name(name).is_some() {
+        return Err("name collides with a built-in NSIS variable");
+    }
+    if is_shell_constant(name) {
+        return Err("name collides with an NSIS shell constant");
+    }
+    Ok(())
+}
+
 /// All 32 built-in NSIS runtime variables (`0..INST_BASE_VARS_NUM`).
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -130,42 +212,8 @@ impl BuiltinVar {
     }
 
     /// Converts an NSIS runtime variable index (`0..32`) to `BuiltinVar`.
-    pub const fn from_index(index: u16) -> Option<Self> {
-        match index {
-            INST_0 => Some(Self::V0),
-            INST_1 => Some(Self::V1),
-            INST_2 => Some(Self::V2),
-            INST_3 => Some(Self::V3),
-            INST_4 => Some(Self::V4),
-            INST_5 => Some(Self::V5),
-            INST_6 => Some(Self::V6),
-            INST_7 => Some(Self::V7),
-            INST_8 => Some(Self::V8),
-            INST_9 => Some(Self::V9),
-            INST_R0 => Some(Self::R0),
-            INST_R1 => Some(Self::R1),
-            INST_R2 => Some(Self::R2),
-            INST_R3 => Some(Self::R3),
-            INST_R4 => Some(Self::R4),
-            INST_R5 => Some(Self::R5),
-            INST_R6 => Some(Self::R6),
-            INST_R7 => Some(Self::R7),
-            INST_R8 => Some(Self::R8),
-            INST_R9 => Some(Self::R9),
-            INST_CMDLINE => Some(Self::CmdLine),
-            INST_INSTDIR => Some(Self::InstDir),
-            INST_OUTDIR => Some(Self::OutDir),
-            INST_EXEDIR => Some(Self::ExeDir),
-            INST_LANG => Some(Self::Language),
-            INST_TEMP => Some(Self::Temp),
-            INST_PLUGINSDIR => Some(Self::PluginsDir),
-            INST_EXEPATH => Some(Self::ExePath),
-            INST_EXEFILE => Some(Self::ExeFile),
-            INST_HWNDPARENT => Some(Self::HwndParent),
-            INST_CLICK => Some(Self::Click),
-            INST_OUTDIR_ORIG => Some(Self::OrigOutDir),
-            _ => None,
-        }
+    pub fn from_index(index: u16) -> Option<Self> {
+        Self::ALL.get(index as usize).copied()
     }
 
     /// Canonical variable name without a leading `$` (e.g., `"INSTDIR"`, `"R0"`, `"0"`).
@@ -212,6 +260,17 @@ pub enum VarRef {
     User(String),
 }
 
+macro_rules! define_builtin_var_ctors {
+    ($($fn_name:ident => $variant:ident),* $(,)?) => {
+        $(
+            #[inline]
+            pub const fn $fn_name() -> Self {
+                Self::Builtin(BuiltinVar::$variant)
+            }
+        )*
+    };
+}
+
 impl VarRef {
     /// Create a reference to a user variable (strips optional leading `$`).
     pub fn user(name: impl Into<String>) -> Self {
@@ -244,103 +303,23 @@ impl VarRef {
         format!("${}", self.name())
     }
 
-    pub const fn v0() -> Self {
-        Self::Builtin(BuiltinVar::V0)
-    }
-    pub const fn v1() -> Self {
-        Self::Builtin(BuiltinVar::V1)
-    }
-    pub const fn v2() -> Self {
-        Self::Builtin(BuiltinVar::V2)
-    }
-    pub const fn v3() -> Self {
-        Self::Builtin(BuiltinVar::V3)
-    }
-    pub const fn v4() -> Self {
-        Self::Builtin(BuiltinVar::V4)
-    }
-    pub const fn v5() -> Self {
-        Self::Builtin(BuiltinVar::V5)
-    }
-    pub const fn v6() -> Self {
-        Self::Builtin(BuiltinVar::V6)
-    }
-    pub const fn v7() -> Self {
-        Self::Builtin(BuiltinVar::V7)
-    }
-    pub const fn v8() -> Self {
-        Self::Builtin(BuiltinVar::V8)
-    }
-    pub const fn v9() -> Self {
-        Self::Builtin(BuiltinVar::V9)
-    }
-
-    pub const fn r0() -> Self {
-        Self::Builtin(BuiltinVar::R0)
-    }
-    pub const fn r1() -> Self {
-        Self::Builtin(BuiltinVar::R1)
-    }
-    pub const fn r2() -> Self {
-        Self::Builtin(BuiltinVar::R2)
-    }
-    pub const fn r3() -> Self {
-        Self::Builtin(BuiltinVar::R3)
-    }
-    pub const fn r4() -> Self {
-        Self::Builtin(BuiltinVar::R4)
-    }
-    pub const fn r5() -> Self {
-        Self::Builtin(BuiltinVar::R5)
-    }
-    pub const fn r6() -> Self {
-        Self::Builtin(BuiltinVar::R6)
-    }
-    pub const fn r7() -> Self {
-        Self::Builtin(BuiltinVar::R7)
-    }
-    pub const fn r8() -> Self {
-        Self::Builtin(BuiltinVar::R8)
-    }
-    pub const fn r9() -> Self {
-        Self::Builtin(BuiltinVar::R9)
-    }
-
-    pub const fn cmdline() -> Self {
-        Self::Builtin(BuiltinVar::CmdLine)
-    }
-    pub const fn instdir() -> Self {
-        Self::Builtin(BuiltinVar::InstDir)
-    }
-    pub const fn outdir() -> Self {
-        Self::Builtin(BuiltinVar::OutDir)
-    }
-    pub const fn exedir() -> Self {
-        Self::Builtin(BuiltinVar::ExeDir)
-    }
-    pub const fn language() -> Self {
-        Self::Builtin(BuiltinVar::Language)
-    }
-    pub const fn temp() -> Self {
-        Self::Builtin(BuiltinVar::Temp)
-    }
-    pub const fn plugins_dir() -> Self {
-        Self::Builtin(BuiltinVar::PluginsDir)
-    }
-    pub const fn exe_path() -> Self {
-        Self::Builtin(BuiltinVar::ExePath)
-    }
-    pub const fn exe_file() -> Self {
-        Self::Builtin(BuiltinVar::ExeFile)
-    }
-    pub const fn hwnd_parent() -> Self {
-        Self::Builtin(BuiltinVar::HwndParent)
-    }
-    pub const fn click() -> Self {
-        Self::Builtin(BuiltinVar::Click)
-    }
-    pub const fn orig_outdir() -> Self {
-        Self::Builtin(BuiltinVar::OrigOutDir)
+    define_builtin_var_ctors! {
+        v0 => V0, v1 => V1, v2 => V2, v3 => V3, v4 => V4,
+        v5 => V5, v6 => V6, v7 => V7, v8 => V8, v9 => V9,
+        r0 => R0, r1 => R1, r2 => R2, r3 => R3, r4 => R4,
+        r5 => R5, r6 => R6, r7 => R7, r8 => R8, r9 => R9,
+        cmdline => CmdLine,
+        instdir => InstDir,
+        outdir => OutDir,
+        exedir => ExeDir,
+        language => Language,
+        temp => Temp,
+        plugins_dir => PluginsDir,
+        exe_path => ExePath,
+        exe_file => ExeFile,
+        hwnd_parent => HwndParent,
+        click => Click,
+        orig_outdir => OrigOutDir,
     }
 }
 
@@ -398,34 +377,27 @@ impl VariableTable {
 
     /// Declare a user variable and return its NSIS variable index (`>= INST_BASE_VARS_NUM`).
     ///
-    /// Variable names are matched case-insensitively. If a variable with the same name is
-    /// already declared, its existing index is returned (upgrading `Section` scope to `Global`
-    /// if redeclared as `Global`).
+    /// Variable names are matched case-insensitively. Rejects empty, whitespace, NUL, built-in
+    /// variable collisions, shell constant collisions, duplicate declarations, and overflow
+    /// beyond [`MAX_USER_VARS`].
     pub fn declare(&mut self, name: impl Into<String>, scope: VarScope) -> Result<u16, IrError> {
         let raw = name.into();
         let clean = raw.strip_prefix('$').unwrap_or(&raw).to_string();
-        if clean.is_empty() {
+        if let Err(reason) = validate_user_var_name(&clean) {
             return Err(IrError::InvalidVariableDecl {
-                name: raw,
-                reason: "variable name cannot be empty".into(),
+                name: if clean.is_empty() { raw } else { clean },
+                reason: reason.into(),
             });
         }
-        if BuiltinVar::from_name(&clean).is_some() {
+        if self
+            .user_vars
+            .iter()
+            .any(|v| v.name.eq_ignore_ascii_case(&clean))
+        {
             return Err(IrError::InvalidVariableDecl {
                 name: clean,
-                reason: "name collides with a built-in NSIS variable".into(),
+                reason: "duplicate user variable declaration".into(),
             });
-        }
-        if let Some((pos, existing)) = self
-            .user_vars
-            .iter_mut()
-            .enumerate()
-            .find(|(_, v)| v.name.eq_ignore_ascii_case(&clean))
-        {
-            if scope == VarScope::Global {
-                existing.scope = VarScope::Global;
-            }
-            return Ok(INST_BASE_VARS_NUM + pos as u16);
         }
         if self.user_vars.len() >= MAX_USER_VARS {
             return Err(IrError::InvalidVariableDecl {

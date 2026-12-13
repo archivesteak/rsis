@@ -16,7 +16,7 @@ use std::io::Write;
 use lzma_rust2::{LzmaOptions, LzmaWriter, DICT_SIZE_MIN};
 use lzma_rust2::{LzmaReader, DICT_SIZE_MAX};
 
-use super::error::{CompressError, Result};
+use super::error::{map_read_error, CompressError, Result};
 
 /// Size of the NSIS LZMA properties header (`1 byte props + 4 bytes LE dict_size`).
 pub const NSIS_LZMA_HEADER_LEN: usize = 5;
@@ -24,9 +24,9 @@ pub const NSIS_LZMA_HEADER_LEN: usize = 5;
 /// Maximum valid LZMA properties byte (`pb=4, lp=4, lc=8` -> `(4 * 5 + 4) * 9 + 8 = 224`).
 pub const MAX_LZMA_PROPS: u8 = 224;
 
-/// Maximum dictionary size allowed for encoding so 32-bit targets cannot overflow `i32` / address space.
+/// Maximum dictionary size allowed for encoding (256 MiB).
 #[cfg(feature = "encode")]
-const MAX_ENCODE_DICT_SIZE: u32 = 1 << 27; // 128 MiB
+pub const MAX_ENCODE_DICT_SIZE: u32 = 256 * 1024 * 1024;
 
 /// Compress `data` using NSIS LZMA1 wire framing (5-byte header + raw LZMA1 with end marker).
 #[cfg(feature = "encode")]
@@ -40,9 +40,7 @@ pub fn compress(data: &[u8], level: u32, dict_size: u32) -> Result<Vec<u8>> {
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     let mut reader = LzmaStreamReader::new(data)?;
     let mut out = Vec::new();
-    reader
-        .read_to_end(&mut out)
-        .map_err(map_lzma_read_error)?;
+    reader.read_to_end(&mut out).map_err(map_read_error)?;
     Ok(out)
 }
 
@@ -133,18 +131,12 @@ impl<R: Read> LzmaStreamReader<R> {
     /// Read the 5-byte NSIS LZMA header from `reader` and initialize the raw LZMA1 decoder.
     pub fn new(mut reader: R) -> Result<Self> {
         let mut header = [0u8; NSIS_LZMA_HEADER_LEN];
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(CompressError::UnexpectedEof);
-            }
-            Err(e) => return Err(CompressError::Io(e)),
-        }
+        reader.read_exact(&mut header).map_err(map_read_error)?;
 
         let (props, dict_size) = parse_nsis_lzma_header(header)?;
         // `u64::MAX` signals unknown uncompressed length terminated by the LZMA end-of-stream marker.
         let inner = LzmaReader::new_with_props(reader, u64::MAX, props, dict_size, None)
-            .map_err(map_lzma_read_error)?;
+            .map_err(map_read_error)?;
 
         Ok(Self {
             inner,
@@ -172,15 +164,5 @@ impl<R: Read> LzmaStreamReader<R> {
 impl<R: Read> Read for LzmaStreamReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.inner.read(buf)
-    }
-}
-
-pub(crate) fn map_lzma_read_error(err: io::Error) -> CompressError {
-    match err.kind() {
-        io::ErrorKind::UnexpectedEof => CompressError::UnexpectedEof,
-        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
-            CompressError::InvalidData(err.to_string())
-        }
-        _ => CompressError::Io(err),
     }
 }

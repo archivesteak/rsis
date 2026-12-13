@@ -1,8 +1,12 @@
 //! Win32 runtime helpers ported from `ref/nsis/Source/exehead/util.c` and `Main.c`.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::ops::{Deref, DerefMut};
 use std::ptr::{null, null_mut};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rsis::format::{
     CH_FLAGS_NO_ROOT_DIR, DELREGKEY_ONLYIFNOSUBKEYS, DELREGKEY_ONLYIFNOVALUES, DEL_DIR, DEL_REBOOT,
@@ -40,9 +44,12 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetTickCount, GetVersionExW, OSVERSIONINFOEXW,
 };
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    AcquireSRWLockExclusive, CreateProcessW, GetExitCodeProcess, ReleaseSRWLockExclusive,
+    WaitForSingleObject, CREATE_DEFAULT_ERROR_MODE, PROCESS_INFORMATION, SRWLOCK, SRWLOCK_INIT,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
     SHGetFolderPathW, SHGetPathFromIDListW, ShellExecuteExW, SHELLEXECUTEINFOW,
@@ -56,9 +63,91 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::resource_ids::IDI_ICON2;
 use crate::state::StubState;
 use crate::tchar::{
-    add_trailing_slash, from_wide, from_wide_ptr, skip_root, to_wide, trim_slash_to_end,
+    add_trailing_slash, from_wide, from_wide_ptr, to_wide, trim_slash_to_end,
     validate_filename_str,
 };
+
+/// Lightweight non-reentrant Win32 `SRWLOCK` mutex without `std::sync::Mutex` poisoning bloat.
+///
+/// In test builds, tracks the owning thread ID to panic immediately on accidental same-thread
+/// re-entrancy instead of hanging.
+pub struct Win32Mutex<T> {
+    lock: UnsafeCell<SRWLOCK>,
+    data: UnsafeCell<T>,
+    #[cfg(test)]
+    owner_tid: AtomicU32,
+}
+
+// SAFETY: Access to `data` is serialized exclusively by the Win32 `SRWLOCK`.
+unsafe impl<T: Send> Send for Win32Mutex<T> {}
+unsafe impl<T: Send> Sync for Win32Mutex<T> {}
+
+/// RAII lock guard for [`Win32Mutex`].
+pub struct Win32MutexGuard<'a, T> {
+    mutex: &'a Win32Mutex<T>,
+}
+
+impl<T> Win32Mutex<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            lock: UnsafeCell::new(SRWLOCK_INIT),
+            data: UnsafeCell::new(value),
+            #[cfg(test)]
+            owner_tid: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> Win32MutexGuard<'_, T> {
+        #[cfg(test)]
+        let tid = unsafe { GetCurrentThreadId() };
+        #[cfg(test)]
+        assert_ne!(
+            self.owner_tid.load(Ordering::Acquire),
+            tid,
+            "re-entrant Win32Mutex::lock() on same thread"
+        );
+        unsafe {
+            AcquireSRWLockExclusive(self.lock.get());
+        }
+        #[cfg(test)]
+        self.owner_tid.store(tid, Ordering::Release);
+        Win32MutexGuard { mutex: self }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+}
+
+impl<T> Deref for Win32MutexGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: Exclusive SRWLOCK is held by this guard.
+        unsafe { &*self.mutex.data.get() }
+    }
+}
+
+impl<T> DerefMut for Win32MutexGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: Exclusive SRWLOCK is held by this guard.
+        unsafe { &mut *self.mutex.data.get() }
+    }
+}
+
+impl<T> Drop for Win32MutexGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(test)]
+        self.mutex.owner_tid.store(0, Ordering::Release);
+        unsafe {
+            ReleaseSRWLockExclusive(self.mutex.lock.get());
+        }
+    }
+}
 
 // Private registry SAM markers matching `util.h` lines 61-64
 pub const KEY_FORCEVIEW: u32 = KEY_CREATE_LINK;
@@ -389,7 +478,7 @@ pub fn my_get_temp_file_name(dir: &str) -> Option<String> {
 }
 
 /// Exact port of `util.c::MoveFileOnReboot`.
-pub fn move_file_on_reboot(existing: &str, new_name: Option<&str>, state: &mut StubState) {
+pub fn move_file_on_reboot(existing: &str, new_name: Option<&str>, state: &StubState) {
     let existing_w = to_wide(existing);
     let new_w = new_name.map(to_wide);
     let new_ptr = new_w.as_ref().map_or(null(), |v| v.as_ptr());
@@ -400,7 +489,7 @@ pub fn move_file_on_reboot(existing: &str, new_name: Option<&str>, state: &mut S
             MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_REPLACE_EXISTING,
         );
     }
-    state.exec_flags_mut().exec_reboot += 1;
+    state.add_exec_reboot(1);
 }
 
 /// Exact port of `util.c::is_valid_instpath`.
@@ -418,15 +507,17 @@ pub fn is_valid_instpath(ch_flags: u32, path: &str) -> bool {
         return false;
     }
 
-    let mut tmp = format!("{root_prefix}{validated_rest}");
+    let mut tmp = String::with_capacity(root_prefix.len() + validated_rest.len() + 1);
+    tmp.push_str(root_prefix);
+    tmp.push_str(&validated_rest);
     while tmp.len() > root_prefix.len() {
         if let Some(fd) = file_exists(&tmp) {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
                 return false;
             }
         }
-        let (dir, _) = trim_slash_to_end(&tmp);
-        tmp = dir.to_string();
+        let dir_len = trim_slash_to_end(&tmp).0.len();
+        tmp.truncate(dir_len);
     }
 
     add_trailing_slash(&mut tmp);
@@ -458,27 +549,30 @@ fn delete_with_ro_attr_handling(file_or_dir: &str, flags: u32) -> bool {
 }
 
 /// Exact port of `util.c::myDelete` (handles `Delete`, `RMDir`, `/r`, `/REBOOTOK`, `DEL_SIMPLE`).
-pub fn my_delete(state: &mut StubState, path: &str, flags: u32) {
+pub fn my_delete(state: &StubState, path: &str, flags: u32) {
     let reboot_flag = flags & DEL_REBOOT;
-    let valid_dir = is_valid_instpath(state.header.flags, path);
+    let valid_dir = is_valid_instpath(state.header_flags(), path);
 
     if (flags & DEL_SIMPLE) != 0 {
         let wide = to_wide(path);
         if unsafe { DeleteFileW(wide.as_ptr()) } == 0 {
-            state.exec_flags_mut().exec_error += 1;
+            state.add_exec_error(1);
         }
         return;
     }
 
-    let mut cur_buf = path.to_string();
+    let mut cur_buf = String::from(path);
 
     if (flags & DEL_DIR) == 0 || (valid_dir && (flags & DEL_RECURSE) != 0) {
         let search_pattern = if (flags & DEL_DIR) != 0 {
-            format!("{cur_buf}\\*.*")
+            let mut pat = String::with_capacity(cur_buf.len() + 4);
+            pat.push_str(&cur_buf);
+            pat.push_str("\\*.*");
+            pat
         } else {
             let orig = cur_buf.clone();
-            let (dir, _) = trim_slash_to_end(&orig);
-            cur_buf = dir.to_string();
+            let dir_len = trim_slash_to_end(&orig).0.len();
+            cur_buf.truncate(dir_len);
             orig
         };
 
@@ -494,7 +588,9 @@ pub fn my_delete(state: &mut StubState, path: &str, flags: u32) {
             loop {
                 let name = from_wide(&fd.cFileName);
                 if name != "." && name != ".." {
-                    let full = format!("{base_prefix}{name}");
+                    let mut full = String::with_capacity(base_prefix.len() + name.len());
+                    full.push_str(&base_prefix);
+                    full.push_str(&name);
                     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                         if (flags & (DEL_DIR | DEL_RECURSE)) == (DEL_DIR | DEL_RECURSE) {
                             my_delete(state, &full, flags);
@@ -504,7 +600,7 @@ pub fn my_delete(state: &mut StubState, path: &str, flags: u32) {
                             crate::ui::update_status_text(state, LANG_DELETEONREBOOT, Some(&full));
                             move_file_on_reboot(&full, None, state);
                         } else {
-                            state.exec_flags_mut().exec_error += 1;
+                            state.add_exec_error(1);
                         }
                     } else {
                         crate::ui::update_status_text(state, LANG_DELETEFILE, Some(&full));
@@ -526,7 +622,7 @@ pub fn my_delete(state: &mut StubState, path: &str, flags: u32) {
 
     if (flags & DEL_DIR) != 0 {
         if !valid_dir {
-            state.exec_flags_mut().exec_error += 1;
+            state.add_exec_error(1);
         } else if file_exists(&cur_buf).is_some() {
             add_trailing_slash(&mut cur_buf);
             if !delete_with_ro_attr_handling(&cur_buf, DEL_DIR | reboot_flag) {
@@ -534,7 +630,7 @@ pub fn my_delete(state: &mut StubState, path: &str, flags: u32) {
                     crate::ui::update_status_text(state, LANG_DELETEONREBOOT, Some(&cur_buf));
                     move_file_on_reboot(&cur_buf, None, state);
                 } else {
-                    state.exec_flags_mut().exec_error += 1;
+                    state.add_exec_error(1);
                 }
             } else {
                 crate::ui::update_status_text(state, LANG_REMOVEDIR, Some(&cur_buf));
@@ -588,9 +684,12 @@ pub fn get_reg_key_and_sam(
 
 /// Converts NSIS rootkey operand (including `HKSHCTX` / `HKSHCTX32` / `HKSHCTX64` / `HKSHCTXANY`)
 /// to an `HKEY` matching `exec.c::GetRegRootKey`.
+///
+/// Sign-extends negative predefined 32-bit `HKEY_*` handles (`0x80000000..`) to 64-bit
+/// (`0xFFFFFFFF80000000..`) on 64-bit targets via `(root_key as isize) as HKEY`.
 pub fn get_reg_root_key(root_key: i32, all_user_var: i32) -> HKEY {
     if root_key < 0 {
-        (root_key as u32) as usize as HKEY
+        (root_key as isize) as HKEY
     } else {
         let base = HKEY_CURRENT_USER as usize;
         base.wrapping_add(root_key as usize)
@@ -937,22 +1036,24 @@ pub fn my_shell_execute_ex(
 
 /// Exact port of `util.c::my_MessageBox` (respects silent default `flags >> 21` and RTL flags).
 pub fn my_message_box(state: &StubState, text: &str, flags: u32) -> i32 {
+    let ef = state.exec_flags_snapshot();
     let silent_default = (flags >> 21) as i32;
-    if state.exec_flags().silent != 0 && silent_default != 0 {
+    if ef.silent != 0 && silent_default != 0 {
         return silent_default;
     }
 
     let mut style = flags & 0x001F_FFFF;
-    if state.exec_flags().rtl != 0 {
+    if ef.rtl != 0 {
         style ^= MB_RIGHT | MB_RTLREADING;
     }
 
     let text_w = to_wide(text);
-    let caption_w = to_wide(&state.caption);
+    let caption = state.caption();
+    let caption_w = to_wide(&caption);
     unsafe {
         let mut mbp: MSGBOXPARAMSW = zeroed();
         mbp.cbSize = size_of::<MSGBOXPARAMSW>() as u32;
-        mbp.hwndOwner = state.hwnd_parent;
+        mbp.hwndOwner = state.hwnd_parent();
         mbp.hInstance = state.hinstance;
         mbp.lpszText = text_w.as_ptr();
         mbp.lpszCaption = caption_w.as_ptr();
@@ -995,6 +1096,9 @@ pub fn get_dll_version_pair(file: &str, fixed_offset: usize) -> Option<(u32, u32
         if get_info(file_w.as_ptr(), 0, sz, buf.as_mut_ptr() as *mut c_void) == 0 {
             return None;
         }
+        let needed_bytes = fixed_offset
+            .checked_add(4)?
+            .checked_mul(size_of::<u32>())?;
         let mut ffi_ptr: *mut c_void = null_mut();
         let mut ffi_len = 0u32;
         if ver_query(
@@ -1004,14 +1108,15 @@ pub fn get_dll_version_pair(file: &str, fixed_offset: usize) -> Option<(u32, u32
             &mut ffi_len,
         ) == 0
             || ffi_ptr.is_null()
+            || (ffi_len as usize) < needed_bytes
         {
             return None;
         }
         // VS_FIXEDFILEINFO: dwSignature(0), dwStrucVersion(1), dwFileVersionMS(2), dwFileVersionLS(3),
         // dwProductVersionMS(4), dwProductVersionLS(5)...
         let dwords = ffi_ptr as *const u32;
-        let high = *dwords.add(2 + fixed_offset);
-        let low = *dwords.add(3 + fixed_offset);
+        let high = std::ptr::read_unaligned(dwords.add(2 + fixed_offset));
+        let low = std::ptr::read_unaligned(dwords.add(3 + fixed_offset));
         Some((high, low))
     }
 }
@@ -1153,7 +1258,10 @@ pub fn create_directories_recursive(path: &str, restrict_final_acl: bool) -> boo
     let bytes = path.as_bytes();
     let mut pos = root_idx;
     loop {
-        let next_slash = path[pos..].find('\\').map(|rel| pos + rel);
+        let next_slash = path.as_bytes()[pos..]
+            .iter()
+            .position(|&b| b == b'\\')
+            .map(|rel| pos + rel);
         let (sub_end, is_final) = match next_slash {
             Some(idx) => (idx, false),
             None => (bytes.len(), true),
@@ -1191,6 +1299,5 @@ pub fn create_directories_recursive(path: &str, restrict_final_acl: bool) -> boo
         }
     }
 
-    let _ = skip_root;
     had_error
 }

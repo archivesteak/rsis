@@ -3,11 +3,14 @@
 //! Faithfully mirrors `ref/nsis/Source/Plugins.cpp`, using `crate::pe::DllExportReader`
 //! to inspect PE32 / PE32+ export directories without any `unsafe` code.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use indexmap::{IndexMap, IndexSet};
+
 use crate::ir::{DatablockRef, TargetArch};
+use crate::nsi::ascii_ci::{AsciiCi, AsciiCiRef};
 use crate::pe::{DllExportReader, PeFormat};
 
 /// Target ABI slice for NSIS plugins (`x86-ansi`, `x86-unicode`, `amd64-unicode`).
@@ -36,11 +39,14 @@ impl PluginTarget {
     /// Parse an NSIS target specifier (with or without leading `/`, e.g. `/x86-unicode`, `x86-ansi`, `amd64-unicode`).
     pub fn parse_nsis(raw: &str) -> Option<Self> {
         let s = raw.trim().strip_prefix('/').unwrap_or(raw.trim());
-        match s.to_ascii_lowercase().as_str() {
-            "x86-ansi" => Some(Self::new(TargetArch::X86, false)),
-            "x86-unicode" => Some(Self::new(TargetArch::X86, true)),
-            "amd64-unicode" | "x64-unicode" => Some(Self::new(TargetArch::X64, true)),
-            _ => None,
+        if s.eq_ignore_ascii_case("x86-ansi") {
+            Some(Self::new(TargetArch::X86, false))
+        } else if s.eq_ignore_ascii_case("x86-unicode") {
+            Some(Self::new(TargetArch::X86, true))
+        } else if s.eq_ignore_ascii_case("amd64-unicode") || s.eq_ignore_ascii_case("x64-unicode") {
+            Some(Self::new(TargetArch::X64, true))
+        } else {
+            None
         }
     }
 }
@@ -74,18 +80,16 @@ impl PluginCommandInfo {
 #[derive(Debug, Default)]
 struct TargetPluginTable {
     initialized: bool,
-    /// Lowercase `dll::func` -> `(canonical_dll_name, canonical_func_name)`.
-    commands: HashMap<String, (String, String)>,
-    /// Lowercase `dll_name` -> full `.dll` path.
-    dll_paths: HashMap<String, PathBuf>,
-    /// Lowercase `dll_name` -> canonical stem casing.
-    dll_canonical_names: HashMap<String, String>,
-    /// Lowercase `dll_name`s overwritten after a datablock handle was assigned.
-    conflicts: HashSet<String>,
-    /// Already-added datablock assets for installer mode (`lowercase dll_name -> DatablockRef`).
-    inst_handles: HashMap<String, DatablockRef>,
-    /// Already-added datablock assets for uninstaller mode (`lowercase dll_name -> DatablockRef`).
-    uninst_handles: HashMap<String, DatablockRef>,
+    /// Case-insensitive `dll::func` -> `(canonical_dll_name, canonical_func_name)`.
+    commands: IndexMap<AsciiCi, (String, String)>,
+    /// Case-insensitive `dll_name` -> full `.dll` path.
+    dll_paths: IndexMap<AsciiCi, PathBuf>,
+    /// Case-insensitive `dll_name`s overwritten after a datablock handle was assigned.
+    conflicts: IndexSet<AsciiCi>,
+    /// Already-added datablock assets for installer mode (`dll_name -> DatablockRef`).
+    inst_handles: IndexMap<AsciiCi, DatablockRef>,
+    /// Already-added datablock assets for uninstaller mode (`dll_name -> DatablockRef`).
+    uninst_handles: IndexMap<AsciiCi, DatablockRef>,
 }
 
 /// Stateful, per-compilation NSIS plugin manager supporting multiple target ABIs and `!addplugindir`.
@@ -110,11 +114,6 @@ impl PluginRegistry {
         }
     }
 
-    /// Update `${NSISDIR}` if configured after construction.
-    pub fn set_nsis_dir(&mut self, nsis_dir: Option<PathBuf>) {
-        self.nsis_dir = nsis_dir;
-    }
-
     /// Register an extra plugin search directory (from `FrontendOptions::plugin_dirs` or `!addplugindir`).
     ///
     /// If the matching target table has already been initialized, `dir` is scanned immediately.
@@ -133,14 +132,32 @@ impl PluginRegistry {
         }
     }
 
+    /// Return all active plugin directories (default `${NSISDIR}/Plugins/<target>` + matching
+    /// `!addplugindir` / `FrontendOptions::plugin_dirs`) for `target`.
+    pub fn plugin_dirs_for(&self, target: PluginTarget) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(ref nsis_dir) = self.nsis_dir {
+            let default_dir = nsis_dir.join("Plugins").join(target.dir_name());
+            if default_dir.is_dir() {
+                dirs.push(default_dir);
+            }
+        }
+        for (filter, dir) in &self.extra_dirs {
+            if filter.is_none_or(|f| f == target) && dir.is_dir() {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
+    }
+
     /// Ensure the plugin table for `target` has scanned `${NSISDIR}/Plugins/<target>`
     /// and all registered extra plugin directories.
     pub fn ensure_initialized(&mut self, target: PluginTarget) {
-        let already = self
+        if self
             .tables
             .get(&target)
-            .is_some_and(|tbl| tbl.initialized);
-        if already {
+            .is_some_and(|tbl| tbl.initialized)
+        {
             return;
         }
 
@@ -149,17 +166,8 @@ impl PluginRegistry {
             ..TargetPluginTable::default()
         };
 
-        if let Some(ref nsis_dir) = self.nsis_dir {
-            let default_dir = nsis_dir.join("Plugins").join(target.dir_name());
-            if default_dir.is_dir() {
-                scan_plugin_dir_into(&mut table, &default_dir, target.is_64bit());
-            }
-        }
-
-        for (filter, dir) in &self.extra_dirs {
-            if filter.is_none_or(|f| f == target) && dir.is_dir() {
-                scan_plugin_dir_into(&mut table, dir, target.is_64bit());
-            }
+        for dir in self.plugin_dirs_for(target) {
+            scan_plugin_dir_into(&mut table, &dir, target.is_64bit());
         }
 
         self.tables.insert(target, table);
@@ -177,19 +185,18 @@ impl PluginRegistry {
     /// Returns `true` if `command` (`Plugin::Func`) is a registered exported plugin command for `target`.
     pub fn is_plugin_command(&mut self, target: PluginTarget, command: &str) -> bool {
         self.ensure_initialized(target);
-        let key = command.to_ascii_lowercase();
         self.tables
             .get(&target)
-            .is_some_and(|tbl| tbl.commands.contains_key(&key))
+            .is_some_and(|tbl| tbl.commands.contains_key(&AsciiCiRef(command)))
     }
 
     /// Returns `true` if the DLL prefix of `token` (`Plugin::...`) is a known plugin DLL for `target`.
     pub fn is_known_plugin(&mut self, target: PluginTarget, token: &str) -> bool {
         self.ensure_initialized(target);
-        let dll = dll_stem_from_command(token).to_ascii_lowercase();
+        let dll = dll_stem_from_command(token);
         self.tables
             .get(&target)
-            .is_some_and(|tbl| tbl.dll_paths.contains_key(&dll))
+            .is_some_and(|tbl| tbl.dll_paths.contains_key(&AsciiCiRef(dll)))
     }
 
     /// Resolve a `Plugin::Func` command for `target`.
@@ -200,11 +207,10 @@ impl PluginRegistry {
     ) -> Option<PluginCommandInfo> {
         self.ensure_initialized(target);
         let tbl = self.tables.get(&target)?;
-        let key = command.to_ascii_lowercase();
-        let (canon_dll, canon_func) = tbl.commands.get(&key)?;
-        let dll_lower = canon_dll.to_ascii_lowercase();
-        let dll_path = tbl.dll_paths.get(&dll_lower)?.clone();
-        let has_conflict = tbl.conflicts.contains(&dll_lower);
+        let (canon_dll, canon_func) = tbl.commands.get(&AsciiCiRef(command))?;
+        let dll_key = AsciiCiRef(canon_dll);
+        let dll_path = tbl.dll_paths.get(&dll_key)?.clone();
+        let has_conflict = tbl.conflicts.contains(&dll_key);
         Some(PluginCommandInfo {
             dll_name: canon_dll.clone(),
             func_name: canon_func.clone(),
@@ -216,10 +222,10 @@ impl PluginRegistry {
     /// Find the local filesystem path for a plugin filename (e.g., `"nsDialogs.dll"` or `"nsDialogs"`).
     pub fn find_dll_path(&mut self, target: PluginTarget, filename: &str) -> Option<PathBuf> {
         self.ensure_initialized(target);
-        let stem = strip_dll_ext(filename).to_ascii_lowercase();
+        let stem = strip_dll_ext(filename);
         self.tables
             .get(&target)
-            .and_then(|tbl| tbl.dll_paths.get(&stem).cloned())
+            .and_then(|tbl| tbl.dll_paths.get(&AsciiCiRef(stem)).cloned())
     }
 
     /// Look up an already-assigned datablock asset reference for a plugin DLL.
@@ -230,7 +236,7 @@ impl PluginRegistry {
         dll_name: &str,
     ) -> Option<DatablockRef> {
         let tbl = self.tables.get(&target)?;
-        let key = dll_stem_from_command(dll_name).to_ascii_lowercase();
+        let key = AsciiCiRef(dll_stem_from_command(dll_name));
         if is_uninstall {
             tbl.uninst_handles.get(&key).copied()
         } else {
@@ -248,32 +254,13 @@ impl PluginRegistry {
     ) {
         self.ensure_initialized(target);
         if let Some(tbl) = self.tables.get_mut(&target) {
-            let key = dll_stem_from_command(dll_name).to_ascii_lowercase();
+            let key = AsciiCi::new(dll_stem_from_command(dll_name));
             if is_uninstall {
                 tbl.uninst_handles.insert(key, handle);
             } else {
                 tbl.inst_handles.insert(key, handle);
             }
         }
-    }
-
-    /// Return all scanned plugin directories for diagnostics.
-    pub fn scanned_plugin_dirs(&self, target: PluginTarget) -> Vec<PathBuf> {
-        let Some(tbl) = self.tables.get(&target) else {
-            return Vec::new();
-        };
-        let mut seen = HashSet::new();
-        let mut dirs = Vec::new();
-        for path in tbl.dll_paths.values() {
-            if let Some(parent) = path.parent() {
-                let key = parent.to_string_lossy().to_ascii_lowercase();
-                if seen.insert(key) {
-                    dirs.push(parent.to_path_buf());
-                }
-            }
-        }
-        dirs.sort();
-        dirs
     }
 }
 
@@ -338,22 +325,28 @@ fn scan_plugin_dir_into(table: &mut TargetPluginTable, dir: &Path, pe64: bool) {
         let Some(stem_owned) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
             continue;
         };
-        let stem_lower = stem_owned.to_ascii_lowercase();
+        let stem_ref = AsciiCiRef(&stem_owned);
 
-        if table.inst_handles.contains_key(&stem_lower)
-            || table.uninst_handles.contains_key(&stem_lower)
+        if table.inst_handles.contains_key(&stem_ref) || table.uninst_handles.contains_key(&stem_ref)
         {
-            table.conflicts.insert(stem_lower.clone());
+            table.conflicts.insert(AsciiCi::new(&stem_owned));
+        }
+
+        // When a newer DLL overrides an existing DLL of the same stem, evict stale exports
+        // from the overridden DLL so removed symbols don't remain callable.
+        if table.dll_paths.contains_key(&stem_ref) {
+            table
+                .commands
+                .retain(|_, (dll, _)| !dll.eq_ignore_ascii_case(&stem_owned));
         }
 
         let full_path = fs::canonicalize(&path).unwrap_or(path);
-        table.dll_paths.insert(stem_lower.clone(), full_path);
         table
-            .dll_canonical_names
-            .insert(stem_lower.clone(), stem_owned.clone());
+            .dll_paths
+            .insert(AsciiCi::new(&stem_owned), full_path);
 
         for exp in info.exports {
-            let cmd_key = format!("{}::{}", stem_lower, exp.name.to_ascii_lowercase());
+            let cmd_key = AsciiCi::new(format!("{stem_owned}::{}", exp.name));
             table
                 .commands
                 .insert(cmd_key, (stem_owned.clone(), exp.name));

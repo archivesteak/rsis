@@ -3,16 +3,18 @@ use std::path::PathBuf;
 
 use rsis::compress::CompressionMethod;
 use rsis::ir::{
-    BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode, DirVerifyMode,
-    FrontendKind, FrontendOptions, InstallColorsSpec, InstallerFrontend, IntOpKind, IrInstruction,
-    IrStmt, JumpTarget, LicenseBgColor, LicenseData, LicenseForceSelection, MessageBoxFlags,
-    MessageBoxReturn, PageKind, PushPopOp, RegRoot, RegWriteValue, SectionRef, SectionSetMode,
-    ShowDetailsMode, SilentInstallMode, SilentUninstallMode, TargetArch, VarRef,
+    AddResourceMode, BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode,
+    DirVerifyMode, FrontendKind, FrontendOptions, InstallColorsSpec, InstallerFrontend, IntOpKind,
+    IrInstruction, IrStmt, JumpTarget, LayoutUnit, LicenseBgColor, LicenseData,
+    LicenseForceSelection, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PageKind, PushPopOp,
+    RegRoot, RegWriteValue, ResourcePatch, SectionRef, SectionSetMode, ShowDetailsMode,
+    SilentInstallMode, SilentUninstallMode, TargetArch, VarRef,
 };
+use rsis::lang::NlfStringId;
 use rsis::nsi::error::SourceSpan;
 use rsis::nsi::lexer::{
-    decode_bytes, parse_float, parse_hex_bytes, parse_int, parse_intx, parse_number,
-    unescape_nsis_escapes, CharsetSpec, LineParseError, LineParser,
+    decode_bytes, decode_bytes_with_default, parse_float, parse_hex_bytes, parse_int, parse_intx,
+    parse_number, CharsetSpec, LineParseError, LineParser,
 };
 use rsis::nsi::preproc::{format_intfmt, PreprocState};
 use rsis::nsi::{NsiError, NsiFrontend};
@@ -73,11 +75,12 @@ fn lexer_quotes_escapes_and_comments() {
         Err(LineParseError::UnterminatedString)
     );
 
-    // Standalone escape helper
-    assert_eq!(
-        unescape_nsis_escapes(r#"a$\rb$\nc$\td$$e$\"f$\'g$\`h"#),
-        "a\rb\nc\td$e\"f'g`h"
-    );
+    // Per-token quotedness tracking (H10)
+    assert!(!lp.is_quoted(0));
+    assert!(!lp.is_quoted(1));
+    assert!(lp.is_quoted(2));
+    assert!(lp.is_quoted(3));
+    assert!(lp.is_quoted(4));
 }
 
 #[test]
@@ -574,7 +577,7 @@ SectionEnd
     assert_eq!(ir.install.sections.len(), 3);
     assert!(ir.install.sections[0].is_group_start());
     assert!(ir.install.sections[1].is_bold());
-    assert_eq!(ir.install.sections[1].extra_size_kb, 138); // 128 AddSize + 10 CopyFiles
+    assert_eq!(ir.install.sections[1].extra_size_kb, 128); // C8: CopyFiles size_kb is not double-counted
     assert!(ir.install.sections[2].is_group_end());
 
     // Relative jumps were resolved to synthetic labels (no JumpTarget::Relative left)
@@ -806,4 +809,847 @@ SectionEnd
     assert!(fe
         .compile_str_detailed(ansi_bad, "ansi_bad.nsi", &FrontendOptions::default())
         .is_err());
+}
+
+/// Build a minimal valid PE32+ (64-bit) DLL exporting a single named function (`func_name`).
+fn make_minimal_pe64_dll(func_name: &str) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x600];
+    // DOS header
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+
+    // PE signature + COFF header at 0x80
+    let pe = 0x80usize;
+    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe + 4;
+    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
+    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+    buf[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 240
+    buf[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes()); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // PE32+ Optional Header at coff + 20 = 0x98
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ magic
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    buf[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+    buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // Export DataDirectory (index 0) at opt + 112: RVA = 0x1000, Size = 0x100
+    buf[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
+
+    // Section header `.edata` at opt + 0xF0 = 0x188
+    let sec = opt + 0xF0;
+    buf[sec..sec + 6].copy_from_slice(b".edata");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+    buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+    // Export Directory at file offset 0x200 (RVA 0x1000)
+    let ed = 0x200usize;
+    buf[ed + 12..ed + 16].copy_from_slice(&0x1080u32.to_le_bytes()); // Name RVA
+    buf[ed + 16..ed + 20].copy_from_slice(&1u32.to_le_bytes()); // Base = 1
+    buf[ed + 20..ed + 24].copy_from_slice(&1u32.to_le_bytes()); // NumberOfFunctions = 1
+    buf[ed + 24..ed + 28].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames = 1
+    buf[ed + 28..ed + 32].copy_from_slice(&0x1040u32.to_le_bytes()); // AddressOfFunctions RVA
+    buf[ed + 32..ed + 36].copy_from_slice(&0x1050u32.to_le_bytes()); // AddressOfNames RVA
+    buf[ed + 36..ed + 40].copy_from_slice(&0x1060u32.to_le_bytes()); // AddressOfNameOrdinals RVA
+
+    buf[ed + 0x40..ed + 0x44].copy_from_slice(&0x1000u32.to_le_bytes()); // func RVA
+    buf[ed + 0x50..ed + 0x54].copy_from_slice(&0x1090u32.to_le_bytes()); // name[0] RVA
+    buf[ed + 0x60..ed + 0x62].copy_from_slice(&0u16.to_le_bytes()); // ordinal[0] = 0
+    buf[ed + 0x80..ed + 0x8B].copy_from_slice(b"System.dll\0");
+    let fn_bytes = func_name.as_bytes();
+    buf[ed + 0x90..ed + 0x90 + fn_bytes.len()].copy_from_slice(fn_bytes);
+    buf[ed + 0x90 + fn_bytes.len()] = 0;
+
+    buf
+}
+
+#[test]
+fn c1_c2_c3_c6_c7_c8_c9_c10_parity_fixes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), b"a").unwrap();
+    fs::write(dir.path().join("b.txt"), b"b").unwrap();
+    fs::write(dir.path().join("c.txt"), b"c").unwrap();
+    fs::write(dir.path().join("d.txt"), b"d").unwrap();
+    fs::write(dir.path().join("e.txt"), b"e").unwrap();
+
+    let script = r#"
+OutFile "parity_c.exe"
+LicenseText "Global License Body" "NextBtn"
+
+PageEx components
+  ComponentText "Header" "Sub1" "Sub2"
+PageExEnd
+
+PageEx instfiles
+  DetailsButtonText "Show Details Now"
+  CompletedText "All Done!"
+PageExEnd
+
+SectionGroup "-HiddenGroup"
+  Section "-HiddenSec"
+    SectionIn 2
+    ; C1: BringToFront and Reboot each emit a single IrInstruction
+    BringToFront
+    Reboot
+
+    ; C3: SetOverwrite lastused swaps current and last
+    File "a.txt"
+    SetOverwrite ifnewer
+    File "b.txt"
+    SetOverwrite off
+    File "c.txt"
+    SetOverwrite lastused
+    File "d.txt"
+    SetOverwrite lastused
+    File "e.txt"
+
+    ; C6: Call :+2 and Call :-1
+    Call :+2
+    Goto after_rel
+    Nop
+    Return
+  after_rel:
+    Call :-2
+
+    ; C8: CopyFiles keeps size_kb on instruction without mutating section.extra_size_kb
+    CopyFiles /SILENT "$INSTDIR\a.txt" "$TEMP\a.txt" 42
+
+    ; C9: Bitwise integer expressions in SectionSetFlags & SectionSetInstTypes
+    SectionSetFlags 0 1|16
+    SectionSetInstTypes 0 0x0F&~0x03
+
+    ; C10: ExecShell /ALLOWERRORUI sets allow_error_ui=true, NOT 0x0100 in see_mask_flags
+    ExecShell /ALLOWERRORUI /NOCONSOLE "open" "https://example.com"
+  SectionEnd
+SectionGroupEnd
+"#;
+
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let res = NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(script, "parity_c.nsi", &opts)
+        .unwrap();
+    let ir = &res.ir;
+
+    // C2: PageEx instfiles DetailsButtonText -> parms[1], CompletedText -> parms[2]
+    let inst_page = ir
+        .install
+        .pages
+        .iter()
+        .find(|p| p.kind == PageKind::InstFiles)
+        .unwrap();
+    assert_eq!(inst_page.parms[0], None);
+    assert_eq!(inst_page.parms[1].as_deref(), Some("Show Details Now"));
+    assert_eq!(inst_page.parms[2].as_deref(), Some("All Done!"));
+
+    // H3: PageEx components ComponentText sets parms[3]=t1, parms[4]=t2
+    let comp_page = ir
+        .install
+        .pages
+        .iter()
+        .find(|p| p.kind == PageKind::Components)
+        .unwrap();
+    assert_eq!(comp_page.parms[0].as_deref(), Some("Header"));
+    assert_eq!(comp_page.parms[1].as_deref(), Some("Sub1"));
+    assert_eq!(comp_page.parms[2].as_deref(), Some("Sub2"));
+    assert_eq!(comp_page.parms[3].as_deref(), Some("Sub1"));
+    assert_eq!(comp_page.parms[4].as_deref(), Some("Sub2"));
+
+    // H4: Global LicenseText populates LicenseTextFsCb & LicenseTextFsRb
+    assert_eq!(
+        ir.languages.inner_string(NlfStringId::LicenseTextFsCb),
+        Some("Global License Body")
+    );
+    assert_eq!(
+        ir.languages.inner_string(NlfStringId::LicenseTextFsRb),
+        Some("Global License Body")
+    );
+
+    // C7: Hidden SectionGroup + SectionGroupEnd
+    let grp = &ir.install.sections[0];
+    assert!(grp.is_group_start());
+    assert_eq!(grp.name, "");
+    assert_eq!(grp.inst_types_mask, u32::MAX);
+    let grp_end = &ir.install.sections[2];
+    assert!(grp_end.is_group_end());
+    assert_eq!(grp_end.inst_types_mask, u32::MAX);
+
+    // H5: SectionIn 2 on hidden section reset u32::MAX -> 0 before ORing bit 1
+    let sec = &ir.install.sections[1];
+    assert_eq!(sec.inst_types_mask, 0b10);
+    // C8: CopyFiles did NOT mutate extra_size_kb
+    assert_eq!(sec.extra_size_kb, 0);
+
+    // C1: Single BringToFront, single Reboot, no extra ShowWindow or Quit
+    let btf_count = sec
+        .body
+        .iter()
+        .filter(|s| matches!(s, IrStmt::Instruction(IrInstruction::BringToFront)))
+        .count();
+    let sw_count = sec
+        .body
+        .iter()
+        .filter(|s| matches!(s, IrStmt::Instruction(IrInstruction::ShowWindow { .. })))
+        .count();
+    let reboot_count = sec
+        .body
+        .iter()
+        .filter(|s| matches!(s, IrStmt::Instruction(IrInstruction::Reboot)))
+        .count();
+    let quit_count = sec
+        .body
+        .iter()
+        .filter(|s| matches!(s, IrStmt::Instruction(IrInstruction::Quit)))
+        .count();
+    assert_eq!(btf_count, 1);
+    assert_eq!(sw_count, 0);
+    assert_eq!(reboot_count, 1);
+    assert_eq!(quit_count, 0);
+
+    // C3: Overwrite modes across the 5 extracted files
+    let overwrites: Vec<OverwriteMode> = sec
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            IrStmt::Instruction(IrInstruction::ExtractFile { overwrite, .. }) => Some(*overwrite),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        overwrites,
+        vec![
+            OverwriteMode::On,
+            OverwriteMode::IfNewer,
+            OverwriteMode::Off,
+            OverwriteMode::IfNewer,
+            OverwriteMode::Off,
+        ]
+    );
+
+    // C6: All CallTarget::Relative resolved into CallTarget::Label
+    assert!(!sec.body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::Call {
+            target: CallTarget::Relative(_)
+        })
+    )));
+    let label_calls = sec
+        .body
+        .iter()
+        .filter(|s| matches!(s, IrStmt::Instruction(IrInstruction::Call { target: CallTarget::Label(_) })))
+        .count();
+    assert_eq!(label_calls, 2);
+
+    // C8: CopyFiles::size_kb preserved
+    assert!(sec.body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::CopyFiles {
+            size_kb: Some(42),
+            ..
+        })
+    )));
+
+    // C9: SectionSetFlags / SectionSetInstTypes evaluated bitwise expressions
+    assert!(sec.body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::SectionSet {
+            mode: SectionSetMode::SetFlags(expr),
+            ..
+        }) if expr.as_str() == "17"
+    )));
+    assert!(sec.body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::SectionSet {
+            mode: SectionSetMode::SetInstTypes(expr),
+            ..
+        }) if expr.as_str() == "12"
+    )));
+
+    // C10: ExecShell /ALLOWERRORUI
+    assert!(sec.body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::ShellExec {
+            allow_error_ui: true,
+            see_mask_flags: 0x0000_8000,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn c4_file_recursive_top_dir_empty_dir_dollar_escape_and_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("pkg");
+    fs::create_dir_all(pkg.join("empty_sub")).unwrap();
+    fs::create_dir_all(pkg.join("skip_dir")).unwrap();
+    fs::create_dir_all(pkg.join("sub")).unwrap();
+    fs::write(pkg.join("price$1.txt"), b"dollars").unwrap();
+    fs::write(pkg.join("skip_dir").join("secret.txt"), b"skip").unwrap();
+    fs::write(pkg.join("sub").join("keep.txt"), b"keep").unwrap();
+    fs::write(pkg.join("sub").join("drop.log"), b"log").unwrap();
+    fs::write(pkg.join("sub").join("rel_drop.txt"), b"rel").unwrap();
+
+    // 1. Bare `File /r "pkg"` keeps top folder name `pkg`, emits CreateDir for empty dir,
+    // escapes `$` -> `$$`, prunes excluded dirs and relative paths, and reads real host attrs on `/a`.
+    let script = r#"
+OutFile "file_r.exe"
+Section "Files"
+  SetOutPath "$INSTDIR"
+  File /a /r /x "skip_dir" /x "*.log" /x "pkg\sub\rel_drop.txt" "pkg"
+SectionEnd
+"#;
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+    let res = fe.compile_str_detailed(script, "file_r.nsi", &opts).unwrap();
+    let body = &res.ir.install.sections[0].body;
+
+    let dirs: Vec<&str> = body
+        .iter()
+        .filter_map(|s| match s {
+            IrStmt::Instruction(IrInstruction::CreateDir { path, .. }) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(dirs.contains(&"$_OUTDIR\\pkg"));
+    assert!(dirs.contains(&"$_OUTDIR\\pkg\\empty_sub"));
+    assert!(dirs.contains(&"$_OUTDIR\\pkg\\sub"));
+    assert!(!dirs.iter().any(|d| d.contains("skip_dir")));
+
+    let files: Vec<(&str, bool)> = body
+        .iter()
+        .filter_map(|s| match s {
+            IrStmt::Instruction(IrInstruction::ExtractFile {
+                output_name,
+                add_size,
+                ..
+            }) => Some((output_name.as_str(), *add_size)),
+            _ => None,
+        })
+        .collect();
+    assert!(files.contains(&("price$$1.txt", true)));
+    assert!(files.contains(&("keep.txt", true)));
+    assert!(!files.iter().any(|(n, _)| n.contains("drop") || n.contains("secret")));
+
+    // `/a` emitted `SetFileAttributes "."` for created directories and file attributes for files.
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::SetFileAttributes { path, .. }) if path.as_str() == "."
+    )));
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::SetFileAttributes { path, .. }) if path.as_str() == "price$$1.txt"
+    )));
+
+    // 2. Wildcard `File /r "pkg\*"` omits top folder `"pkg"`.
+    let script_star = r#"
+OutFile "file_r_star.exe"
+Section "Files"
+  SetOutPath "$INSTDIR"
+  File /r /x "skip_dir" "pkg\*"
+SectionEnd
+"#;
+    let res2 = fe
+        .compile_str_detailed(script_star, "file_r_star.nsi", &opts)
+        .unwrap();
+    let dirs2: Vec<&str> = res2.ir.install.sections[0]
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            IrStmt::Instruction(IrInstruction::CreateDir { path, .. }) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!dirs2.contains(&"$_OUTDIR\\pkg"));
+    assert!(dirs2.contains(&"$_OUTDIR\\empty_sub"));
+    assert!(dirs2.contains(&"$_OUTDIR\\sub"));
+
+    // 3. Reject unknown switch and `/x` after `/oname=`
+    assert!(fe
+        .compile_str_detailed(
+            "OutFile x.exe\nSection S\nFile /bogus \"pkg\\price$1.txt\"\nSectionEnd\n",
+            "bad1.nsi",
+            &opts
+        )
+        .is_err());
+    assert!(fe
+        .compile_str_detailed(
+            "OutFile x.exe\nSection S\nFile /oname=out.txt /x \"*.log\" \"pkg\\price$1.txt\"\nSectionEnd\n",
+            "bad2.nsi",
+            &opts
+        )
+        .is_err());
+}
+
+#[test]
+fn c5_intptrop_x64_and_h7_plugin_add_size_false_and_target_arch_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let plug_x64 = dir.path().join("Plugins").join("amd64-unicode");
+    fs::create_dir_all(&plug_x64).unwrap();
+    fs::write(plug_x64.join("System.dll"), make_minimal_pe64_dll("Int64Op")).unwrap();
+
+    // Test CLI hook #1 (`target_arch_override`) + C5 (`IntPtrOp` on 64-bit) + H7 (`add_size: false`)
+    let script = r#"
+!assert ${NSIS_PTR_SIZE} = 8 "target_arch_override sets NSIS_PTR_SIZE=8 before script"
+!assert "${NSIS_CPU}" == "amd64" "target_arch_override sets NSIS_CPU=amd64"
+!ifdef NSIS_AMD64 & NSIS_UNICODE
+  !define OVERRIDE_OK 1
+!endif
+!assert ${OVERRIDE_OK} = 1 "target_arch_override sets NSIS_AMD64 and NSIS_UNICODE"
+
+OutFile "x64_intptr.exe"
+Section "Main"
+  IntPtrOp $0 $1 + 16
+  IntPtrOp $2 $0 ~
+  IntPtrOp $3 $2 !
+SectionEnd
+"#;
+
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        target_arch_override: Some(TargetArch::X64),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::with_nsis_dir(dir.path()).no_config(true);
+    let res = fe
+        .compile_str_detailed(script, "x64_intptr.nsi", &opts)
+        .unwrap();
+
+    assert_eq!(res.ir.config.target_arch, TargetArch::X64);
+    assert!(res.ir.config.unicode);
+    let body = &res.ir.install.sections[0].body;
+
+    // C5: Should have emitted 3 `System::Int64Op` calls + 3 `Pop`s, and NO `IrInstruction::IntOp`.
+    assert!(!body
+        .iter()
+        .any(|s| matches!(s, IrStmt::Instruction(IrInstruction::IntOp { .. }))));
+    let dll_calls = body
+        .iter()
+        .filter(|s| matches!(
+            s,
+            IrStmt::Instruction(IrInstruction::RegisterDll { function, .. })
+                if function.as_str() == "Int64Op"
+        ))
+        .count();
+    assert_eq!(dll_calls, 3);
+    // C5 `~` expands to `^ 0xFFFFFFFFFFFFFFFF`
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::PushPop(PushPopOp::Push(expr)))
+            if expr.as_str() == "0xFFFFFFFFFFFFFFFF"
+    )));
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::PushPop(PushPopOp::Pop(VarRef::Builtin(BuiltinVar::V0))))
+    )));
+    // H7: Plugin DLL `ExtractFile` must have `add_size == false`
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::ExtractFile {
+            add_size: false,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn h1_to_h18_and_m_parity_edge_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("res.bin"), b"DATA").unwrap();
+
+    // H8: `!appendfile` inspects existing UTF-8 BOM and UTF-16LE BOM before falling back to ACP
+    let bom_utf16 = dir.path().join("bom16.txt");
+    fs::write(&bom_utf16, [0xFF, 0xFE, b'A', 0x00]).unwrap();
+
+    // H15: Synthetic SLTG typelib file encoding version 7.13
+    let mut sltg = vec![0u8; 96];
+    sltg[0..4].copy_from_slice(b"SLTG");
+    sltg[4..6].copy_from_slice(&1u16.to_le_bytes()); // stream count = 1
+    sltg[6..8].copy_from_slice(&0u16.to_le_bytes()); // compobj footer
+    sltg[8..10].copy_from_slice(&0u16.to_le_bytes()); // compobj header
+    sltg[10..12].copy_from_slice(&0u16.to_le_bytes()); // first = 0
+    sltg[12..16].copy_from_slice(&0x0002_04FFu32.to_le_bytes());
+    sltg[16..20].copy_from_slice(&0u32.to_le_bytes());
+    sltg[20..24].copy_from_slice(&0x0000_00C0u32.to_le_bytes());
+    sltg[24..28].copy_from_slice(&0x4600_0000u32.to_le_bytes());
+    // Stream descriptor 0 @ 28..36 (size=50, unk=0, next=0xFFFF)
+    sltg[28..32].copy_from_slice(&50u32.to_le_bytes());
+    sltg[34..36].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    // LIBATTR block @ 36: sig=0x51CC, unk[2]=0, 3 empty counted strings (0xFFFF each -> 6 bytes) => footer @ 36+12=48
+    sltg[36..38].copy_from_slice(&0x51CCu16.to_le_bytes());
+    sltg[42..44].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    sltg[44..46].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    sltg[46..48].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    // Footer @ 48..82: ver_maj @ 48+14=62, ver_min @ 48+16=64
+    sltg[62..64].copy_from_slice(&7u16.to_le_bytes());
+    sltg[64..66].copy_from_slice(&13u16.to_le_bytes());
+    fs::write(dir.path().join("legacy.tlb"), &sltg).unwrap();
+
+    let script = r#"
+OutFile "h_parity.exe"
+SetCompressor /FINAL lzma
+SetCompressor zlib ; H13: ignored with warning
+
+AddBrandingImage top 48u 2u
+PEAddResource "res.bin" RCDATA 100 1033
+PEAddResource /REPLACE "res.bin" RCDATA 101 1033
+PEAddResource /OVERWRITE "res.bin" RCDATA 102 ANY
+PEDllCharacteristics 0x0140 0x0000
+PEDllCharacteristics 0x0000 0x0040 ; M: last-write-wins clears 0x0040 from add
+ManifestMaxVersionTested "10.0.19041.0"
+ManifestMaxVersionTested none ; M: clears to None
+BrandingText "/literal-slash-text"
+
+; H8: append without /CHARSET= preserves UTF-16LE BOM
+!appendfile /RAWNL "bom16.txt" "B"
+
+; H9: empty capture slot "" and /noerrors tail capture
+!searchparse "a=1;b=2" "a=" "" ";" TAIL_B
+!assert "${TAIL_B}" == "b=2" "H9 empty slot"
+!searchparse /noerrors "prefix:rest_val" "prefix:" TAIL_REM "MISSING_DELIM"
+!assert "${TAIL_REM}" == "rest_val" "H9 /noerrors tail"
+
+; H10: quoted strings with parens/!/~ are not split in !if
+!if "(hello)" == "(hello)" && "!bang" == "!bang" && "~tilde" == "~tilde"
+  !define QUOTED_EXPR_OK 1
+!endif
+!assert ${QUOTED_EXPR_OK} = 1 "H10 quoted expr"
+!if (~0 >>> 60) = 15
+  !define SHIFT64_OK 1
+!endif
+!assert ${SHIFT64_OK} = 1 "H10 64-bit shift and bitnot"
+
+; H15: SLTG typelib version
+!gettlbversion "legacy.tlb" TLB_V
+!assert ${TLB_V1} = 7 "SLTG major"
+!assert ${TLB_V2} = 13 "SLTG minor"
+
+; M3: Windows %# date modifier + intfmt I64 / %#o / %c
+!define /date DAY_NO_PAD "%#d"
+!define /intfmt OCT_ALT "%#o" 8
+!define /intfmt I64_HEX "%I64X" 255
+!assert "${OCT_ALT}" == "010" "M3 %#o"
+!assert "${I64_HEX}" == "FF" "M3 I64"
+
+; M4: brace matching counts `${` only + invalid ${U+D800} unexpanded
+!define "A{B" "brace_val"
+!assert "${A{B}" == "brace_val" "M4 brace matching"
+!define BAD_U "${U+D800}"
+!assert "${BAD_U}" == "${U+D800}" "M4 invalid surrogate unexpanded"
+
+; M2: /memfile sets __FILE__="<memory>"
+!appendmemfile MF
+!appendmemfile MF '!define MEM_FILE_NAME "${$}{__FILE__}"$\n'
+!include /memfile MF
+!appendmemfile "" MF
+!assert "${MEM_FILE_NAME}" == "<memory>" "M2 memfile __FILE__"
+
+; H17: two atomic tempfiles are distinct
+!tempfile TF1
+!tempfile TF2
+!assert "${TF1}" != "${TF2}" "H17 distinct tempfiles"
+
+; H1: __PAGEEX__, __SECTION__, __FUNCTION__ strip prefixes
+PageEx un.instfiles
+  !assert "${__PAGEEX__}" == "instfiles" "H1 __PAGEEX__"
+PageExEnd
+
+Section "-!MySec"
+  !assert "${__SECTION__}" == "MySec" "H1 __SECTION__"
+  ; H2: SetOutPath "-" -> "$INSTDIR", CreateDirectory strips trailing slash
+  SetOutPath "-"
+  CreateDirectory "$INSTDIR\foo\\\"
+  WriteUninstaller "$INSTDIR\uninst.exe"
+SectionEnd
+
+Section "un.Cleanup"
+  !assert "${__SECTION__}" == "Cleanup" "H1 un.__SECTION__"
+SectionEnd
+
+Function un.MyHelper
+  !assert "${__FUNCTION__}" == "MyHelper" "H1 un.__FUNCTION__"
+FunctionEnd
+"#;
+
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+    let res = fe
+        .compile_str_detailed(script, "h_parity.nsi", &opts)
+        .unwrap();
+
+    // H13: SetCompressor /FINAL kept lzma and emitted warning
+    assert_eq!(res.ir.config.compression, CompressionMethod::Lzma);
+    assert!(res.warnings.iter().any(|w| w.message.contains("/FINAL")));
+
+    // H12: LayoutUnit::DialogUnits
+    assert_eq!(res.ir.resources.branding_images[0].unit, LayoutUnit::DialogUnits);
+
+    // H18: 3-state AddResourceMode
+    assert!(matches!(
+        res.ir.resources.resource_patches[0],
+        ResourcePatch::Add { mode: AddResourceMode::FailIfExists, .. }
+    ));
+    assert!(matches!(
+        res.ir.resources.resource_patches[1],
+        ResourcePatch::Add { mode: AddResourceMode::ReplaceOnly, .. }
+    ));
+    assert!(matches!(
+        res.ir.resources.resource_patches[2],
+        ResourcePatch::Add { mode: AddResourceMode::Overwrite, .. }
+    ));
+
+    // PEDllCharacteristics last-write-wins: 0x0140 then remove 0x0040 => add=0x0100, remove=0x0040
+    assert_eq!(res.ir.config.pe_dll_characteristics_add, 0x0100);
+    assert_eq!(res.ir.config.pe_dll_characteristics_remove, 0x0040);
+    assert_eq!(res.ir.resources.manifest.max_version_tested, None);
+    assert_eq!(
+        res.ir.config.branding_text.as_deref(),
+        Some("/literal-slash-text")
+    );
+
+    // H8: `bom16.txt` has UTF-16LE `A` + UTF-16LE `B`
+    assert_eq!(
+        fs::read(&bom_utf16).unwrap(),
+        vec![0xFF, 0xFE, b'A', 0x00, b'B', 0x00]
+    );
+
+    // H2: SetOutPath "-" -> "$INSTDIR", CreateDirectory stripped trailing slashes
+    let body = &res.ir.install.sections[0].body;
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::CreateDir {
+            path,
+            set_out_path: true,
+            ..
+        }) if path.as_str() == "$INSTDIR"
+    )));
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::CreateDir {
+            path,
+            set_out_path: false,
+            ..
+        }) if path.as_str() == "$INSTDIR\\foo"
+    )));
+
+    // M3: `format_intfmt` edge cases
+    assert_eq!(format_intfmt("%#o", 0), "0");
+    assert_eq!(format_intfmt("%#.0o", 0), "0");
+    assert_eq!(format_intfmt("%#o", 8), "010");
+    assert_eq!(format_intfmt("%05c", 65), "    A");
+    assert_eq!(format_intfmt("%c", 0), "");
+
+    // M2: ANSI default decoding vs PEP263 with non-UTF-8 bytes
+    let span = SourceSpan::new("m2", 1);
+    let ansi_bytes = [0xC3, 0xA9]; // UTF-8 for 'é', but CP1252 for "Ã©"
+    assert_eq!(
+        decode_bytes_with_default(&ansi_bytes, CharsetSpec::Auto, false, &span).unwrap(),
+        "Ã©"
+    );
+    let pep_bytes = b"# \xE9 coding: cp1252\ncaf\xE9";
+    assert_eq!(
+        decode_bytes_with_default(pep_bytes, CharsetSpec::Auto, true, &span).unwrap(),
+        "# é coding: cp1252\ncafé"
+    );
+
+    // Error-rejection checks (H10, H11, H12, H16, H18, M-validations)
+    let must_fail = [
+        // H10: `!assert` disallows leading `!`
+        "OutFile x.exe\n!assert ! 0 \"bad\"\nSection S\nSectionEnd\n",
+        // H11: `WriteUninstaller` without Uninstall section
+        "OutFile x.exe\nSection S\nWriteUninstaller \"$INSTDIR\\u.exe\"\nSectionEnd\n",
+        // H12: mixed units in AddBrandingImage
+        "OutFile x.exe\nAddBrandingImage top 48 2u\nSection S\nSectionEnd\n",
+        // H16: duplicate Var & shell constant Var
+        "OutFile x.exe\nVar Foo\nVar Foo\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nVar PROGRAMFILES\nSection S\nSectionEnd\n",
+        // H18: PEAddResource ALL / missing file, PERemoveResource ANY
+        "OutFile x.exe\nPEAddResource \"res.bin\" RCDATA 1 ALL\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nPEAddResource \"missing.bin\" RCDATA 1 1033\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nPERemoveResource RCDATA 1 ANY\nSection S\nSectionEnd\n",
+        // M3: combining /ifndef and /redef
+        "OutFile x.exe\n!define /ifndef /redef X 1\nSection S\nSectionEnd\n",
+        // M5+: InstallDirRegKey SHCTX & HKLM64, duplicate VI*, SetFont invalid, DirShow, LogSet, ReadEnvStr empty, MessageBox /SD 0, duplicate label, Call $CMDLINE
+        "OutFile x.exe\nInstallDirRegKey SHCTX \"Software\\X\" \"Dir\"\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nInstallDirRegKey HKLM64 \"Software\\X\" \"Dir\"\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nVIProductVersion 1.0.0.0\nVIProductVersion 2.0.0.0\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nVIAddVersionKey \"ProductName\" \"A\"\nVIAddVersionKey \"productname\" \"B\"\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nSetFont \"Arial\" badsize\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nDirShow\nSection S\nSectionEnd\n",
+        "OutFile x.exe\nSection S\nLogSet on\nSectionEnd\n",
+        "OutFile x.exe\nSection S\nReadEnvStr $0 \"\"\nSectionEnd\n",
+        "OutFile x.exe\nSection S\nMessageBox MB_OK \"hi\" /SD 0\nSectionEnd\n",
+        "OutFile x.exe\nSection S\ndup:\ndup:\nSectionEnd\n",
+        "OutFile x.exe\nSection S\nCall $HWNDPARENT\nSectionEnd\n",
+    ];
+    for (idx, bad) in must_fail.iter().enumerate() {
+        assert!(
+            fe.compile_str_detailed(bad, "bad.nsi", &opts).is_err(),
+            "case #{idx} must fail: {bad}"
+        );
+    }
+}
+
+#[test]
+fn cli_ppo_and_safeppo_preprocess_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+
+    let script = r#"
+!define APP "PreprocDemo"
+!macro SAY MSG
+  DetailPrint "${MSG}"
+!macroend
+!finalize "sign.exe %1"
+Name "${APP}"
+!if 1
+  OutFile "${APP}.exe"
+!else
+  OutFile "never.exe"
+!endif
+!appendfile "ppo_side_effect.txt" "hello"
+Section "Main"
+lbl:
+  !insertmacro SAY "Hello ${APP}"
+SectionEnd
+"#;
+
+    // 1. `/SAFEPPO` (`safe_mode = true`) blocks `!appendfile` from creating any file and emits it verbatim.
+    let safe_out = fe
+        .preprocess_str(script, "demo.nsi", &opts, true)
+        .expect("/SAFEPPO should succeed");
+    assert!(!dir.path().join("ppo_side_effect.txt").exists());
+    assert!(safe_out.contains("Name \"PreprocDemo\""));
+    assert!(safe_out.contains("OutFile \"PreprocDemo.exe\""));
+    assert!(!safe_out.contains("never.exe"));
+    assert!(safe_out.contains("!finalize \"sign.exe %1\""));
+    assert!(safe_out.contains("!appendfile \"ppo_side_effect.txt\" \"hello\""));
+    assert!(safe_out.contains("lbl:\n"));
+    assert!(safe_out.contains("DetailPrint \"Hello PreprocDemo\""));
+
+    // 2. `/PPO` (`safe_mode = false`) executes `!appendfile` and omits it from PPO output (while still emitting `!finalize`).
+    let ppo_file = dir.path().join("input.nsi");
+    fs::write(&ppo_file, script).unwrap();
+    let full_out = fe
+        .preprocess_file(&ppo_file, &opts, false)
+        .expect("/PPO should succeed");
+    assert!(dir.path().join("ppo_side_effect.txt").exists());
+    assert!(full_out.contains("!finalize \"sign.exe %1\""));
+    assert!(!full_out.contains("!appendfile"));
+    assert!(full_out.contains("DetailPrint \"Hello PreprocDemo\""));
+}
+
+#[test]
+fn h6_h11_warn_h14_m1_and_plugin_override_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // H11 warning when Uninstall section exists without WriteUninstaller
+    let fe = NsiFrontend::new().no_config(true);
+    let warn_res = fe
+        .compile_str_detailed(
+            "OutFile w.exe\nSection Main\nNop\nSectionEnd\nSection Uninstall\nNop\nSectionEnd\n",
+            "uninst_warn.nsi",
+            &FrontendOptions::default(),
+        )
+        .unwrap();
+    assert!(warn_res
+        .warnings
+        .iter()
+        .any(|w| w.message.contains("WriteUninstaller never used")));
+
+    // H6: `!addplugindir` without target switch defaults to current target ONLY (x86-unicode, not x64)
+    // Plus M-plugin override: second dir's `Demo.dll` exporting `NewFunc` evicts first dir's `OldFunc`!
+    // Plus `ReserveFile /plugin *.dll` finds DLLs in `!addplugindir` dirs!
+    let pdir1 = dir.path().join("p1");
+    let pdir2 = dir.path().join("p2");
+    fs::create_dir_all(&pdir1).unwrap();
+    fs::create_dir_all(&pdir2).unwrap();
+    fs::write(pdir1.join("Demo.dll"), make_minimal_pe64_dll("OldFunc")).unwrap();
+    fs::write(pdir2.join("Demo.dll"), make_minimal_pe64_dll("NewFunc")).unwrap();
+
+    let opts_x64 = FrontendOptions {
+        base_dir: Some(dir.path().to_path_buf()),
+        target_arch_override: Some(TargetArch::X64),
+        ..Default::default()
+    };
+    let ok_script = r#"
+OutFile "plug_ovr.exe"
+!addplugindir "p1"
+!addplugindir "p2"
+ReserveFile /plugin *.dll
+Section "Main"
+  Demo::NewFunc
+SectionEnd
+"#;
+    let res_ok = fe
+        .compile_str_detailed(ok_script, "plug_ovr.nsi", &opts_x64)
+        .unwrap();
+    assert!(!res_ok.ir.datablock.is_empty());
+
+    // Stale `OldFunc` from overridden `p1/Demo.dll` must have been evicted!
+    let stale_script = r#"
+OutFile "plug_stale.exe"
+!addplugindir "p1"
+!addplugindir "p2"
+Section "Main"
+  Demo::OldFunc
+SectionEnd
+"#;
+    assert!(fe
+        .compile_str_detailed(stale_script, "plug_stale.nsi", &opts_x64)
+        .is_err());
+
+    // H14: `!execute` spawns directly without `cmd /C`, so shell built-in `"exit 0"` returns -1
+    // (whereas `!system "exit 0"` runs through `cmd /C` and returns 0).
+    let exec_script = r#"
+OutFile "exec_direct.exe"
+!system "exit 0" SYS_RC
+!execute "exit 0" EXEC_RC
+!assert ${SYS_RC} = 0 "!system uses shell"
+!assert ${EXEC_RC} = -1 "!execute spawns directly without shell"
+Section "S"
+SectionEnd
+"#;
+    fe.compile_str_detailed(exec_script, "exec_direct.nsi", &FrontendOptions::default())
+        .unwrap();
+
+    // M1: FAT 2-second rounding on `File` timestamp (`ticks % 20_000_000 == 0`)
+    fs::write(dir.path().join("ts.bin"), b"timestamp").unwrap();
+    let ts_res = fe
+        .compile_str_detailed(
+            "OutFile ts.exe\nSection S\nSetDateSave on\nFile \"ts.bin\"\nGetFileTimeLocal \"ts.bin\" $0 $1\nSectionEnd\n",
+            "ts.nsi",
+            &FrontendOptions {
+                base_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let file_ts = ts_res.ir.install.sections[0]
+        .body
+        .iter()
+        .find_map(|s| match s {
+            IrStmt::Instruction(IrInstruction::ExtractFile { timestamp, .. }) => *timestamp,
+            _ => None,
+        })
+        .expect("File must record timestamp");
+    let ticks = ((file_ts.high as u64) << 32) | (file_ts.low as u64);
+    assert_eq!(ticks % 20_000_000, 0, "File timestamp must be rounded to 2s FAT boundary");
 }

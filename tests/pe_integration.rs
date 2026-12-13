@@ -1,9 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use rsis::pe::binary::{
-    align_up_u32, decode_windows_codepage, encode_windows_codepage, BinaryWriter,
-};
+use rsis::pe::binary::{align_up_u32, read_u32_at, BinaryWriter};
 use rsis::pe::{
     apply_font_to_dialogs, calculate_pe_checksum_auto, copy_ui_dialogs, generate_unicons_offsets,
     BitmapEditor, BrandingPosition, DialogItemTemplate, DialogStringOrId, DialogTemplate,
@@ -11,16 +9,18 @@ use rsis::pe::{
     LongPathAware, Machine, ManifestBuilder, ParsedVersionInfo, PeError, PeFile, PeFormat,
     ResourceEditor, ResourceId, SupportedOs, VersionInfoBuilder, ALL_LANG_ID,
     ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, ATOM_CLASS_BUTTON, ATOM_CLASS_EDIT, ATOM_CLASS_STATIC,
-    BS_CHECKBOX, BS_LEFT, BS_LEFTTEXT, BS_RIGHT, DS_SETFONT, DS_SHELLFONT, ES_RIGHT, GUID_WIN_10,
-    GUID_WIN_7, GUID_WIN_8, GUID_WIN_8_1, GUID_WIN_VISTA, ICO_TYPE_ICON, IDB_BITMAP1,
-    IDC_BRANDIMAGE, IDC_DIR, IDC_EDIT1, IDC_TREE1, IDD_DIR, IDD_INST, IDD_INSTFILES, IDD_LICENSE,
-    IDD_SELCOM, IDI_ICON2, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_RESOURCE,
+    BS_CHECKBOX, BS_LEFT, BS_LEFTTEXT, BS_RIGHT, DEFAULT_NSIS_VERSION, DS_SETFONT, DS_SHELLFONT,
+    ES_RIGHT, GUID_WIN_10, GUID_WIN_7, GUID_WIN_8, GUID_WIN_8_1, GUID_WIN_VISTA, ICO_TYPE_ICON,
+    IDB_BITMAP1, IDC_BRANDIMAGE, IDC_DIR, IDC_EDIT1, IDC_TREE1, IDD_DIR, IDD_INST, IDD_INSTFILES,
+    IDD_LICENSE, IDD_SELCOM, IDI_ICON2, IMAGE_DIRECTORY_ENTRY_BASERELOC,
+    IMAGE_DIRECTORY_ENTRY_DEBUG, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_RESOURCE,
     IMAGE_DOS_SIGNATURE, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
     IMAGE_NT_SIGNATURE, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
-    IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ, NSIS_DEFAULT_LANG, NSIS_VARS_SECTION, RT_BITMAP,
-    RT_DIALOG, RT_GROUP_ICON, RT_MANIFEST, RT_MANIFEST_ID, RT_RCDATA, RT_VERSION, SS_LEFT,
-    SS_RIGHT, VS_FFI_SIGNATURE, VS_VERSION_INFO_ID, WS_CHILD, WS_EX_LAYOUTRTL,
-    WS_EX_LEFTSCROLLBAR, WS_EX_RIGHT, WS_EX_RTLREADING, WS_VISIBLE,
+    IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ,
+    NSIS_DEFAULT_LANG, NSIS_VARS_SECTION, RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_ICON,
+    RT_MANIFEST, RT_MANIFEST_ID, RT_RCDATA, RT_VERSION, SS_LEFT, SS_RIGHT, VS_FFI_SIGNATURE,
+    VS_VERSION_INFO_ID, WS_CHILD, WS_EX_LAYOUTRTL, WS_EX_LEFTSCROLLBAR, WS_EX_RIGHT,
+    WS_EX_RTLREADING, WS_VISIBLE,
 };
 
 const STUB_ZLIB_UNICODE: &str = r"D:\NSIS\Stubs\zlib-x86-unicode";
@@ -545,8 +545,10 @@ fn dialog_template_ex_rtl_and_branding_image() {
 
 #[test]
 fn manifest_builder_matches_nsis_semantics() {
-    // 1. Default builder emits admin UAC + Win7..Win10 supportedOS
+    // 1. Default builder emits v3.12 description + admin UAC + Win7..Win10 supportedOS
+    assert_eq!(DEFAULT_NSIS_VERSION, "v3.12");
     let def_xml = ManifestBuilder::new().generate();
+    assert!(def_xml.contains("<description>Nullsoft Install System v3.12</description>"));
     assert!(def_xml.contains("level=\"requireAdministrator\""));
     assert!(def_xml.contains(GUID_WIN_7));
     assert!(def_xml.contains(GUID_WIN_8));
@@ -976,10 +978,359 @@ fn windows_system_pe32_plus_checksum_and_exports_and_codepages() {
         let has_forwarder = info.exports.iter().any(|e| e.forwarder.is_some());
         assert!(has_forwarder, "kernel32.dll should have forwarded exports");
     }
+}
 
-    // Verify Windows codepage encoding/decoding helpers
-    let enc_1252 = encode_windows_codepage("Café €", 1252);
-    assert_eq!(decode_windows_codepage(&enc_1252, 1252), "Café €");
-    let enc_1251 = encode_windows_codepage("Привет", 1251);
-    assert_eq!(decode_windows_codepage(&enc_1251, 1251), "Привет");
+/// Specification for a section in [`build_synthetic_pe32_plus`].
+struct SyntheticSection {
+    name: &'static [u8; 8],
+    virtual_size: u32,
+    virtual_address: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+    characteristics: u32,
+}
+
+/// Helper to build a synthetic PE32+ image with customizable sections, DataDirectories,
+/// PointerToSymbolTable, and optional `IMAGE_DEBUG_DIRECTORY` record.
+fn build_synthetic_pe32_plus(
+    sections: &[SyntheticSection],
+    data_dirs: &[(usize, u32, u32)],
+    pointer_to_symbol_table: u32,
+    total_size: usize,
+) -> Vec<u8> {
+    let mut img = vec![0u8; total_size];
+
+    // DOS header
+    img[0..2].copy_from_slice(&IMAGE_DOS_SIGNATURE.to_le_bytes());
+    let pe_off: usize = 0x80;
+    img[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+
+    // NT signature + COFF FileHeader
+    img[pe_off..pe_off + 4].copy_from_slice(&IMAGE_NT_SIGNATURE.to_le_bytes());
+    let fh = pe_off + 4;
+    img[fh..fh + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+    img[fh + 2..fh + 4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+    img[fh + 8..fh + 12].copy_from_slice(&pointer_to_symbol_table.to_le_bytes());
+    img[fh + 16..fh + 18].copy_from_slice(&240u16.to_le_bytes());
+    img[fh + 18..fh + 20].copy_from_slice(&(IMAGE_FILE_DLL | 0x0022).to_le_bytes());
+
+    // PE32+ OptionalHeader
+    let oh = fh + 20;
+    img[oh..oh + 2].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+    img[oh + 16..oh + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryPoint
+    img[oh + 20..oh + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // BaseOfCode
+    img[oh + 24..oh + 32].copy_from_slice(&0x0000_0001_8000_0000u64.to_le_bytes());
+    img[oh + 32..oh + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    img[oh + 36..oh + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    let max_end = sections
+        .iter()
+        .map(|s| align_up_u32(s.virtual_address + s.virtual_size.max(s.raw_size), 0x1000))
+        .max()
+        .unwrap_or(0x2000);
+    img[oh + 56..oh + 60].copy_from_slice(&max_end.to_le_bytes()); // SizeOfImage
+    img[oh + 60..oh + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+    img[oh + 108..oh + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    // DataDirectories
+    let dd_off = oh + 112;
+    for &(idx, va, sz) in data_dirs {
+        let o = dd_off + idx * 8;
+        img[o..o + 4].copy_from_slice(&va.to_le_bytes());
+        img[o + 4..o + 8].copy_from_slice(&sz.to_le_bytes());
+    }
+
+    // Section headers
+    let sh = oh + 240;
+    for (idx, sec) in sections.iter().enumerate() {
+        let o = sh + idx * 40;
+        img[o..o + 8].copy_from_slice(sec.name);
+        img[o + 8..o + 12].copy_from_slice(&sec.virtual_size.to_le_bytes());
+        img[o + 12..o + 16].copy_from_slice(&sec.virtual_address.to_le_bytes());
+        img[o + 16..o + 20].copy_from_slice(&sec.raw_size.to_le_bytes());
+        img[o + 20..o + 24].copy_from_slice(&sec.raw_ptr.to_le_bytes());
+        img[o + 36..o + 40].copy_from_slice(&sec.characteristics.to_le_bytes());
+    }
+
+    img
+}
+
+#[test]
+fn multi_trailing_section_shift_no_data_directory_double_shift_and_debug_symtab() {
+    // 5 sections:
+    // 0: .text  (VA 0x1000, VS 0x100, RawPtr 0x400, RawSz 0x200) -> holds IMAGE_DEBUG_DIRECTORY at 0x1020
+    // 1: .ndata (VA 0x2000, VS 0x1000, RawPtr 0, RawSz 0)
+    // 2: .rsrc  (VA 0x3000, VS 0x10, RawPtr 0x600, RawSz 0x200)
+    // 3: .edata (VA 0x4000, VS 0x100, RawPtr 0x800, RawSz 0x200) -> DD[EXPORT] = 0x4000
+    // 4: .reloc (VA 0x5000, VS 0x100, RawPtr 0xA00, RawSz 0x200) -> DD[BASERELOC] = 0x5000
+    let mut img = build_synthetic_pe32_plus(
+        &[
+            SyntheticSection {
+                name: b".text\0\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".ndata\0\0",
+                virtual_size: 0x1000,
+                virtual_address: 0x2000,
+                raw_size: 0,
+                raw_ptr: 0,
+                characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA
+                    | IMAGE_SCN_MEM_DISCARDABLE
+                    | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".rsrc\0\0\0",
+                virtual_size: 0x10,
+                virtual_address: 0x3000,
+                raw_size: 0x200,
+                raw_ptr: 0x600,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".edata\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x4000,
+                raw_size: 0x200,
+                raw_ptr: 0x800,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".reloc\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x5000,
+                raw_size: 0x200,
+                raw_ptr: 0xA00,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+        ],
+        &[
+            (IMAGE_DIRECTORY_ENTRY_EXPORT, 0x4000, 0x100),
+            (IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x3000, 0x10),
+            (IMAGE_DIRECTORY_ENTRY_BASERELOC, 0x5000, 0x100),
+            (IMAGE_DIRECTORY_ENTRY_DEBUG, 0x1020, 28),
+        ],
+        0xC00, // COFF symbol table past `.rsrc`
+        0xC40,
+    );
+
+    // Write a 28-byte IMAGE_DEBUG_DIRECTORY record inside `.text` (file offset 0x420 = RVA 0x1020)
+    // whose debug payload resides in `.reloc` (AddressOfRawData = 0x5040, PointerToRawData = 0xA40).
+    let dbg_off = 0x420;
+    img[dbg_off + 12..dbg_off + 16].copy_from_slice(&2u32.to_le_bytes()); // Type = CODEVIEW
+    img[dbg_off + 16..dbg_off + 20].copy_from_slice(&0x20u32.to_le_bytes()); // SizeOfData
+    img[dbg_off + 20..dbg_off + 24].copy_from_slice(&0x5040u32.to_le_bytes()); // AddressOfRawData
+    img[dbg_off + 24..dbg_off + 28].copy_from_slice(&0xA40u32.to_le_bytes()); // PointerToRawData
+
+    // Part A: Resize `.ndata` from 0x1000 -> 0x2000 (+0x1000) via `set_section_virtual_size`.
+    // Must shift `.rsrc`, `.edata`, `.reloc` AND their DataDirectories ONCE each (no cascading double-shift!).
+    let mut editor = ResourceEditor::from_pe_bytes(&img).expect("open synthetic PE");
+    editor
+        .set_section_virtual_size(NSIS_VARS_SECTION, 0x2000)
+        .expect("resize .ndata");
+
+    assert_eq!(editor.resource_section_va(), 0x4000);
+    assert_eq!(editor.headers().section_by_name(".rsrc").unwrap().1.virtual_address, 0x4000);
+    assert_eq!(editor.headers().section_by_name(".edata").unwrap().1.virtual_address, 0x5000);
+    assert_eq!(editor.headers().section_by_name(".reloc").unwrap().1.virtual_address, 0x6000);
+    assert_eq!(
+        editor.headers().data_directory(IMAGE_DIRECTORY_ENTRY_RESOURCE).unwrap().virtual_address,
+        0x4000,
+        "DD[RESOURCE] must not cascade-shift into .edata/.reloc"
+    );
+    assert_eq!(
+        editor.headers().data_directory(IMAGE_DIRECTORY_ENTRY_EXPORT).unwrap().virtual_address,
+        0x5000,
+        "DD[EXPORT] must be shifted exactly once"
+    );
+    assert_eq!(
+        editor.headers().data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC).unwrap().virtual_address,
+        0x6000,
+        "DD[BASERELOC] must be shifted exactly once"
+    );
+
+    // Part B: Grow `.rsrc` by +0x1000 VA (and +0x1600 raw bytes) via `save()` on the original image
+    // with TWO adjacent trailing sections (`.edata` and `.reloc`).
+    let mut editor2 = ResourceEditor::from_pe_bytes(&img).expect("open synthetic PE for save");
+    let big_blob = vec![0xCDu8; 0x1500];
+    editor2.update_resource(RT_RCDATA, 1, NSIS_DEFAULT_LANG, big_blob);
+    let saved = editor2.save().expect("save resized .rsrc");
+    assert_pe_invariants(&saved);
+
+    let pe = PeFile::parse(&saved).expect("reparse saved PE");
+    let hdr = pe.headers();
+    let (_, rsrc_sec) = hdr.section_by_name(".rsrc").unwrap();
+    let (_, edata_sec) = hdr.section_by_name(".edata").unwrap();
+    let (_, reloc_sec) = hdr.section_by_name(".reloc").unwrap();
+
+    let raw_delta = rsrc_sec.size_of_raw_data as i64 - 0x200;
+    assert!(raw_delta > 0);
+    assert_eq!(rsrc_sec.virtual_address, 0x3000);
+    assert_eq!(edata_sec.virtual_address, 0x5000);
+    assert_eq!(reloc_sec.virtual_address, 0x6000);
+
+    // Critical C2 check: DD[EXPORT] must be 0x5000 (NOT double-shifted to 0x6000!)
+    assert_eq!(
+        hdr.data_directory(IMAGE_DIRECTORY_ENTRY_EXPORT).unwrap().virtual_address,
+        0x5000
+    );
+    assert_eq!(
+        hdr.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC).unwrap().virtual_address,
+        0x6000
+    );
+
+    // H6 check: FileHeader.PointerToSymbolTable shifted by raw_delta
+    assert_eq!(
+        hdr.file_header.pointer_to_symbol_table,
+        (0xC00i64 + raw_delta) as u32
+    );
+
+    // H6 check: IMAGE_DEBUG_DIRECTORY record AddressOfRawData (+0x1000) and PointerToRawData (+raw_delta)
+    assert_eq!(
+        read_u32_at(&saved, dbg_off + 20, "debug AddressOfRawData").unwrap(),
+        0x6040
+    );
+    assert_eq!(
+        read_u32_at(&saved, dbg_off + 24, "debug PointerToRawData").unwrap(),
+        (0xA40i64 + raw_delta) as u32
+    );
+}
+
+#[test]
+fn resource_editor_save_handles_zero_virtual_size_rsrc() {
+    // `.rsrc` has VirtualSize == 0 (legacy linker pattern where SizeOfRawData = 0x200 gives the span)
+    // and `.edata` sits at VA 0x3000.
+    let img = build_synthetic_pe32_plus(
+        &[
+            SyntheticSection {
+                name: b".text\0\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".rsrc\0\0\0",
+                virtual_size: 0, // VirtualSize == 0!
+                virtual_address: 0x2000,
+                raw_size: 0x200,
+                raw_ptr: 0x600,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".edata\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x3000,
+                raw_size: 0x200,
+                raw_ptr: 0x800,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+        ],
+        &[
+            (IMAGE_DIRECTORY_ENTRY_EXPORT, 0x3000, 0x100),
+            (IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x2000, 0x10),
+        ],
+        0,
+        0xA00,
+    );
+
+    let mut editor = ResourceEditor::from_pe_bytes(&img).expect("open zero-VS .rsrc PE");
+    editor.update_resource(RT_RCDATA, 1, NSIS_DEFAULT_LANG, b"hello".to_vec());
+    let saved = editor.save().expect("save zero-VS .rsrc PE");
+    assert_pe_invariants(&saved);
+
+    let pe = PeFile::parse(&saved).expect("reparse saved PE");
+    // `.rsrc` still fits in one 0x1000 page, so `.edata` MUST stay at 0x3000 (not shifted to 0x4000!)
+    assert_eq!(
+        pe.headers().section_by_name(".edata").unwrap().1.virtual_address,
+        0x3000
+    );
+    assert_eq!(
+        pe.headers()
+            .data_directory(IMAGE_DIRECTORY_ENTRY_EXPORT)
+            .unwrap()
+            .virtual_address,
+        0x3000
+    );
+}
+
+#[test]
+fn icon_patching_supports_langid_zero_icons() {
+    let stub_bytes = fs::read(STUB_ZLIB_UNICODE).expect("read stub");
+    let nsis_ico = fs::read(ICO_NSIS).expect("read nsis.ico");
+    let uninst_ico = fs::read(ICO_UNINST).expect("read uninst.ico");
+
+    let inst_group = IconEditor::parse_ico(&nsis_ico).expect("parse nsis.ico");
+    let uninst_group = IconEditor::parse_ico(&uninst_ico).expect("parse uninst.ico");
+
+    // Replace stub icons under LANGID=0 (deleting default 1033 variants first)
+    let mut editor = ResourceEditor::from_pe_bytes(&stub_bytes).expect("open stub");
+    editor.delete_resource(RT_GROUP_ICON, IDI_ICON2, ALL_LANG_ID);
+    for id in 1..=99 {
+        editor.delete_resource(RT_ICON, id, ALL_LANG_ID);
+    }
+    IconEditor::set_main_icon_with_lang(&mut editor, IDI_ICON2, 0, &inst_group, Some(&uninst_group))
+        .expect("set main icon with LANGID=0");
+    let saved = editor.save().expect("save LANGID=0 stub");
+    assert_pe_invariants(&saved);
+
+    // Loading & patching with default lang (1033) must resolve the actual LANGID=0 resources!
+    let re = ResourceEditor::from_pe_bytes(&saved).expect("reparse LANGID=0 stub");
+    assert_eq!(re.resource_exists(RT_GROUP_ICON, IDI_ICON2, ANY_LANG_ID), Some(0));
+    let loaded_inst =
+        IconGroup::from_pe_resource(&re, IDI_ICON2, NSIS_DEFAULT_LANG).expect("load LANGID=0 inst");
+    assert_eq!(loaded_inst, inst_group);
+
+    let patch = generate_unicons_offsets(&saved, &uninst_ico, IDI_ICON2)
+        .expect("generate_unicons_offsets on LANGID=0 stub");
+    let mut uninst_pe = saved.clone();
+    IconEditor::apply_uninstaller_icon_patch(&mut uninst_pe, &patch)
+        .expect("apply uninstaller icon patch to LANGID=0 stub");
+
+    let uninst_re = ResourceEditor::from_pe_bytes(&uninst_pe).expect("reparse patched uninst");
+    let patched_icon = IconGroup::from_pe_resource(&uninst_re, IDI_ICON2, 0)
+        .expect("load patched LANGID=0 uninst icon");
+    assert_eq!(patched_icon, uninst_group);
+}
+
+#[test]
+fn dialog_template_pixels_to_dlg_units_conversion() {
+    let mut dlg = DialogTemplate {
+        extended: false,
+        help_id: 0,
+        style: DS_SHELLFONT | WS_VISIBLE,
+        ex_style: 0,
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 200,
+        menu: DialogStringOrId::None,
+        class: DialogStringOrId::None,
+        title: DialogStringOrId::None,
+        font_size: 8,
+        font_weight: 0,
+        font_italic: 0,
+        font_charset: 0,
+        font_name: DialogStringOrId::Text("MS Shell Dlg".into()),
+        items: Vec::new(),
+    };
+
+    // MS Shell Dlg 8pt: baseunit_x = 6, baseunit_y = 13 -> (6, 13) px == (4, 8) DLU
+    assert_eq!(dlg.pixels_to_dlg_units(0, 0), (0, 0));
+    assert_eq!(dlg.pixels_to_dlg_units(6, 13), (4, 8));
+    assert_eq!(dlg.pixels_to_dlg_units(150, 130), (100, 80));
+    assert_eq!(dlg.pixels_to_dlg_units(-6, -13), (-4, -8));
+
+    // Double font size (16pt): each DLU covers 2x pixels -> half as many DLUs
+    dlg.set_font("MS Shell Dlg", 16);
+    assert_eq!(dlg.pixels_to_dlg_units(12, 26), (4, 8));
+    assert_eq!(dlg.pixels_to_dlg_units(150, 130), (50, 40));
+
+    // Unset font_size (0) defaults cleanly to 8pt
+    dlg.font_size = 0;
+    assert_eq!(dlg.pixels_to_dlg_units(150, 130), (100, 80));
 }

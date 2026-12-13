@@ -240,9 +240,12 @@ impl SectionIr {
         }
     }
 
-    /// Create a hidden (always-selected, empty display name) section.
+    /// Create a hidden (always-selected, empty display name) section included in all install types.
     pub fn hidden() -> Self {
-        Self::new("")
+        Self {
+            inst_types_mask: u32::MAX,
+            ..Self::new("")
+        }
     }
 
     /// Create an initially unselected optional section (`Section /o`).
@@ -277,13 +280,13 @@ impl SectionIr {
         }
     }
 
-    /// Create a `SectionGroupEnd` closing entry (`SF_SECGRPEND`).
+    /// Create a `SectionGroupEnd` closing entry (`SF_SELECTED | SF_SECGRPEND`, `inst_types_mask = u32::MAX`).
     pub fn group_end() -> Self {
         Self {
             id: None,
             name: String::new(),
-            flags: SF_SECGRPEND,
-            inst_types_mask: 0,
+            flags: SF_SELECTED | SF_SECGRPEND,
+            inst_types_mask: u32::MAX,
             extra_size_kb: 0,
             body: Vec::new(),
         }
@@ -539,7 +542,9 @@ impl ProgramIr {
         if let Some(func) = self.functions.values().find(|f| f.callback == Some(kind)) {
             return Some(func);
         }
-        self.get_function(callback_name(kind, is_uninstall))
+        self.functions
+            .values()
+            .find(|f| detect_callback_kind(&f.name, is_uninstall) == Some(kind))
     }
 
     /// Look up a section index by its symbolic `SectionIr::id` (case-insensitive).
@@ -588,9 +593,6 @@ pub struct DatablockAsset {
     /// Optional known uncompressed byte size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_size: Option<u64>,
-    /// Optional explicit deduplication key for datablock optimization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dedup_key: Option<String>,
 }
 
 impl DatablockAsset {
@@ -604,7 +606,6 @@ impl DatablockAsset {
             no_compress: false,
             timestamp: None,
             file_size,
-            dedup_key: None,
         }
     }
 
@@ -616,7 +617,6 @@ impl DatablockAsset {
             no_compress: false,
             timestamp: None,
             file_size: None,
-            dedup_key: None,
         }
     }
 }

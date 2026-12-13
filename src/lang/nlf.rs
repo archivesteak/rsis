@@ -1,4 +1,4 @@
-//! Exact NSIS `.nlf` v6 parser matching `ref/nsis/Source/lang.cpp` (`CEXEBuild::LoadLangFile`).
+//! Exact NSIS `.nlf` (v2..=v6) parser matching `ref/nsis/Source/lang.cpp` (`CEXEBuild::LoadLangFile`).
 //!
 //! Handles:
 //! - UTF-8 BOM (`EF BB BF`)
@@ -6,7 +6,7 @@
 //! - ANSI / MBCS codepages (no BOM) via `encoding_rs`, using the codepage declared on line 5
 //!   (including re-decoding the font face line with the declared codepage)
 //! - `#` and `;` comment lines and blank lines
-//! - Strict `NLF v6` header validation
+//! - NLF v2..=v6 header validation (filling missing entries in v2..=v5 with English defaults)
 //! - `-` default sentinels for font name, font size, codepage, and RTL
 //! - Paired double-quote trimming (`"..."`) while preserving leading/trailing whitespace
 //! - Exact NSIS C-like unescaping (`\r`, `\n`, `\t`, preserving all other `\x` verbatim)
@@ -15,7 +15,10 @@ use indexmap::IndexMap;
 
 use crate::lang::error::LangError;
 use crate::lang::spec::{encoding_for_codepage, is_unicode_codepage};
-use crate::lang::{DEFAULT_ASCII_CODEPAGE, LanguageSpec, NlfStringId, NLF_VERSION, UNICODE_CODEPAGE};
+use crate::lang::{
+    BuiltinStringId, LanguageSpec, DEFAULT_ASCII_CODEPAGE, MIN_NLF_VERSION, NLF_VERSION,
+    UNICODE_CODEPAGE,
+};
 
 /// Detected byte-order mark at the beginning of an `.nlf` byte stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,36 +171,44 @@ impl<'a> ByteLineScanner<'a> {
     }
 }
 
-/// Parse an `.nlf` v6 file from raw bytes into a `LanguageSpec`.
-pub fn parse_nlf_v6(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
+/// Parse an `.nlf` file (versions 2..=6) from raw bytes into a `LanguageSpec`.
+///
+/// For older NLF versions (v2..=v5), newer string entries absent from that format version
+/// are filled with NSIS English defaults (matching `ref/nsis/Source/lang.cpp:1099-1138`).
+pub fn parse_nlf(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
     let (bom, payload) = detect_bom(bytes)?;
     match bom {
         DetectedBom::Utf8 => {
             let text = std::str::from_utf8(payload)
                 .map_err(|e| LangError::InvalidEncoding(format!("invalid UTF-8: {e}")))?;
-            parse_nlf_v6_decoded(text, name)
+            parse_nlf_decoded(text, name)
         }
         DetectedBom::Utf16Le => {
             let text = decode_utf16(payload, false)?;
-            parse_nlf_v6_decoded(&text, name)
+            parse_nlf_decoded(&text, name)
         }
         DetectedBom::Utf16Be => {
             let text = decode_utf16(payload, true)?;
-            parse_nlf_v6_decoded(&text, name)
+            parse_nlf_decoded(&text, name)
         }
-        DetectedBom::None => parse_nlf_v6_ansi(payload, name),
+        DetectedBom::None => parse_nlf_ansi(payload, name),
     }
 }
 
-/// Parse an already-decoded UTF-8 `.nlf` v6 text stream (from UTF-8/UTF-16 BOM).
-fn parse_nlf_v6_decoded(text: &str, name: Option<String>) -> Result<LanguageSpec, LangError> {
+/// Compatibility alias for [`parse_nlf`] (accepts NLF versions `2..=6`).
+pub fn parse_nlf_v6(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
+    parse_nlf(bytes, name)
+}
+
+/// Parse an already-decoded UTF-8 `.nlf` text stream (from UTF-8/UTF-16 BOM).
+fn parse_nlf_decoded(text: &str, name: Option<String>) -> Result<LanguageSpec, LangError> {
     let mut lines = StrLineScanner::new(text);
 
-    // 1. Strict NLF v6 header
+    // 1. NLF v2..=v6 header
     let header_line = lines.next_line().ok_or_else(|| LangError::UnexpectedEof {
-        expected: "NLF v6 header".to_string(),
+        expected: "NLF header".to_string(),
     })?;
-    parse_nlf_header(header_line)?;
+    let nlf_version = parse_nlf_header(header_line)?;
 
     // 2. Language ID
     let lang_id_line = lines.next_line().ok_or_else(|| LangError::UnexpectedEof {
@@ -227,9 +238,10 @@ fn parse_nlf_v6_decoded(text: &str, name: Option<String>) -> Result<LanguageSpec
     })?;
     let codepage = parse_codepage(codepage_line)?;
 
-    // 6. RTL + 89 string entries
+    // 6. RTL + version-filtered string entries
     parse_rtl_and_strings(
         &mut lines,
+        nlf_version,
         lang_id,
         name,
         font_name,
@@ -238,21 +250,21 @@ fn parse_nlf_v6_decoded(text: &str, name: Option<String>) -> Result<LanguageSpec
     )
 }
 
-/// Parse a no-BOM ANSI/MBCS `.nlf` v6 byte stream, reading lines 0..=4 first to determine
+/// Parse a no-BOM ANSI/MBCS `.nlf` byte stream, reading lines 0..=4 first to determine
 /// the codepage, then decoding the font line and remaining body via `encoding_rs`.
-fn parse_nlf_v6_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
+fn parse_nlf_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
     let mut raw = ByteLineScanner::new(bytes);
 
-    // 1. Strict NLF v6 header (ASCII)
+    // 1. NLF v2..=v6 header (ASCII)
     let header_bytes = raw.next_line().ok_or_else(|| LangError::UnexpectedEof {
-        expected: "NLF v6 header".to_string(),
+        expected: "NLF header".to_string(),
     })?;
     let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
         LangError::InvalidNlfHeader {
             found: String::from_utf8_lossy(header_bytes).into_owned(),
         }
     })?;
-    parse_nlf_header(header_str)?;
+    let nlf_version = parse_nlf_header(header_str)?;
 
     // 2. Language ID (ASCII)
     let lang_id_bytes = raw.next_line().ok_or_else(|| LangError::UnexpectedEof {
@@ -332,6 +344,7 @@ fn parse_nlf_v6_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec,
     let mut body_lines = StrLineScanner::new(&body_text);
     parse_rtl_and_strings(
         &mut body_lines,
+        nlf_version,
         lang_id,
         name,
         font_name,
@@ -340,8 +353,49 @@ fn parse_nlf_v6_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec,
     )
 }
 
+/// Minimum NLF version in which `id` appears as a line in the `.nlf` file body.
+/// Matches the version fall-through table in `ref/nsis/Source/lang.cpp:1099-1138`.
+const fn min_nlf_version_for_entry(id: BuiltinStringId) -> u32 {
+    use BuiltinStringId as Id;
+    match id {
+        Id::BtnLicenseAgree | Id::BtnLicenseDisagree => 3,
+        Id::LogInstallProcess
+        | Id::Byte
+        | Id::Kilo
+        | Id::Mega
+        | Id::Giga
+        | Id::Registering
+        | Id::Unregistering => 4,
+        Id::FileErrorNoIgnore => 5,
+        Id::UnSubCaptionOptions
+        | Id::UnSubCaptionDir
+        | Id::ClickNext
+        | Id::ClickInstall
+        | Id::ClickUninstall
+        | Id::LicenseText
+        | Id::LicenseTextFsCb
+        | Id::LicenseTextFsRb
+        | Id::UnLicenseText
+        | Id::UnLicenseTextFsCb
+        | Id::UnLicenseTextFsRb
+        | Id::CompText
+        | Id::UnCompText
+        | Id::UnCompSubText1
+        | Id::UnCompSubText1NoInstTypes
+        | Id::UnCompSubText2
+        | Id::DirText
+        | Id::DirBrowseText
+        | Id::UnDirText
+        | Id::UnDirSubText
+        | Id::UnDirBrowseText
+        | Id::UninstText => 6,
+        _ => 2,
+    }
+}
+
 fn parse_rtl_and_strings(
     lines: &mut StrLineScanner<'_>,
+    nlf_version: u32,
     lang_id: u16,
     name: Option<String>,
     font_name: Option<String>,
@@ -354,9 +408,16 @@ fn parse_rtl_and_strings(
     })?;
     let rtl = rtl_line == "RTL";
 
-    // 7. Read all 89 non-virtual, non-special built-in strings in exact NLFStrings[] order
-    let mut strings = IndexMap::with_capacity(NlfStringId::FILE_ENTRY_COUNT);
-    for id in NlfStringId::file_entries() {
+    // 7. Read all non-virtual, non-special built-in strings in exact NLFStrings[] order,
+    //    filling entries introduced after `nlf_version` with NSIS English defaults.
+    let mut strings = IndexMap::with_capacity(BuiltinStringId::FILE_ENTRY_COUNT);
+    for id in BuiltinStringId::file_entries() {
+        if nlf_version < min_nlf_version_for_entry(id) {
+            if let Some(default_val) = id.default_english() {
+                strings.insert(id, default_val.to_string());
+            }
+            continue;
+        }
         let raw_line = lines.next_line().ok_or_else(|| LangError::UnexpectedEof {
             expected: format!("string #{} ({})", id.index(), id.lang_string_name()),
         })?;
@@ -387,7 +448,7 @@ fn parse_nlf_header(line: &str) -> Result<u32, LangError> {
         .map_err(|_| LangError::InvalidNlfHeader {
             found: line.to_string(),
         })?;
-    if version != NLF_VERSION {
+    if !(MIN_NLF_VERSION..=NLF_VERSION).contains(&version) {
         return Err(LangError::UnsupportedNlfVersion {
             version,
             expected: NLF_VERSION,

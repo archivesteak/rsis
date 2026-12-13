@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::lang::NlfStringId;
+use crate::lang::BuiltinStringId;
 
 /// Fatal errors encountered when loading language sources or resolving language tables.
 #[derive(Debug, Error)]
@@ -21,8 +21,8 @@ pub enum LangError {
     #[error("invalid NLF header: expected `NLF v6`, found `{found}`")]
     InvalidNlfHeader { found: String },
 
-    /// The `.nlf` header specified a version other than 6.
-    #[error("unsupported NLF version {version}: expected NLF v{expected}")]
+    /// The `.nlf` header specified a version outside `2..=6`.
+    #[error("unsupported NLF version {version}: expected NLF v2..=v{expected}")]
     UnsupportedNlfVersion { version: u32, expected: u32 },
 
     /// Invalid or zero Win32 LANGID.
@@ -93,9 +93,9 @@ pub enum LangWarning {
     /// A `$(Name)` reference pointed to a LangString that has no definition in any language.
     UndefinedLangString { name: String },
 
-    /// A built-in NLF string was missing from a language spec and fell back to English/default.
+    /// A built-in string was missing from a language spec and fell back to English/default.
     MissingBuiltinString {
-        id: NlfStringId,
+        id: BuiltinStringId,
         lang_id: u16,
         lang_name: Option<String>,
         fallback_lang_id: Option<u16>,

@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::ir::config::TargetArch;
 use crate::ir::error::IrError;
-use crate::ir::program::InstallerIr;
+use crate::ir::program::{DatablockSource, InstallerIr, ProgramIr};
+use crate::ir::resource::{LicenseData, ResourcePatch, ResourcePatchData};
 
 fn default_true() -> bool {
     true
@@ -57,6 +59,9 @@ pub struct FrontendOptions {
     /// Optional override applied to `InstallerConfig::out_file` after loading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_file_override: Option<PathBuf>,
+    /// Optional target architecture override applied before frontend preprocessing/loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_arch_override: Option<TargetArch>,
     /// Whether to run [`InstallerIr::validate`] immediately after loading (defaults to `true`).
     #[serde(default = "default_true")]
     pub validate: bool,
@@ -70,6 +75,7 @@ impl Default for FrontendOptions {
             plugin_dirs: Vec::new(),
             base_dir: None,
             out_file_override: None,
+            target_arch_override: None,
             validate: true,
         }
     }
@@ -195,6 +201,98 @@ impl IrJsonFrontend {
     pub fn load_default(&self, source: &Path) -> Result<InstallerIr, IrError> {
         self.load(source, &FrontendOptions::default())
     }
+
+    fn load_str_with_base(
+        &self,
+        content: &str,
+        options: &FrontendOptions,
+        default_base: Option<&Path>,
+    ) -> Result<InstallerIr, IrError> {
+        let mut ir = Self::from_json(content)?;
+        if let Some(ref out_override) = options.out_file_override {
+            ir.config.out_file = out_override.clone();
+        }
+        if let Some(arch) = options.target_arch_override {
+            ir.config.target_arch = arch;
+            if arch.is_64bit() {
+                ir.config.unicode = true;
+            }
+        }
+        if let Some(base) = options.base_dir.as_deref().or(default_base) {
+            resolve_relative_paths(&mut ir, base);
+        }
+        if options.validate {
+            ir.validate()?;
+        }
+        Ok(ir)
+    }
+}
+
+fn resolve_path(path: &mut PathBuf, base: &Path) {
+    if !path.as_os_str().is_empty() && path.is_relative() {
+        *path = base.join(&*path);
+    }
+}
+
+fn resolve_license_data(license: &mut LicenseData, base: &Path) {
+    if let LicenseData::File(ref mut path) = license {
+        resolve_path(path, base);
+    }
+}
+
+fn resolve_program_paths(program: &mut ProgramIr, base: &Path) {
+    for page in &mut program.pages {
+        if let Some(ref mut license) = page.license_data {
+            resolve_license_data(license, base);
+        }
+    }
+}
+
+fn resolve_relative_paths(ir: &mut InstallerIr, base: &Path) {
+    for asset in &mut ir.datablock {
+        if let DatablockSource::FilePath(ref mut path) = asset.source {
+            resolve_path(path, base);
+        }
+    }
+    if let Some(ref mut path) = ir.resources.ui_file {
+        resolve_path(path, base);
+    }
+    for ov in &mut ir.resources.ui_dialog_overrides {
+        resolve_path(&mut ov.ui_file, base);
+    }
+    if let Some(ref mut path) = ir.resources.icon {
+        resolve_path(path, base);
+    }
+    if let Some(ref mut path) = ir.resources.uninstall_icon {
+        resolve_path(path, base);
+    }
+    if let Some(ref mut path) = ir.resources.check_bitmap {
+        resolve_path(path, base);
+    }
+    if let Some(ref mut license) = ir.resources.license_data {
+        resolve_license_data(license, base);
+    }
+    for extra in &mut ir.resources.extra_icons {
+        resolve_path(&mut extra.path, base);
+    }
+    for patch in &mut ir.resources.resource_patches {
+        if let ResourcePatch::Add {
+            data: ResourcePatchData::File(ref mut path),
+            ..
+        } = patch
+        {
+            resolve_path(path, base);
+        }
+    }
+    resolve_program_paths(&mut ir.install, base);
+    if let Some(ref mut uninst) = ir.uninstall {
+        resolve_program_paths(uninst, base);
+    }
+    for plugin in &mut ir.plugins {
+        if let Some(ref mut path) = plugin.dll_path {
+            resolve_path(path, base);
+        }
+    }
 }
 
 impl InstallerFrontend for IrJsonFrontend {
@@ -207,7 +305,8 @@ impl InstallerFrontend for IrJsonFrontend {
             path: source.to_path_buf(),
             source: err,
         })?;
-        self.load_str(&raw, &source.display().to_string(), options)
+        let default_base = source.parent().filter(|p| !p.as_os_str().is_empty());
+        self.load_str_with_base(&raw, options, default_base)
     }
 
     fn load_str(
@@ -216,13 +315,6 @@ impl InstallerFrontend for IrJsonFrontend {
         _virtual_name: &str,
         options: &FrontendOptions,
     ) -> Result<InstallerIr, IrError> {
-        let mut ir = Self::from_json(content)?;
-        if let Some(ref out_override) = options.out_file_override {
-            ir.config.out_file = out_override.clone();
-        }
-        if options.validate {
-            ir.validate()?;
-        }
-        Ok(ir)
+        self.load_str_with_base(content, options, None)
     }
 }

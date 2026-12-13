@@ -4,11 +4,11 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::pe::binary::{align_up_u32, BinaryReader, BinaryWriter};
+use crate::pe::binary::{align_up_u32, read_u32_at, write_u32_at, BinaryReader, BinaryWriter};
 use crate::pe::error::{PeError, Result};
 use crate::pe::pe::{
-    calculate_pe_checksum, DataDirectory, PeFile, PeHeaders, IMAGE_DIRECTORY_ENTRY_RESOURCE,
-    IMAGE_DIRECTORY_ENTRY_SECURITY, IMAGE_SCN_MEM_DISCARDABLE,
+    calculate_pe_checksum, DataDirectory, PeFile, PeHeaders, IMAGE_DIRECTORY_ENTRY_DEBUG,
+    IMAGE_DIRECTORY_ENTRY_RESOURCE, IMAGE_SCN_MEM_DISCARDABLE,
 };
 
 // Standard Win32 resource types
@@ -51,6 +51,7 @@ pub const IDD_LICENSE_FSCB: u16 = 109;
 pub const IDD_VERIFY: u16 = 111;
 
 const MAX_RESOURCE_TREE_DEPTH: usize = 16;
+const IMAGE_DEBUG_DIRECTORY_SIZE: usize = 28;
 
 /// Identifies a resource directory entry by either a numeric 16-bit ID or a UTF-16 string name.
 ///
@@ -631,53 +632,30 @@ impl ResourceEditor {
             .position(|s| s.name() == section_name)
             .ok_or_else(|| PeError::SectionNotFound(section_name.to_string()))?;
 
+        let old_va_aligned = align_up_u32(
+            self.headers.sections[sec_idx].virtual_span().max(1),
+            sec_align,
+        );
         let aligned_new_size = align_up_u32(new_size, sec_align);
         self.headers.sections[sec_idx].virtual_size = aligned_new_size;
         self.headers.sections[sec_idx].characteristics &= !IMAGE_SCN_MEM_DISCARDABLE;
 
-        // Shift virtual addresses of all subsequent sections and matching data directories.
-        for k in (sec_idx + 1)..self.headers.sections.len() {
-            let prev_va = self.headers.sections[k - 1].virtual_address;
-            let prev_span = self.headers.sections[k - 1].virtual_span().max(1);
-            let new_va = align_up_u32(prev_va.saturating_add(prev_span), sec_align);
+        let new_va_aligned = align_up_u32(
+            self.headers.sections[sec_idx].virtual_span().max(1),
+            sec_align,
+        );
+        let va_delta = new_va_aligned as i64 - old_va_aligned as i64;
 
-            let old_va = self.headers.sections[k].virtual_address;
-            let old_end_va =
-                old_va.saturating_add(align_up_u32(self.headers.sections[k].virtual_span(), sec_align));
-            let va_delta = new_va as i64 - old_va as i64;
+        // Shift virtual addresses of all subsequent sections and matching data directories
+        // at most once using a snapshot of original section ranges.
+        self.headers
+            .shift_sections_after(sec_idx, va_delta, 0, 0)?;
 
-            self.headers.sections[k].virtual_address = new_va;
-
-            if va_delta != 0 {
-                for (dd_idx, dd) in self
-                    .headers
-                    .optional_header
-                    .data_directories
-                    .iter_mut()
-                    .enumerate()
-                {
-                    if dd_idx == IMAGE_DIRECTORY_ENTRY_SECURITY || dd.virtual_address == 0 {
-                        continue;
-                    }
-                    if dd.virtual_address >= old_va && dd.virtual_address < old_end_va {
-                        dd.virtual_address = (dd.virtual_address as i64 + va_delta) as u32;
-                    }
+        if self.resource_section_index > sec_idx {
+            if let Some(dd) = self.headers.data_directory(IMAGE_DIRECTORY_ENTRY_RESOURCE) {
+                if dd.virtual_address != 0 {
+                    self.resource_section_va = dd.virtual_address;
                 }
-            }
-
-            if k == self.resource_section_index {
-                let rsrc_offset_in_sec =
-                    self.resource_section_va.saturating_sub(old_va);
-                let new_rsrc_va = new_va.saturating_add(rsrc_offset_in_sec);
-                if let Some(dd) = self
-                    .headers
-                    .optional_header
-                    .data_directories
-                    .get_mut(IMAGE_DIRECTORY_ENTRY_RESOURCE)
-                {
-                    dd.virtual_address = new_rsrc_va;
-                }
-                self.resource_section_va = new_rsrc_va;
             }
         }
 
@@ -762,9 +740,12 @@ impl ResourceEditor {
         // 3. Copy everything after the old resource section (later sections + trailing overlay data)
         out.extend_from_slice(trailing_bytes);
 
-        // Compute VA and Raw offset deltas for sections following `.rsrc`
-        let old_rsrc_va_aligned = align_up_u32(old_rsrc_sec.virtual_size, sec_align);
-        let new_rsrc_va_aligned = align_up_u32(new_rsrc_vs, sec_align);
+        // Compute VA and Raw offset deltas for sections following `.rsrc`.
+        // Use `virtual_span().max(1)` and `new_rsrc_vs.max(1)` to handle sections whose
+        // `VirtualSize == 0` or `VirtualSize < SizeOfRawData`.
+        let old_rsrc_va_aligned = align_up_u32(old_rsrc_sec.virtual_span().max(1), sec_align);
+        let new_rsrc_va_aligned = align_up_u32(new_rsrc_vs.max(1), sec_align);
+        let old_rsrc_va_end = rsrc_va.saturating_add(old_rsrc_va_aligned);
         let va_delta: i64 = new_rsrc_va_aligned as i64 - old_rsrc_va_aligned as i64;
         let raw_delta: i64 = new_rsrc_raw_size as i64 - old_rsrc_raw_size as i64;
 
@@ -782,70 +763,70 @@ impl ResourceEditor {
             };
         }
 
-        // Update optional header RVAs that lie past `.rsrc`
-        if va_delta != 0 {
-            if new_headers.optional_header.address_of_entry_point > rsrc_va {
-                new_headers.optional_header.address_of_entry_point =
-                    (new_headers.optional_header.address_of_entry_point as i64 + va_delta) as u32;
-            }
-            if new_headers.optional_header.base_of_code > rsrc_va {
-                new_headers.optional_header.base_of_code =
-                    (new_headers.optional_header.base_of_code as i64 + va_delta) as u32;
-            }
-            if let Some(bod) = new_headers.optional_header.base_of_data.as_mut() {
-                if *bod > rsrc_va {
-                    *bod = (*bod as i64 + va_delta) as u32;
-                }
-            }
-        }
+        // Shift trailing sections, DataDirectories (at most once via snapshot), OptionalHeader RVAs,
+        // Security DataDirectory file offset, and COFF PointerToSymbolTable.
+        new_headers.shift_sections_after(rsrc_idx, va_delta, raw_delta, old_rsrc_end)?;
 
-        // Shift any sections that come after `.rsrc`
-        let num_sections = new_headers.sections.len();
-        for i in (rsrc_idx + 1)..num_sections {
-            let old_sec_va = new_headers.sections[i].virtual_address;
-            let old_sec_span = align_up_u32(new_headers.sections[i].virtual_span(), sec_align);
-            let old_sec_end_va = old_sec_va.saturating_add(old_sec_span);
-
-            if new_headers.sections[i].pointer_to_raw_data != 0
-                && (new_headers.sections[i].pointer_to_raw_data as usize) >= old_rsrc_end
-            {
-                new_headers.sections[i].pointer_to_raw_data =
-                    (new_headers.sections[i].pointer_to_raw_data as i64 + raw_delta) as u32;
-            }
-
-            if va_delta != 0 {
-                let new_sec_va = (old_sec_va as i64 + va_delta) as u32;
-                new_headers.sections[i].virtual_address = new_sec_va;
-
-                for (dd_idx, dd) in new_headers
-                    .optional_header
-                    .data_directories
-                    .iter_mut()
-                    .enumerate()
+        // If `IMAGE_DIRECTORY_ENTRY_DEBUG` is non-empty, iterate its 28-byte
+        // `IMAGE_DEBUG_DIRECTORY` records and adjust `AddressOfRawData` & `PointerToRawData`
+        // when located past `.rsrc`.
+        if va_delta != 0 || raw_delta != 0 {
+            if let Some(debug_dd) = new_headers.data_directory(IMAGE_DIRECTORY_ENTRY_DEBUG) {
+                if debug_dd.virtual_address != 0
+                    && debug_dd.size >= IMAGE_DEBUG_DIRECTORY_SIZE as u32
                 {
-                    if dd_idx == IMAGE_DIRECTORY_ENTRY_SECURITY
-                        || dd_idx == IMAGE_DIRECTORY_ENTRY_RESOURCE
-                        || dd.virtual_address == 0
+                    if let Some(debug_off) = new_headers.rva_to_file_offset(debug_dd.virtual_address)
                     {
-                        continue;
+                        let count = (debug_dd.size as usize) / IMAGE_DEBUG_DIRECTORY_SIZE;
+                        for idx in 0..count {
+                            let rec_off = debug_off + idx * IMAGE_DEBUG_DIRECTORY_SIZE;
+                            if rec_off + IMAGE_DEBUG_DIRECTORY_SIZE > out.len() {
+                                break;
+                            }
+                            if va_delta != 0 {
+                                let addr_rva = read_u32_at(
+                                    &out,
+                                    rec_off + 20,
+                                    "IMAGE_DEBUG_DIRECTORY.AddressOfRawData",
+                                )?;
+                                if addr_rva != 0 && addr_rva >= old_rsrc_va_end {
+                                    let shifted = (addr_rva as i64) + va_delta;
+                                    let new_rva =
+                                        u32::try_from(shifted).map_err(|_| PeError::InvalidOffset {
+                                            context: "IMAGE_DEBUG_DIRECTORY.AddressOfRawData",
+                                            offset: shifted.max(0) as usize,
+                                        })?;
+                                    write_u32_at(
+                                        &mut out,
+                                        rec_off + 20,
+                                        new_rva,
+                                        "IMAGE_DEBUG_DIRECTORY.AddressOfRawData",
+                                    )?;
+                                }
+                            }
+                            if raw_delta != 0 {
+                                let ptr_raw = read_u32_at(
+                                    &out,
+                                    rec_off + 24,
+                                    "IMAGE_DEBUG_DIRECTORY.PointerToRawData",
+                                )?;
+                                if ptr_raw != 0 && (ptr_raw as usize) >= old_rsrc_end {
+                                    let shifted = (ptr_raw as i64) + raw_delta;
+                                    let new_ptr =
+                                        u32::try_from(shifted).map_err(|_| PeError::InvalidOffset {
+                                            context: "IMAGE_DEBUG_DIRECTORY.PointerToRawData",
+                                            offset: shifted.max(0) as usize,
+                                        })?;
+                                    write_u32_at(
+                                        &mut out,
+                                        rec_off + 24,
+                                        new_ptr,
+                                        "IMAGE_DEBUG_DIRECTORY.PointerToRawData",
+                                    )?;
+                                }
+                            }
+                        }
                     }
-                    if dd.virtual_address >= old_sec_va && dd.virtual_address < old_sec_end_va {
-                        dd.virtual_address = (dd.virtual_address as i64 + va_delta) as u32;
-                    }
-                }
-            }
-        }
-
-        // Security directory stores a file offset (not an RVA); adjust if it lies past `.rsrc`
-        if raw_delta != 0 {
-            if let Some(sec_dd) = new_headers
-                .optional_header
-                .data_directories
-                .get_mut(IMAGE_DIRECTORY_ENTRY_SECURITY)
-            {
-                if sec_dd.virtual_address != 0 && (sec_dd.virtual_address as usize) >= old_rsrc_end
-                {
-                    sec_dd.virtual_address = (sec_dd.virtual_address as i64 + raw_delta) as u32;
                 }
             }
         }

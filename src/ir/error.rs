@@ -19,8 +19,8 @@ pub enum IrError {
     #[error("invalid compression level {0} (expected 0..=9)")]
     InvalidCompressionLevel(u32),
 
-    /// LZMA dictionary size must be at least 1 MiB.
-    #[error("invalid compressor dictionary size {0} MiB (expected >= 1)")]
+    /// LZMA dictionary size must be in `1..=128` MiB on x86 or `1..=256` MiB on x64.
+    #[error("invalid compressor dictionary size {0} MiB (expected 1..=128 on x86 or 1..=256 on x64)")]
     InvalidDictSize(u32),
 
     /// Language catalog validation failed (for example, Unicode-only language in ANSI mode).
@@ -43,6 +43,18 @@ pub enum IrError {
     #[error("undeclared variable '{name}' referenced in {context}")]
     InvalidVariable { name: String, context: String },
 
+    /// Attempt to write to a read-only built-in NSIS variable (e.g. `$TEMP`, `$PLUGINSDIR`, `$HWNDPARENT`).
+    #[error("read-only built-in variable '{name}' cannot be written in {context}")]
+    ReadOnlyVariable { name: String, context: String },
+
+    /// Structurally or semantically invalid instruction (e.g. `InvalidOpcode` or missing binary `IntOp` operand).
+    #[error("invalid instruction {opcode} in {context}: {reason}")]
+    InvalidInstruction {
+        opcode: &'static str,
+        reason: String,
+        context: String,
+    },
+
     /// Reference to a label that does not exist in the current scope (or global labels).
     #[error("undefined label '{label}' referenced in {context}")]
     InvalidLabel { label: String, context: String },
@@ -54,6 +66,22 @@ pub enum IrError {
     /// Reference to an undefined function in the current program.
     #[error("undefined function '{function}' referenced in {context}")]
     InvalidFunction { function: String, context: String },
+
+    /// Duplicate function name (case-insensitive) in `ProgramIr::functions`.
+    #[error("duplicate function '{function}' in {program} (function names are case-insensitive)")]
+    DuplicateFunction { function: String, program: String },
+
+    /// `ProgramIr::functions` map key does not match `FunctionIr::name`.
+    #[error("function map key '{key}' does not match FunctionIr::name '{name}' in {program}")]
+    FunctionNameMismatch {
+        key: String,
+        name: String,
+        program: String,
+    },
+
+    /// Duplicate callback function registered for the same callback slot in one program.
+    #[error("duplicate callback '{callback}' in {program}")]
+    DuplicateCallback { callback: String, program: String },
 
     /// Reference to a section index or symbolic section ID that does not exist.
     #[error("invalid section reference '{section}' in {context}")]
@@ -115,8 +143,8 @@ pub enum IrError {
     #[error("WriteUninstaller is only valid in the installer program, not in {context}")]
     WriteUninstallerInUninstaller { context: String },
 
-    /// `WriteUninstaller` was used in the installer, but `InstallerIr::uninstall` is `None`.
-    #[error("WriteUninstaller is used in {context}, but no uninstaller program (`uninstall`) is defined")]
+    /// `WriteUninstaller` was used in the installer, but `InstallerIr::uninstall` is `None` or has no sections.
+    #[error("WriteUninstaller is used in {context}, but no uninstaller program (`uninstall`) with at least one section is defined")]
     MissingUninstallerProgram { context: String },
 
     /// Shortcut icon index exceeds `CS_II_MAX` (`0xFFF` = 4095).

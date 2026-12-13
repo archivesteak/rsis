@@ -7,7 +7,7 @@ use crate::pe::resource::{ResourceEditor, NSIS_DEFAULT_LANG, RT_MANIFEST};
 pub const RT_MANIFEST_ID: u16 = 1;
 
 /// Default NSIS version string embedded in `<description>`.
-pub const DEFAULT_NSIS_VERSION: &str = "v3.11";
+pub const DEFAULT_NSIS_VERSION: &str = "v3.12";
 
 // Well-known Windows `<supportedOS>` GUIDs (exact matches from manifest.cpp)
 pub const GUID_WIN_VISTA: &str = "{e2011457-1546-43c5-a5fe-008deee3d3f0}";

@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 
 /// Serialized byte size of a single `Page` entry (16 `i32`s = 64 bytes).
@@ -123,64 +124,39 @@ impl Page {
     /// Serializes `Page` into 64 little-endian bytes matching `page_writer::write`.
     pub fn to_le_bytes(&self) -> [u8; PAGE_SIZE] {
         let mut out = [0u8; PAGE_SIZE];
-        let mut off = 0;
-        let mut put4 = |bytes: [u8; 4]| {
-            out[off..off + 4].copy_from_slice(&bytes);
-            off += 4;
-        };
-        put4(self.dlg_id.to_le_bytes());
-        put4(self.wndproc_id.to_le_bytes());
-        put4(self.prefunc.to_le_bytes());
-        put4(self.showfunc.to_le_bytes());
-        put4(self.leavefunc.to_le_bytes());
-        put4(self.flags.to_le_bytes());
-        put4(self.caption.to_le_bytes());
-        put4(self.back.to_le_bytes());
-        put4(self.next.to_le_bytes());
-        put4(self.clicknext.to_le_bytes());
-        put4(self.cancel.to_le_bytes());
-        for p in self.parms {
-            put4(p.to_le_bytes());
-        }
-        debug_assert_eq!(off, PAGE_SIZE);
+        let mut w = CursorWriter::new(&mut out);
+        w.write_i32(self.dlg_id);
+        w.write_i32(self.wndproc_id);
+        w.write_i32(self.prefunc);
+        w.write_i32(self.showfunc);
+        w.write_i32(self.leavefunc);
+        w.write_u32(self.flags);
+        w.write_i32(self.caption);
+        w.write_i32(self.back);
+        w.write_i32(self.next);
+        w.write_i32(self.clicknext);
+        w.write_i32(self.cancel);
+        w.write_i32_slice(&self.parms);
+        debug_assert_eq!(w.position(), PAGE_SIZE);
         out
     }
 
     /// Deserializes `Page` from at least 64 little-endian bytes.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < PAGE_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: PAGE_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let read_i32 = |idx: usize| -> i32 {
-            let off = idx * 4;
-            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
-        let read_u32 = |idx: usize| -> u32 {
-            let off = idx * 4;
-            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
+        let mut r = CursorReader::new(bytes, PAGE_SIZE)?;
         Ok(Self {
-            dlg_id: read_i32(0),
-            wndproc_id: read_i32(1),
-            prefunc: read_i32(2),
-            showfunc: read_i32(3),
-            leavefunc: read_i32(4),
-            flags: read_u32(5),
-            caption: read_i32(6),
-            back: read_i32(7),
-            next: read_i32(8),
-            clicknext: read_i32(9),
-            cancel: read_i32(10),
-            parms: [
-                read_i32(11),
-                read_i32(12),
-                read_i32(13),
-                read_i32(14),
-                read_i32(15),
-            ],
+            dlg_id: r.read_i32(),
+            wndproc_id: r.read_i32(),
+            prefunc: r.read_i32(),
+            showfunc: r.read_i32(),
+            leavefunc: r.read_i32(),
+            flags: r.read_u32(),
+            caption: r.read_i32(),
+            back: r.read_i32(),
+            next: r.read_i32(),
+            clicknext: r.read_i32(),
+            cancel: r.read_i32(),
+            parms: r.read_i32_array::<5>(),
         })
     }
 }

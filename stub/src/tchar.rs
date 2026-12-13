@@ -4,9 +4,19 @@
 //! `ref/nsis/Source/exehead/util.c`.
 
 use rsis::format::NSIS_MAX_STRLEN;
-use windows_sys::Win32::Globalization::{
-    MultiByteToWideChar, WideCharToMultiByte, CP_ACP,
-};
+#[cfg(all(feature = "ansi", not(feature = "unicode")))]
+use windows_sys::Win32::Globalization::lstrcmpiA;
+#[cfg(any(feature = "unicode", not(feature = "ansi")))]
+use windows_sys::Win32::Globalization::lstrcmpiW;
+use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_ACP};
+
+#[link(name = "user32")]
+extern "C" {
+    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+    fn wsprintfW(lp_out: *mut u16, lp_fmt: *const u16, ...) -> i32;
+    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+    fn wsprintfA(lp_out: *mut u8, lp_fmt: *const u8, ...) -> i32;
+}
 
 /// True when compiled as a Unicode NSIS stub (`TChar = u16`).
 pub const IS_UNICODE: bool = cfg!(any(feature = "unicode", not(feature = "ansi")));
@@ -129,27 +139,39 @@ pub fn to_acp_nul(s: &str) -> Vec<u8> {
     v
 }
 
-/// Write a Rust `&str` into a fixed-size `TChar` buffer (always NUL-terminated, truncating if needed).
-pub fn write_tstr(dst: &mut [TChar], s: &str) {
-    if dst.is_empty() {
+/// Write a Rust `&str` into a raw `*mut TChar` buffer of length `cap` (always NUL-terminated,
+/// truncating to `cap - 1` units). Uses raw pointer writes so sibling raw pointers (e.g. held by
+/// active NSIS plug-ins) are never invalidated by `&mut` retags.
+///
+/// # Safety
+/// `dst` must point to at least `cap` writable `TChar` elements and not overlap with `s`.
+pub unsafe fn write_tstr_raw(dst: *mut TChar, cap: usize, s: &str) {
+    if dst.is_null() || cap == 0 {
         return;
     }
-    let max_units = dst.len() - 1;
+    let max_units = cap - 1;
     #[cfg(any(feature = "unicode", not(feature = "ansi")))]
     {
         let mut i = 0usize;
         for cu in s.encode_utf16().take(max_units) {
-            dst[i] = cu;
+            dst.add(i).write(cu);
             i += 1;
         }
-        dst[i] = 0;
+        dst.add(i).write(0);
     }
     #[cfg(all(feature = "ansi", not(feature = "unicode")))]
     {
         let bytes = str_to_acp_bytes(s);
         let copy_len = bytes.len().min(max_units);
-        dst[..copy_len].copy_from_slice(&bytes[..copy_len]);
-        dst[copy_len] = 0;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, copy_len);
+        dst.add(copy_len).write(0);
+    }
+}
+
+/// Write a Rust `&str` into a fixed-size `TChar` buffer (always NUL-terminated, truncating if needed).
+pub fn write_tstr(dst: &mut [TChar], s: &str) {
+    unsafe {
+        write_tstr_raw(dst.as_mut_ptr(), dst.len(), s);
     }
 }
 
@@ -169,7 +191,6 @@ pub fn read_tstr(src: &[TChar]) -> String {
 ///
 /// # Safety
 /// `ptr` must either be null or point to a valid NUL-terminated `TChar` buffer.
-#[cfg(test)]
 pub unsafe fn read_tstr_ptr(ptr: *const TChar) -> String {
     if ptr.is_null() {
         return String::new();
@@ -180,6 +201,22 @@ pub unsafe fn read_tstr_ptr(ptr: *const TChar) -> String {
     }
     let slice = std::slice::from_raw_parts(ptr, len);
     read_tstr(slice)
+}
+
+/// Case-insensitive string equality matching NSIS `lstrcmpi` (`lstrcmpiW` / `lstrcmpiA`).
+pub fn tstr_eq_ignore_case(a: &str, b: &str) -> bool {
+    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+    {
+        let aw = to_wide(a);
+        let bw = to_wide(b);
+        unsafe { lstrcmpiW(aw.as_ptr(), bw.as_ptr()) == 0 }
+    }
+    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+    {
+        let aa = to_acp_nul(a);
+        let ba = to_acp_nul(b);
+        unsafe { lstrcmpiA(aa.as_ptr(), ba.as_ptr()) == 0 }
+    }
 }
 
 /// Length of a NUL-terminated `TChar` slice (excluding NUL).
@@ -238,16 +275,65 @@ pub fn myatoi(s: &str) -> i32 {
     strtoiptr(s) as i32
 }
 
-/// Exact port of `util.c::iptrtostr` (`%d` on 32-bit, `%Id` on 64-bit).
-#[inline]
+/// Appends an unsigned 32-bit decimal integer to `out` without pulling in `core::fmt`.
+pub fn push_u32_dec(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: buf[i..] contains only ASCII digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// Appends an uppercase hexadecimal `u16` (no leading zeros, `"0"` for 0) without `core::fmt`.
+pub fn push_u16_hex_upper(out: &mut String, mut n: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = [0u8; 4];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = HEX[(n & 0xF) as usize];
+        n >>= 4;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: buf[i..] contains only ASCII hex digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+/// Exact port of `util.c::iptrtostr` (`%d` on 32-bit, `%Id` on 64-bit) using a stack buffer.
 pub fn iptrtostr(d: isize) -> String {
-    d.to_string()
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let neg = d < 0;
+    let mut n = d.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    // SAFETY: buf[i..] contains only ASCII '-' and '0'..='9'.
+    unsafe { String::from_utf8_unchecked(buf[i..].to_vec()) }
 }
 
 /// Exact port of `util.c::myitoa` (32-bit signed integer).
 #[inline]
 pub fn myitoa(d: i32) -> String {
-    d.to_string()
+    iptrtostr(d as isize)
 }
 
 /// Exact port of `util.c::validpathspec`: returns true for `\\...` or `<letter>:...`.
@@ -288,8 +374,7 @@ pub fn skip_root_index(path: &str) -> Option<usize> {
         // Skip host and share name: find two '\' starting from idx2.
         let mut cur = idx2;
         for _ in 0..2 {
-            let rest = &path[cur..];
-            let slash_rel = rest.find('\\')?;
+            let slash_rel = path.as_bytes()[cur..].iter().position(|&b| b == b'\\')?;
             cur += slash_rel + 1;
         }
         return Some(cur);
@@ -315,7 +400,7 @@ pub fn add_trailing_slash(s: &mut String) {
 /// which strips everything when no slash is present). For general Rust callers, we return
 /// `(dir, file)` matching `trimslashtoend` exactly when a backslash exists, or `("", "")` if empty.
 pub fn trim_slash_to_end(path: &str) -> (&str, &str) {
-    if let Some(pos) = path.rfind('\\') {
+    if let Some(pos) = path.as_bytes().iter().rposition(|&b| b == b'\\') {
         (&path[..pos], &path[pos + 1..])
     } else if path.is_empty() {
         ("", "")
@@ -332,10 +417,8 @@ pub fn trim_slash_to_end(path: &str) -> (&str, &str) {
 /// - Strips control characters (`<= 31`) and `*?|<>/":` from the remainder
 /// - Trims trailing spaces and backslashes from the remainder
 pub fn validate_filename_str(input: &str) -> String {
-    const NONO: &str = "*?|<>\"/:";
-
     let mut prefix_len = 0usize;
-    if input.starts_with(r"\\?\") {
+    if input.as_bytes().starts_with(br"\\?\") {
         prefix_len += 4;
     }
     if validpathspec(&input[prefix_len..]) {
@@ -348,7 +431,7 @@ pub fn validate_filename_str(input: &str) -> String {
 
     let body_start = cleaned.len();
     for ch in rest.chars() {
-        if (ch as u32) > 31 && !NONO.contains(ch) {
+        if (ch as u32) > 31 && !matches!(ch, '*' | '?' | '|' | '<' | '>' | '"' | '/' | ':') {
             cleaned.push(ch);
         }
     }
@@ -383,214 +466,34 @@ pub unsafe fn validate_filename_in_place(ptr: *mut TChar) {
     write_tstr(slice, &validated);
 }
 
-/// Safe Rust formatter for NSIS `EW_INTFMT` (`IntFmt` / `Int64Fmt`), supporting Win32 `wsprintf`
-/// integer format specifiers (`%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%c`, `%p`, `%%`) with flags
-/// (`-`, `+`, ` `, `#`, `0`), width, precision, and length modifiers (`h`, `l`, `ll`, `I`, `I64`).
+/// Exact Win32 `wsprintf` formatter for NSIS `EW_INTFMT` (`IntFmt` / `Int64Fmt`),
+/// matching `ref/nsis/Source/exehead/exec.c:766-771` verbatim.
 pub fn format_nsis_int(fmt: &str, val: isize, is_64bit: bool) -> String {
-    let mut out = String::with_capacity(fmt.len() + 16);
-    let bytes = fmt.as_bytes();
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            // Copy UTF-8 char cleanly.
-            let ch = fmt[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
+    let arg: usize = if cfg!(target_pointer_width = "64") && is_64bit {
+        val as usize
+    } else {
+        (val as u32) as usize
+    };
+    #[cfg(any(feature = "unicode", not(feature = "ansi")))]
+    {
+        let fmt_w = to_wide(fmt);
+        // `wsprintfW` caps output at 1024 WCHARs + NUL (1025 WCHARs max).
+        let mut out = [0u16; NSIS_MAX_STRLEN + 1];
+        unsafe {
+            wsprintfW(out.as_mut_ptr(), fmt_w.as_ptr(), arg);
         }
-
-        let start = i;
-        i += 1;
-        if i >= bytes.len() {
-            out.push('%');
-            break;
-        }
-        if bytes[i] == b'%' {
-            out.push('%');
-            i += 1;
-            continue;
-        }
-
-        // Parse flags
-        let mut left_align = false;
-        let mut force_sign = false;
-        let mut space_sign = false;
-        let mut alt_form = false;
-        let mut zero_pad = false;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'-' => left_align = true,
-                b'+' => force_sign = true,
-                b' ' => space_sign = true,
-                b'#' => alt_form = true,
-                b'0' => zero_pad = true,
-                _ => break,
-            }
-            i += 1;
-        }
-
-        // Parse width
-        let mut width: usize = 0;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            width = width
-                .saturating_mul(10)
-                .saturating_add((bytes[i] - b'0') as usize);
-            i += 1;
-        }
-
-        // Parse optional precision
-        let mut precision: Option<usize> = None;
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
-            let mut prec: usize = 0;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                prec = prec
-                    .saturating_mul(10)
-                    .saturating_add((bytes[i] - b'0') as usize);
-                i += 1;
-            }
-            precision = Some(prec);
-        }
-
-        // Parse length modifier (`h`, `l`, `ll`, `I`, `I64`, `I32`)
-        let mut force_64 = is_64bit;
-        if i < bytes.len() {
-            if fmt[i..].starts_with("I64") {
-                force_64 = true;
-                i += 3;
-            } else if fmt[i..].starts_with("I32") {
-                force_64 = false;
-                i += 3;
-            } else if fmt[i..].starts_with("ll") {
-                force_64 = true;
-                i += 2;
-            } else if matches!(bytes[i], b'l' | b'h' | b'I') {
-                if bytes[i] == b'I' && cfg!(target_pointer_width = "64") {
-                    force_64 = true;
-                }
-                i += 1;
-            }
-        }
-
-        if i >= bytes.len() {
-            out.push_str(&fmt[start..]);
-            break;
-        }
-
-        let spec = bytes[i];
-        i += 1;
-
-        let effective_64 = force_64 && cfg!(target_pointer_width = "64");
-        let signed_val: i64 = if effective_64 {
-            val as i64
-        } else {
-            (val as i32) as i64
-        };
-        let unsigned_val: u64 = if effective_64 {
-            val as u64
-        } else {
-            (val as u32) as u64
-        };
-
-        let (prefix, mut digits) = match spec {
-            b'd' | b'i' => {
-                if signed_val < 0 {
-                    ("-", signed_val.unsigned_abs().to_string())
-                } else if force_sign {
-                    ("+", (signed_val as u64).to_string())
-                } else if space_sign {
-                    (" ", (signed_val as u64).to_string())
-                } else {
-                    ("", (signed_val as u64).to_string())
-                }
-            }
-            b'u' => ("", unsigned_val.to_string()),
-            b'x' => (
-                if alt_form && unsigned_val != 0 {
-                    "0x"
-                } else {
-                    ""
-                },
-                format!("{unsigned_val:x}"),
-            ),
-            b'X' => (
-                if alt_form && unsigned_val != 0 {
-                    "0X"
-                } else {
-                    ""
-                },
-                format!("{unsigned_val:X}"),
-            ),
-            b'o' => (
-                if alt_form && unsigned_val != 0 {
-                    "0"
-                } else {
-                    ""
-                },
-                format!("{unsigned_val:o}"),
-            ),
-            b'p' => {
-                let pwidth = std::mem::size_of::<usize>() * 2;
-                ("", format!("{:0width$X}", val as usize, width = pwidth))
-            }
-            b'c' | b'C' => {
-                let ch = char::from_u32((val as u32) & 0xFFFF).unwrap_or('\0');
-                let mut s = String::new();
-                if ch != '\0' {
-                    s.push(ch);
-                }
-                ("", s)
-            }
-            _ => {
-                out.push_str(&fmt[start..i]);
-                continue;
-            }
-        };
-
-        if let Some(prec) = precision {
-            if spec != b'c' && spec != b'C' {
-                if prec == 0 && digits == "0" {
-                    digits.clear();
-                } else if digits.len() < prec {
-                    let pad = prec - digits.len();
-                    let mut padded = String::with_capacity(prec);
-                    for _ in 0..pad {
-                        padded.push('0');
-                    }
-                    padded.push_str(&digits);
-                    digits = padded;
-                }
-            }
-        }
-
-        let total_len = prefix.len() + digits.len();
-        let pad_len = width.saturating_sub(total_len);
-
-        if left_align {
-            out.push_str(prefix);
-            out.push_str(&digits);
-            for _ in 0..pad_len {
-                out.push(' ');
-            }
-        } else if zero_pad && precision.is_none() && spec != b'c' && spec != b'C' {
-            out.push_str(prefix);
-            for _ in 0..pad_len {
-                out.push('0');
-            }
-            out.push_str(&digits);
-        } else {
-            for _ in 0..pad_len {
-                out.push(' ');
-            }
-            out.push_str(prefix);
-            out.push_str(&digits);
-        }
+        out[NSIS_MAX_STRLEN - 1] = 0;
+        from_wide(&out)
     }
-
-    // Truncate to NSIS_MAX_STRLEN - 1 chars
-    if out.chars().count() >= NSIS_MAX_STRLEN {
-        out = out.chars().take(NSIS_MAX_STRLEN - 1).collect();
+    #[cfg(all(feature = "ansi", not(feature = "unicode")))]
+    {
+        let fmt_a = to_acp_nul(fmt);
+        // `wsprintfA` caps output at 1024 CHARs + NUL (1025 bytes max).
+        let mut out = [0u8; NSIS_MAX_STRLEN + 1];
+        unsafe {
+            wsprintfA(out.as_mut_ptr(), fmt_a.as_ptr(), arg);
+        }
+        out[NSIS_MAX_STRLEN - 1] = 0;
+        acp_bytes_to_str(&out)
     }
-    out
 }

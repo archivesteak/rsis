@@ -13,7 +13,7 @@ use crate::format::header::{
 use crate::format::ui::{BgFont, COLOR_BTNFACE, COLOR_WINDOW};
 use serde::{Deserialize, Serialize};
 
-use crate::ir::instruction::{OverwriteMode, RegRoot};
+use crate::ir::instruction::RegRoot;
 use crate::ir::program::LicenseForceSelection;
 use crate::ir::variable::VarRef;
 
@@ -347,12 +347,6 @@ pub struct InstallerConfig {
     /// Default `AllowSkipFiles` setting for extracted files (default `true`).
     #[serde(default = "default_true")]
     pub allow_skip_files: bool,
-    /// Default `SetDateSave` setting (default `true`).
-    #[serde(default = "default_true")]
-    pub date_save: bool,
-    /// Default `SetOverwrite` mode for `File` instructions.
-    #[serde(default)]
-    pub default_overwrite: OverwriteMode,
 
     /// Default `$INSTDIR` path (`InstallDir`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,9 +357,6 @@ pub struct InstallerConfig {
     /// Registry lookup for default `$INSTDIR` (`InstallDirRegKey`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_dir_reg_key: Option<InstallDirRegKey>,
-    /// Optional standalone registry value name override for `InstallDirRegKey`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_reg_val_name: Option<String>,
 
     /// Background gradient window specification (`BGGradient`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,9 +445,6 @@ pub struct InstallerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir_var: Option<VarRef>,
 
-    /// File buffer size hint in MiB (`FileBufSize`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_buf_size_mb: Option<u32>,
     /// PE `DllCharacteristics` bits to add (`PEDllCharacteristics`).
     #[serde(default)]
     pub pe_dll_characteristics_add: u16,
@@ -511,12 +499,9 @@ impl Default for InstallerConfig {
             show_uninst_details: ShowDetailsMode::Hide,
             allow_root_dir: false,
             allow_skip_files: true,
-            date_save: true,
-            default_overwrite: OverwriteMode::On,
             install_dir: None,
             install_dir_auto_append: None,
             install_dir_reg_key: None,
-            install_reg_val_name: None,
             bg_gradient: None,
             bg_font: None,
             install_colors: None,
@@ -545,7 +530,6 @@ impl Default for InstallerConfig {
             license_text: None,
             license_force_selection: None,
             dir_var: None,
-            file_buf_size_mb: None,
             pe_dll_characteristics_add: 0,
             pe_dll_characteristics_remove: 0,
             pe_subsys_version: None,
@@ -561,8 +545,11 @@ impl Default for InstallerConfig {
 
 impl InstallerConfig {
     /// Build `crate::compress::CompressOptions` matching this configuration.
+    ///
+    /// When `solid` compression is enabled, `CompressMode::Off` does not override `compression`
+    /// because NSIS still compresses the unified solid stream with the selected codec.
     pub fn compress_options(&self) -> CompressOptions {
-        let method = if self.compress_mode == CompressMode::Off {
+        let method = if self.compress_mode == CompressMode::Off && !self.solid {
             CompressionMethod::None
         } else {
             self.compression
@@ -599,8 +586,8 @@ impl InstallerConfig {
     /// Compute the effective `CH_FLAGS_*` bitmask for `CommonHeader`.
     pub fn effective_common_flags(&self, is_uninstall: bool) -> u32 {
         let mut flags = self.common_flags;
-        if self.auto_close {
-            flags |= CH_FLAGS_AUTO_CLOSE;
+        if !self.allow_root_dir {
+            flags |= CH_FLAGS_NO_ROOT_DIR;
         }
         if self.inst_progress_flags.colored {
             flags |= CH_FLAGS_PROGRESS_COLORED;
@@ -623,8 +610,8 @@ impl InstallerConfig {
                 flags |= CH_FLAGS_COMP_ONLY_ON_CUSTOM;
             }
         } else {
-            if !self.allow_root_dir {
-                flags |= CH_FLAGS_NO_ROOT_DIR;
+            if self.auto_close {
+                flags |= CH_FLAGS_AUTO_CLOSE;
             }
             match self.silent_install {
                 SilentInstallMode::Normal => {}

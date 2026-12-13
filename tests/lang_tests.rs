@@ -3,12 +3,13 @@ use std::fs;
 use std::path::Path;
 
 use rsis::lang::{
-    extract_references, parse_direct_lang_ref, parse_nlf_v6, trim_nlf_quotes, unescape_nlf_string,
-    JsonLanguageSource, LangError, LangTablePlanner, LangWarning, LanguageCatalog, LanguageSource,
-    LanguageSpec, NlfFileSource, NlfStringId, ProgrammaticLanguageSource, StaticSlotScope,
-    TableMode, DEFAULT_ASCII_CODEPAGE, LANGTABLE_HEADER_BYTES, NLF_STRINGS_NO_SPECIAL,
-    NLF_STRING_COUNT, NLF_STRING_TABLE, NSIS_DEFAULT_LANG, STATIC_LANG_STRING_COUNT,
-    UNICODE_CODEPAGE,
+    extract_references, parse_direct_lang_ref, parse_nlf, parse_nlf_v6, trim_nlf_quotes,
+    unescape_nlf_string, BuiltinStringId, JsonLanguageSource, LangError, LangTablePlanner,
+    LangWarning, LanguageCatalog, LanguageSource, LanguageSpec, MissingTranslationPolicy,
+    NlfFileSource, NlfStringId, ProgrammaticLanguageSource, ResolvedString, StaticSlotScope,
+    TableMode, BUILTIN_STRING_TABLE, DEFAULT_ASCII_CODEPAGE, LANGTABLE_HEADER_BYTES,
+    NLF_STRINGS_NO_SPECIAL, NLF_STRING_COUNT, NLF_STRING_TABLE, NSIS_DEFAULT_LANG,
+    STATIC_LANG_STRING_COUNT, UNICODE_CODEPAGE,
 };
 
 // ============================================================================
@@ -801,12 +802,20 @@ fn nlf_strict_validation_and_unescape_rules() {
     assert_eq!(trim_nlf_quotes(r#""ב"#), r#""ב"#);
     assert_eq!(trim_nlf_quotes(" K"), " K");
 
-    // Reject NLF v5 (strict NLF v6 check)
-    let v5 = build_synthetic_nlf_text(1033, "-", "-", "-", "-").replace("NLF v6", "NLF v5");
+    // Reject NLF v1 and v7 (only v2..=v6 are supported, matching lang.cpp:969-974)
+    let v1 = build_synthetic_nlf_text(1033, "-", "-", "-", "-").replace("NLF v6", "NLF v1");
     assert!(matches!(
-        parse_nlf_v6(v5.as_bytes(), None),
+        parse_nlf_v6(v1.as_bytes(), None),
         Err(LangError::UnsupportedNlfVersion {
-            version: 5,
+            version: 1,
+            expected: 6
+        })
+    ));
+    let v7 = build_synthetic_nlf_text(1033, "-", "-", "-", "-").replace("NLF v6", "NLF v7");
+    assert!(matches!(
+        parse_nlf_v6(v7.as_bytes(), None),
+        Err(LangError::UnsupportedNlfVersion {
+            version: 7,
             expected: 6
         })
     ));
@@ -857,4 +866,368 @@ fn nlf_strict_validation_and_unescape_rules() {
             .map(String::as_str),
         Some("Automatisch")
     );
+}
+
+// ============================================================================
+// 7. Regression tests: negative alias deref, ANSI codepages, Empty policy, NLF v2..v5
+// ============================================================================
+
+#[test]
+fn pack_nb_langtables_dereferences_negative_alias_chains() {
+    let mut catalog = LanguageCatalog::default_english();
+    // Name without '&' => ^NameDA resolves to "$(^Name)" (a direct LangString alias!)
+    catalog.set_app_name("PlainAppName", None);
+    // Multi-hop user LangString alias chain (both forward and reverse slot ordering)
+    catalog.define_lang_string("AliasFirst", 1033, "$(AliasMiddle)");
+    catalog.define_lang_string("AliasMiddle", 1033, "$(AliasLeaf)");
+    catalog.define_lang_string("AliasLeaf", 1033, "Resolved Leaf Text");
+    catalog.define_lang_string("ReverseAlias", 1033, "$(AliasFirst)");
+
+    let resolved = catalog
+        .resolve_tables(
+            TableMode::Install,
+            &["^NameDA", "AliasFirst", "ReverseAlias"],
+        )
+        .expect("resolve alias tables");
+
+    let name_slot = resolved.slot_index("^Name").unwrap();
+    let nameda_slot = resolved.slot_index("^NameDA").unwrap();
+    let first_slot = resolved.slot_index("AliasFirst").unwrap();
+    let mid_slot = resolved.slot_index("AliasMiddle").unwrap();
+    let leaf_slot = resolved.slot_index("AliasLeaf").unwrap();
+    let rev_slot = resolved.slot_index("ReverseAlias").unwrap();
+
+    // Verify ^NameDA actually holds "$(^Name)" before packing
+    assert_eq!(
+        resolved.table_for_lang(1033).unwrap().get_slot(nameda_slot),
+        Some("$(^Name)")
+    );
+
+    // Simulate compiler's NB_STRINGS encoder: returns negative ref for direct `$(X)` aliases,
+    // positive string-pool offset otherwise.
+    let mut next_offset: i32 = 100;
+    let packed = resolved.pack_nb_langtables(|_table, _slot, text| {
+        if text.is_empty() {
+            return 0;
+        }
+        if let Some(target) = parse_direct_lang_ref(text) {
+            if let Some(neg_ref) = resolved.nsis_ref(target) {
+                return neg_ref;
+            }
+        }
+        let off = next_offset;
+        next_offset += 10;
+        off
+    });
+
+    assert_eq!(packed.len(), resolved.langtable_size_bytes());
+    let slot_offsets: Vec<i32> = (0..resolved.slot_count())
+        .map(|s| {
+            let off = LANGTABLE_HEADER_BYTES + s * 4;
+            i32::from_le_bytes(packed[off..off + 4].try_into().unwrap())
+        })
+        .collect();
+
+    // NO raw negative integers may ever appear in NB_LANGTABLES!
+    for (idx, &val) in slot_offsets.iter().enumerate() {
+        assert!(
+            val >= 0,
+            "slot {idx} ({}) leaked negative offset {val} into NB_LANGTABLES",
+            resolved.slots[idx].name
+        );
+    }
+
+    // ^NameDA must resolve to the exact same positive NB_STRINGS offset as ^Name
+    assert!(slot_offsets[name_slot] > 0);
+    assert_eq!(slot_offsets[nameda_slot], slot_offsets[name_slot]);
+
+    // Multi-hop chains (both forward and reverse slot indices) must all equal AliasLeaf's offset
+    let leaf_off = slot_offsets[leaf_slot];
+    assert!(leaf_off > 0);
+    assert_eq!(slot_offsets[mid_slot], leaf_off);
+    assert_eq!(slot_offsets[first_slot], leaf_off);
+    assert_eq!(slot_offsets[rev_slot], leaf_off);
+
+    // Defensive check: synthetic cycle or out-of-bounds negative ref terminates cleanly with 0
+    let cyclic_packed = resolved.pack_nb_langtables(|_table, slot, _| {
+        if slot.slot == first_slot {
+            -(mid_slot as i32) - 1
+        } else if slot.slot == mid_slot {
+            -(first_slot as i32) - 1
+        } else if slot.slot == leaf_slot {
+            -9999 // out-of-bounds
+        } else {
+            42
+        }
+    });
+    let read_slot = |s: usize| {
+        let off = LANGTABLE_HEADER_BYTES + s * 4;
+        i32::from_le_bytes(cyclic_packed[off..off + 4].try_into().unwrap())
+    };
+    assert_eq!(read_slot(first_slot), 0);
+    assert_eq!(read_slot(mid_slot), 0);
+    assert_eq!(read_slot(leaf_slot), 0);
+}
+
+#[test]
+fn ansi_validation_rejects_all_unicode_and_unknown_codepages_and_zero_lang_id() {
+    // Reject all Unicode codepages: 1200, 1201, 12000, 12001, 65001
+    for cp in [1200u32, 1201, 12000, 12001, 65001] {
+        let mut cat = LanguageCatalog::default_english();
+        cat.add_source(
+            &ProgrammaticLanguageSource::new(1081)
+                .name(format!("UnicodeCP{cp}"))
+                .codepage(cp),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                cat.validate_for_ansi(),
+                Err(LangError::UnicodeOnlyLanguageInAnsi { lang_id: 1081, .. })
+            ),
+            "expected validate_for_ansi() to reject Unicode codepage {cp}"
+        );
+    }
+
+    // Reject unknown/unsupported codepage
+    let mut unknown_cat = LanguageCatalog::default_english();
+    unknown_cat
+        .add_source(
+            &ProgrammaticLanguageSource::new(1082)
+                .name("UnknownCP")
+                .codepage(99999),
+        )
+        .unwrap();
+    assert!(matches!(
+        unknown_cat.validate_for_ansi(),
+        Err(LangError::UnsupportedCodepage(99999))
+    ));
+
+    // Reject lang_id == 0 in JsonLanguageSource and ProgrammaticLanguageSource
+    assert!(matches!(
+        ProgrammaticLanguageSource::new(0).name("Bad").load(),
+        Err(LangError::InvalidLangId { .. })
+    ));
+    assert!(matches!(
+        JsonLanguageSource::from_json(r#"{"lang_id": 0, "name": "Bad"}"#).load(),
+        Err(LangError::InvalidLangId { .. })
+    ));
+}
+
+#[test]
+fn missing_translation_policy_empty_vs_fallback() {
+    let mut catalog = LanguageCatalog::default_english();
+    catalog
+        .add_source(&ProgrammaticLanguageSource::new(1031).name("German"))
+        .unwrap();
+    catalog.define_lang_string("OnlyInEnglish", 1033, "Hello from English");
+
+    // Explicit per-call Empty policy (NSIS lang.cpp:586-596 parity)
+    let empty_res = catalog.resolve_lang_string_with_policy(
+        "OnlyInEnglish",
+        1031,
+        MissingTranslationPolicy::Empty,
+    );
+    assert_eq!(empty_res.value, "");
+    assert!(!empty_res.used_fallback);
+    assert_eq!(empty_res.fallback_lang_id, None);
+    assert!(matches!(
+        empty_res.warning,
+        Some(LangWarning::MissingTranslation {
+            lang_id: 1031,
+            fallback_lang_id: None,
+            ..
+        })
+    ));
+
+    // Catalog-level Empty policy applies to resolve_lang_string, expand_references, and resolve_tables
+    catalog.set_missing_translation_policy(MissingTranslationPolicy::Empty);
+    assert_eq!(
+        catalog.missing_translation_policy(),
+        MissingTranslationPolicy::Empty
+    );
+
+    let exp = catalog
+        .expand_references("Prefix [$(OnlyInEnglish)] [$(^NextBtn)]", 1031)
+        .unwrap();
+    // User string left empty, built-in ^NextBtn still falls back to English default
+    assert_eq!(exp.text, "Prefix [] [&Next >]");
+    assert_eq!(exp.warnings.len(), 1);
+
+    let resolved = catalog
+        .resolve_tables(TableMode::Install, &["OnlyInEnglish"])
+        .unwrap();
+    let slot = resolved.slot_index("OnlyInEnglish").unwrap();
+    assert_eq!(
+        resolved.table_for_lang(1033).unwrap().get_slot(slot),
+        Some("Hello from English")
+    );
+    assert_eq!(resolved.table_for_lang(1031).unwrap().get_slot(slot), Some(""));
+
+    // JSON round-trip preserves MissingTranslationPolicy::Empty
+    let json = serde_json::to_string(&catalog).unwrap();
+    let rt: LanguageCatalog = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        rt.missing_translation_policy(),
+        MissingTranslationPolicy::Empty
+    );
+}
+
+#[test]
+fn nlf_v2_through_v5_compatibility_fills_missing_with_english_defaults() {
+    // Helper to build a synthetic NLF file for any version 2..=6 omitting newer entries
+    let min_ver = |id: BuiltinStringId| -> u32 {
+        match id {
+            BuiltinStringId::BtnLicenseAgree | BuiltinStringId::BtnLicenseDisagree => 3,
+            BuiltinStringId::LogInstallProcess
+            | BuiltinStringId::Byte
+            | BuiltinStringId::Kilo
+            | BuiltinStringId::Mega
+            | BuiltinStringId::Giga
+            | BuiltinStringId::Registering
+            | BuiltinStringId::Unregistering => 4,
+            BuiltinStringId::FileErrorNoIgnore => 5,
+            BuiltinStringId::UnSubCaptionOptions
+            | BuiltinStringId::UnSubCaptionDir
+            | BuiltinStringId::ClickNext
+            | BuiltinStringId::ClickInstall
+            | BuiltinStringId::ClickUninstall
+            | BuiltinStringId::LicenseText
+            | BuiltinStringId::LicenseTextFsCb
+            | BuiltinStringId::LicenseTextFsRb
+            | BuiltinStringId::UnLicenseText
+            | BuiltinStringId::UnLicenseTextFsCb
+            | BuiltinStringId::UnLicenseTextFsRb
+            | BuiltinStringId::CompText
+            | BuiltinStringId::UnCompText
+            | BuiltinStringId::UnCompSubText1
+            | BuiltinStringId::UnCompSubText1NoInstTypes
+            | BuiltinStringId::UnCompSubText2
+            | BuiltinStringId::DirText
+            | BuiltinStringId::DirBrowseText
+            | BuiltinStringId::UnDirText
+            | BuiltinStringId::UnDirSubText
+            | BuiltinStringId::UnDirBrowseText
+            | BuiltinStringId::UninstText => 6,
+            _ => 2,
+        }
+    };
+
+    let build_nlf_version = |ver: u32| -> String {
+        let mut lines = vec![
+            format!("NLF v{ver}"),
+            "1031".to_string(),
+            "-".to_string(),
+            "-".to_string(),
+            "1252".to_string(),
+            "-".to_string(),
+        ];
+        for id in BuiltinStringId::file_entries() {
+            if min_ver(id) <= ver {
+                lines.push(format!("V{ver}_{}", id.lang_string_name()));
+            }
+        }
+        lines.join("\r\n")
+    };
+
+    // NLF v5 (67 entries present, 22 v6-only entries filled with English defaults)
+    let v5_text = build_nlf_version(5);
+    let spec_v5 = parse_nlf(v5_text.as_bytes(), Some("LegacyV5".into())).expect("parse NLF v5");
+    assert_eq!(spec_v5.lang_id, 1031);
+    assert_eq!(spec_v5.strings.len(), BuiltinStringId::FILE_ENTRY_COUNT);
+    assert!(spec_v5.has_all_builtin_strings());
+    // v5 entries came from the file
+    assert_eq!(
+        spec_v5.get_string(BuiltinStringId::BtnNext),
+        Some("V5_^NextBtn")
+    );
+    assert_eq!(
+        spec_v5.get_string(BuiltinStringId::FileErrorNoIgnore),
+        Some("V5_^FileError_NoIgnore")
+    );
+    // v6-only entries were filled with English defaults
+    assert_eq!(
+        spec_v5.get_string(BuiltinStringId::ClickNext),
+        BuiltinStringId::ClickNext.default_english()
+    );
+    assert_eq!(
+        spec_v5.get_string(BuiltinStringId::DirText),
+        BuiltinStringId::DirText.default_english()
+    );
+
+    // NLF v2 (57 entries present; v3, v4, v5, v6 entries filled with English defaults)
+    let v2_text = build_nlf_version(2);
+    let spec_v2 = parse_nlf(v2_text.as_bytes(), Some("LegacyV2".into())).expect("parse NLF v2");
+    assert_eq!(spec_v2.strings.len(), BuiltinStringId::FILE_ENTRY_COUNT);
+    assert_eq!(
+        spec_v2.get_string(BuiltinStringId::Branding),
+        Some("V2_^Branding")
+    );
+    assert_eq!(
+        spec_v2.get_string(BuiltinStringId::BtnLicenseAgree),
+        BuiltinStringId::BtnLicenseAgree.default_english()
+    );
+    assert_eq!(
+        spec_v2.get_string(BuiltinStringId::Byte),
+        BuiltinStringId::Byte.default_english()
+    );
+    assert_eq!(
+        spec_v2.get_string(BuiltinStringId::FileErrorNoIgnore),
+        BuiltinStringId::FileErrorNoIgnore.default_english()
+    );
+    assert_eq!(
+        spec_v2.get_string(BuiltinStringId::UninstText),
+        BuiltinStringId::UninstText.default_english()
+    );
+}
+
+#[test]
+fn builtin_string_id_aliases_and_catalog_planner_helpers() {
+    // Compatibility alias check
+    let id: BuiltinStringId = NlfStringId::BtnNext;
+    assert_eq!(id, BuiltinStringId::BtnNext);
+    assert_eq!(BUILTIN_STRING_TABLE, NLF_STRING_TABLE);
+
+    // ResolvedString::direct helper
+    let direct = ResolvedString::direct("Hello");
+    assert_eq!(direct.value, "Hello");
+    assert!(!direct.used_fallback);
+    assert_eq!(direct.fallback_lang_id, None);
+    assert_eq!(direct.warning, None);
+
+    // Catalog helpers: has_inner_override & default_codepage
+    let mut cat = LanguageCatalog::new();
+    assert_eq!(cat.default_codepage(), DEFAULT_ASCII_CODEPAGE);
+    assert!(!cat.has_inner_override(BuiltinStringId::Caption));
+    cat.set_inner_string(BuiltinStringId::Caption, "My Custom Setup");
+    assert!(cat.has_inner_override(BuiltinStringId::Caption));
+
+    cat.add_source(
+        &ProgrammaticLanguageSource::new(1049)
+            .name("Russian")
+            .codepage(1251),
+    )
+    .unwrap();
+    assert_eq!(cat.default_codepage(), 1251);
+
+    // LangTablePlanner used-slot tracking (with populate_unused_static_slots = false)
+    cat.define_lang_string("Greet", 1049, "Hi $(^Name)");
+    let mut planner = LangTablePlanner::new(TableMode::Install);
+    planner.set_populate_unused_static_slots(false);
+    assert!(!planner.is_slot_used(0)); // ^Branding starts unused
+    let branding_ref = planner
+        .define_used_inner_lang_string(BuiltinStringId::Branding)
+        .unwrap();
+    assert_eq!(branding_ref, -1);
+    assert!(planner.is_slot_used(0));
+    planner.define_lang_string("Greet").unwrap();
+
+    let tables = planner.finish(&cat).unwrap();
+    let ru = tables.table_for_lang(1049).unwrap();
+    // Explicitly used static slot (^Branding = 0) and transitively used (^Name = 2) are populated
+    assert!(!ru.get_slot(0).unwrap().is_empty());
+    assert!(!ru.get_slot(2).unwrap().is_empty());
+    // Unreferenced static slot (^CopyFailed = 6) stays empty ""
+    let copy_failed_slot = tables.slot_index("^CopyFailed").unwrap();
+    assert_eq!(ru.get_slot(copy_failed_slot), Some(""));
 }

@@ -1,38 +1,44 @@
 //! Comprehensive unit tests for `stub` ABI layouts, command-line parsing,
 //! string/variable/shell expansion, overlay & decompression hooks, components, and VM opcodes.
 
-use std::io::Cursor;
 use std::mem::{offset_of, size_of};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use rsis::compress::{compress_nsis_payload, CompressOptions, CompressionMethod};
 use rsis::format::{
-    compute_installer_crc32, BlockHeader, BlockKind, CommonHeader, CtlColors, Entry, ExecFlagId,
-    ExecFlags, FirstHeader, LangTable, NsisToken, Opcode, OsInfo, Page, Section, StringTable,
-    ABI_OSINFOADDRESS, ABI_OSINFOOFFSET, DEL_DIR, DEL_RECURSE, EXEC_FLAGS_SIZE, FH_FLAGS_FORCE_CRC,
-    FH_FLAGS_NO_CRC, GETOSINFO_READMEMORY, INST_0, INST_1, INST_EXEDIR, INST_HWNDPARENT,
-    INST_INSTDIR, INST_OUTDIR, INST_R0, NSIS_DEFAULT_LANG, NSIS_MAX_STRLEN, SF_PSELECTED, SF_RO,
-    SF_SECGRP, SF_SECGRPEND, SF_SELECTED,
+    compute_installer_crc32, BgFont, BlockHeader, BlockKind, CommonHeader, CtlColors, Entry,
+    ExecFlagId, ExecFlags, FirstHeader, LangTable, NsisToken, Opcode, OsInfo, Page, Section,
+    StringTable, ABI_OSINFOADDRESS, ABI_OSINFOOFFSET, DEL_DIR, DEL_RECURSE, EXEC_FLAGS_SIZE,
+    FH_FLAGS_FORCE_CRC, FH_FLAGS_NO_CRC, GETOSINFO_READMEMORY, INST_0, INST_1, INST_EXEDIR,
+    INST_HWNDPARENT, INST_INSTDIR, INST_OUTDIR, INST_R0, NSIS_DEFAULT_LANG, NSIS_MAX_STRLEN,
+    REGROOTVIEW64, SF_PSELECTED, SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED,
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND};
-use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, FILE_BEGIN, OPEN_EXISTING};
+use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, FILE_BEGIN};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows_sys::Win32::UI::Shell::{CSIDL_APPDATA, CSIDL_DESKTOPDIRECTORY, CSIDL_SYSTEM, CSIDL_WINDOWS};
 
 use crate::cmdline::{extract_uninstaller_orig_dir, parse_command_line};
 use crate::components::{get_inst_type, refresh_section_groups, section_flags_changed, set_inst_type};
 use crate::exec::{apply_uninstaller_icon_patches, execute_code_segment};
-use crate::fileform::{load_headers_from_source, ImageSource};
+use crate::fileform::{
+    load_headers_from_source, parse_header_blocks, ImageSource, SolidVerifyCtx,
+};
 use crate::plugin::{
     exch_stack, free_all_stack, pop_stack, push_stack, ExtraParameters, PluginRegistry, StackT,
     NSPIM_GUIUNLOAD, NSPIM_UNLOAD,
 };
-use crate::state::{ExecFlagsAndOsInfo, RuntimeCtlColors, RuntimeSection, StubState};
+use crate::state::{
+    compute_needed_vars, ActiveStateGuard, ExecFlagsAndOsInfo, RuntimeCtlColors, RuntimeSection,
+    StubState,
+};
 use crate::string_eval::get_nsis_string;
 use crate::tchar::{
-    format_nsis_int, myatoi, read_tstr_ptr, strtoiptr, tstr_len, validate_filename_str,
-    validpathspec, write_tstr, IS_UNICODE, TChar,
+    format_nsis_int, myatoi, read_tstr_ptr, strtoiptr, tstr_eq_ignore_case, tstr_len,
+    validate_filename_str, validpathspec, write_tstr, IS_UNICODE, TChar,
 };
+use crate::win32_util::{get_reg_key_and_sam, get_reg_root_key, KEY_FROMSCRIPT};
 
 // ============================================================================
 // 1. ABI Layout, Struct Sizes, and Field Offset Verification
@@ -118,9 +124,14 @@ fn win32_stack_push_pop_exch() {
     assert_eq!(pop_stack(&mut top), None);
     assert!(exch_stack(&mut top, 1).is_err());
 
+    // Exch 0 is a no-op when non-empty (must not UB on self-swap!) and Err when empty
+    assert!(exch_stack(&mut top, 0).is_err());
+
     push_stack(&mut top, "first");
     push_stack(&mut top, "second");
     push_stack(&mut top, "third");
+
+    assert!(exch_stack(&mut top, 0).is_ok());
 
     // Exch 1 swaps top ("third") with next ("second")
     assert!(exch_stack(&mut top, 1).is_ok());
@@ -146,7 +157,8 @@ fn plugin_abi_validate_filename_and_registry() {
     write_tstr(&mut buf, r"C:\My*App?\SubDir\   ");
     assert!(tstr_len(&buf) > 0);
     unsafe {
-        (state.extra_params.validate_filename)(buf.as_mut_ptr());
+        let ep = &*state.extra_params_ptr();
+        (ep.validate_filename)(buf.as_mut_ptr());
         let cleaned = read_tstr_ptr(buf.as_ptr());
         assert_eq!(cleaned, r"C:\MyApp\SubDir");
     }
@@ -313,7 +325,7 @@ fn string_and_var_and_shell_expansion() {
     }];
     state.set_var(INST_0 as usize, "World");
     state.set_instdir(r"C:\My*App\ ");
-    state.hwnd_parent = 0x1020usize as HWND;
+    state.set_hwnd_parent(0x1020usize as HWND);
 
     let expanded = get_nsis_string(&state, combined as i32);
     assert_eq!(expanded, "Hello World @ C:\\MyApp hwnd=4128 esc=\x03");
@@ -500,7 +512,7 @@ fn decompression_hooks_all_codecs_nonsolid_and_solid() {
         let (exe, offsets) =
             build_synthetic_installer(method, solid, 0, &entries, b"AUTHENTICODE_CERT_TAIL");
         let mut loaded = load_headers_from_source(
-            ImageSource::Memory(Cursor::new(exe)),
+            ImageSource::from_memory(exe),
             0,
             null_mut(),
             None,
@@ -519,14 +531,25 @@ fn decompression_hooks_all_codecs_nonsolid_and_solid() {
         assert_eq!(loaded.blocks.lang_tables.len(), 1);
         assert_eq!(loaded.blocks.ctl_colors.len(), 1);
 
+        let verify = SolidVerifyCtx::default();
         // Extract entry 0 by offset, then entry 1 via sequential `-1` cursor!
-        let got0 = loaded.datablock.read_entry_vec(offsets[0] as i32).unwrap();
+        let got0 = loaded
+            .datablock
+            .read_entry_vec(offsets[0] as i32, verify)
+            .unwrap();
         assert_eq!(got0, payload1);
-        let got1_seq = loaded.datablock.read_entry_vec(-1).unwrap();
+        let got1_seq = loaded.datablock.read_entry_vec(-1, verify).unwrap();
         assert_eq!(got1_seq, payload2);
         // Random-access re-read of entry 0
-        let got0_again = loaded.datablock.read_entry_vec(offsets[0] as i32).unwrap();
+        let got0_again = loaded
+            .datablock
+            .read_entry_vec(offsets[0] as i32, verify)
+            .unwrap();
         assert_eq!(got0_again, payload1);
+        // Stub PE prefix works in BOTH non-solid and solid modes via shared handle (H8)!
+        let prefix = loaded.datablock.read_stub_pe_prefix().unwrap();
+        assert_eq!(prefix.len(), 1024);
+        assert_eq!(&prefix[..2], b"MZ");
     }
 }
 
@@ -550,7 +573,7 @@ fn crc_mismatch_and_ncrc_override() {
 
     // Must fail CRC check by default
     assert!(load_headers_from_source(
-        ImageSource::Memory(Cursor::new(exe.clone())),
+        ImageSource::from_memory(exe.clone()),
         0,
         null_mut(),
         None,
@@ -560,7 +583,7 @@ fn crc_mismatch_and_ncrc_override() {
 
     // Must succeed when /NCRC is passed
     assert!(load_headers_from_source(
-        ImageSource::Memory(Cursor::new(exe)),
+        ImageSource::from_memory(exe),
         FH_FLAGS_NO_CRC,
         null_mut(),
         None,
@@ -574,7 +597,7 @@ fn crc_mismatch_and_ncrc_override() {
     let last_f = forced_exe.len() - 1;
     forced_exe[last_f] ^= 0xFF;
     assert!(load_headers_from_source(
-        ImageSource::Memory(Cursor::new(forced_exe)),
+        ImageSource::from_memory(forced_exe),
         FH_FLAGS_NO_CRC,
         null_mut(),
         None,
@@ -710,11 +733,11 @@ fn vm_arithmetic_strings_stack_flags_and_osinfo() {
         Entry::new(Opcode::Ret, [0; 6]),
     ];
 
-    assert_eq!(execute_code_segment(&mut state, 0, null_mut()), 0);
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
     assert_eq!(state.get_var(INST_0 as usize), "World");
     assert_eq!(state.get_var(INST_1 as usize), "5");
     assert_eq!(state.get_var(INST_R0 as usize), "10");
-    assert_eq!(state.exec_flags().exec_error, 1);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 1);
 
     // Verify GetFlag & IfFlag clears error flag
     state.entries = vec![
@@ -723,10 +746,10 @@ fn vm_arithmetic_strings_stack_flags_and_osinfo() {
         Entry::new(Opcode::StrLen, [INST_1 as i32, s_hello, 0, 0, 0, 0]), // jumped to (index 2 => target 3)
         Entry::new(Opcode::Ret, [0; 6]),
     ];
-    assert_eq!(execute_code_segment(&mut state, 0, null_mut()), 0);
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
     assert_eq!(state.get_var(INST_0 as usize), "1");
     assert_eq!(state.get_var(INST_1 as usize), "10");
-    assert_eq!(state.exec_flags().exec_error, 0);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 0);
 }
 
 #[test]
@@ -790,8 +813,8 @@ fn vm_filesystem_and_ini_and_fileio_roundtrip() {
         Entry::new(Opcode::Ret, [0; 6]),
     ];
 
-    assert_eq!(execute_code_segment(&mut state, 0, null_mut()), 0);
-    assert_eq!(state.exec_flags().exec_error, 0);
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 0);
     assert_eq!(state.get_var(INST_1 as usize), "Hello RSIS\r\n");
     assert_eq!(state.get_var(INST_R0 as usize), "Line2");
     assert_eq!(state.get_var(INST_0 as usize), "Welcome");
@@ -815,7 +838,299 @@ fn vm_filesystem_and_ini_and_fileio_roundtrip() {
     ];
     // Reset current directory so Windows allows removing sub_dir
     let _ = std::env::set_current_dir(dir.path());
-    assert_eq!(execute_code_segment(&mut state, 0, null_mut()), 0);
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
     assert!(!sub_dir.exists());
-    let _ = OPEN_EXISTING;
+}
+
+// ============================================================================
+// 7. Review A Regression Tests (C2, C3, C4, H1, H2, H6, H8, M1, M2, M3)
+// ============================================================================
+
+#[test]
+fn c2_reentrant_plugin_callbacks_and_cross_thread_access() {
+    static CB_CALLS: AtomicI32 = AtomicI32::new(0);
+    static REENTRANT_HMOD_2: usize = 0x5678;
+
+    unsafe extern "C" fn secondary_cb(_msg: i32) -> usize {
+        CB_CALLS.fetch_add(10, Ordering::SeqCst);
+        0
+    }
+
+    unsafe extern "C" fn reentrant_cb(_msg: i32) -> usize {
+        CB_CALLS.fetch_add(1, Ordering::SeqCst);
+        // Re-entrantly register another plugin callback AND invoke ExecuteCodeSegment!
+        crate::state::with_active_state(|s| {
+            let ep = &*s.extra_params_ptr();
+            let reg_res = (ep.register_plugin_callback)(REENTRANT_HMOD_2 as _, secondary_cb);
+            assert_eq!(reg_res, 0);
+            let exec_res = (ep.execute_code_segment)(0, null_mut());
+            assert_eq!(exec_res, 0);
+        });
+        0
+    }
+
+    let mut st = StringTable::new(IS_UNICODE);
+    let s_42 = st.add_tokens(&[NsisToken::Literal("42".into())]).unwrap() as i32;
+    let s_0 = st.add_tokens(&[NsisToken::Literal("0".into())]).unwrap() as i32;
+
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    state.strings_raw = st.into_bytes();
+    state.entries = vec![
+        Entry::new(Opcode::IntOp, [INST_0 as i32, s_42, s_0, 0, 0, 0]),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+
+    let state = state;
+    let _guard = ActiveStateGuard::install(&state);
+
+    let fake_hmod_1 = 0x1234usize as _;
+    assert_eq!(state.register_plugin_callback(fake_hmod_1, reentrant_cb), 0);
+
+    CB_CALLS.store(0, Ordering::SeqCst);
+    state.send_plugin_msg(NSPIM_GUIUNLOAD);
+    assert_eq!(CB_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(state.get_var(INST_0 as usize), "42");
+    // Secondary callback registered during iteration must now be active on next dispatch.
+    assert!(!state.can_unload_plugin(REENTRANT_HMOD_2 as _));
+
+    // Concurrent read/write across threads must be race-free and deadlock-free.
+    let worker = std::thread::spawn(|| {
+        crate::state::with_active_state(|s| {
+            s.set_hwnd_parent(0xCAFEusize as HWND);
+            s.set_var(INST_1 as usize, "from_worker");
+            let _ = execute_code_segment(s, 0, null_mut());
+        });
+    });
+    for _ in 0..50 {
+        let _ = state.hwnd_parent();
+        let _ = state.exec_flags_snapshot();
+        let _ = state.caption();
+    }
+    worker.join().unwrap();
+    assert_eq!(state.hwnd_parent(), 0xCAFEusize as HWND);
+    assert_eq!(state.get_var(INST_1 as usize), "from_worker");
+}
+
+#[test]
+fn c3_bg_gradient_without_ctlcolors_parses_cleanly() {
+    let mut header = CommonHeader::installer_default();
+    header.bg_color1 = 0x00FF_0000;
+    header.bg_color2 = 0x0000_0000;
+    header.bg_textcolor = 0x00FF_FFFF;
+
+    let hdr_prefix_len = if cfg!(target_pointer_width = "64") {
+        rsis::format::COMMON_HEADER_SIZE_64
+    } else {
+        rsis::format::COMMON_HEADER_SIZE
+    };
+    let mut raw = vec![0u8; hdr_prefix_len];
+
+    // All empty blocks point to current offset; NB_CTLCOLORS.num == 0 and shares offset with NB_BGFONT!
+    for kind in [
+        BlockKind::Pages,
+        BlockKind::Sections,
+        BlockKind::Entries,
+        BlockKind::Strings,
+        BlockKind::LangTables,
+        BlockKind::CtlColors,
+        BlockKind::BgFont,
+    ] {
+        header.blocks[kind.as_index()] = BlockHeader {
+            offset: raw.len() as u32,
+            num: 0,
+        };
+    }
+
+    let bg_font = BgFont {
+        height: 40,
+        weight: 700,
+        italic: 1,
+        face_name: "Times New Roman".into(),
+        ..BgFont::default()
+    };
+    raw.extend_from_slice(&bg_font.to_le_bytes(IS_UNICODE));
+
+    if cfg!(target_pointer_width = "64") {
+        raw[..hdr_prefix_len].copy_from_slice(&header.to_le_bytes_64());
+    } else {
+        raw[..hdr_prefix_len].copy_from_slice(&header.to_le_bytes());
+    }
+
+    let parsed = parse_header_blocks(&raw).expect("BGGradient without SetCtlColors must parse");
+    assert!(parsed.ctl_colors.is_empty());
+    let got_font = parsed.bg_font.expect("expected BgFont");
+    assert_eq!(got_font.height, 40);
+    assert_eq!(got_font.face_name, "Times New Roman");
+}
+
+#[cfg(all(feature = "bzip2", any(feature = "solid", feature = "all-codecs")))]
+#[test]
+fn c4_large_block_solid_bzip2_no_probe_truncation() {
+    // Generate 160 KiB of pseudo-random incompressible data so the first solid BZip2 block
+    // exceeds the old `2*hdr + 64 KiB` probe truncation limit!
+    let mut big_payload = vec![0u8; 160 * 1024];
+    let mut x: u32 = 0x1234_5678;
+    for b in &mut big_payload {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *b = (x & 0xFF) as u8;
+    }
+    let second = b"tail entry after large solid bzip2 block";
+    let entries: [&[u8]; 2] = [&big_payload, second];
+
+    let (exe, offsets) = build_synthetic_installer(CompressionMethod::Bzip2, true, 0, &entries, &[]);
+    let mut loaded =
+        load_headers_from_source(ImageSource::from_memory(exe), 0, null_mut(), None, true)
+            .expect("large-block solid bzip2 must load without probe truncation");
+
+    assert!(loaded.datablock.is_solid());
+    assert_eq!(
+        loaded.datablock.compression_method(),
+        Some(CompressionMethod::Bzip2)
+    );
+    let verify = SolidVerifyCtx::default();
+    assert_eq!(
+        loaded
+            .datablock
+            .read_entry_vec(offsets[0] as i32, verify)
+            .unwrap(),
+        big_payload
+    );
+    assert_eq!(
+        loaded
+            .datablock
+            .read_entry_vec(offsets[1] as i32, verify)
+            .unwrap(),
+        second
+    );
+}
+
+#[test]
+fn h6_compute_needed_vars_no_overallocation_on_set() {
+    let entries = vec![
+        // SectionSet SET (p[2] < 0): p[1] = 16000 is a string-table offset, NOT a variable!
+        Entry::new(Opcode::SectionSet, [0, 16000, -2, 0, 0, 0]),
+        // InstTypeSet SET (p[2] != 0): p[1] = 16000 is a string-table offset, NOT a variable!
+        Entry::new(Opcode::InstTypeSet, [0, 16000, 1, 0, 0, 0]),
+    ];
+    assert_eq!(compute_needed_vars(&[], &entries, &[]), 256);
+
+    // GET variants (SectionSet p[2] >= 0, InstTypeSet p[2] == 0) MUST observe p[1].
+    let get_entries = vec![
+        Entry::new(Opcode::SectionSet, [0, 300, 2, 0, 0, 0]),
+        Entry::new(Opcode::InstTypeSet, [0, 310, 0, 0, 0, 0]),
+    ];
+    assert_eq!(compute_needed_vars(&[], &get_entries, &[]), 311);
+}
+
+#[test]
+fn h8_icon_patch_checked_overflow_safe() {
+    let mut stub = vec![0xAAu8; 32];
+    let mut patch = Vec::new();
+    // Malicious patch with `offset + size` overflowing 32-bit usize
+    patch.extend_from_slice(&8u32.to_le_bytes());
+    patch.extend_from_slice(&(u32::MAX - 4).to_le_bytes());
+    patch.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    patch.extend_from_slice(&0u32.to_le_bytes());
+    apply_uninstaller_icon_patches(&mut stub, &patch);
+    assert!(stub.iter().all(|&b| b == 0xAA));
+}
+
+#[cfg(all(feature = "zlib", any(feature = "solid", feature = "all-codecs")))]
+#[test]
+fn h8_write_uninstaller_solid_uses_shared_handle_and_fails_on_bad_unicon() {
+    let mut patch = Vec::new();
+    patch.extend_from_slice(&4u32.to_le_bytes());
+    patch.extend_from_slice(&16u32.to_le_bytes());
+    patch.extend_from_slice(b"ICON");
+    patch.extend_from_slice(&0u32.to_le_bytes());
+
+    let uninst_tail = b"UNINST_DATA_PAYLOAD";
+    let entries: [&[u8]; 2] = [&patch, uninst_tail];
+    let (exe, offsets) = build_synthetic_installer(CompressionMethod::Zlib, true, 0, &entries, &[]);
+    let loaded =
+        load_headers_from_source(ImageSource::from_memory(exe), 0, null_mut(), None, true)
+            .expect("load solid installer");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ok_path = dir.path().join("uninstall_ok.exe");
+    let bad_path = dir.path().join("uninstall_bad.exe");
+
+    let mut st = StringTable::new(IS_UNICODE);
+    let s_ok = st
+        .add_tokens(&[NsisToken::Literal(ok_path.to_string_lossy().into_owned())])
+        .unwrap() as i32;
+    let s_bad = st
+        .add_tokens(&[NsisToken::Literal(bad_path.to_string_lossy().into_owned())])
+        .unwrap() as i32;
+
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    // Deliberately leave $EXEPATH empty so any `File::open(exe_path)` fallback would fail!
+    state.apply_parsed_headers(loaded.first_header, loaded.blocks, loaded.datablock);
+    state.strings_raw = st.into_bytes();
+    state.entries = vec![
+        Entry::new(
+            Opcode::WriteUninstaller,
+            [s_ok, offsets[0] as i32, patch.len() as i32, s_ok, 0, 0],
+        ),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 0);
+    let written = std::fs::read(&ok_path).expect("uninstaller written");
+    assert_eq!(written.len(), 1024 + uninst_tail.len());
+    assert_eq!(&written[0..2], b"MZ");
+    assert_eq!(&written[16..20], b"ICON");
+    assert_eq!(&written[1024..], uninst_tail);
+
+    // Corrupt/out-of-bounds unicon_data offset MUST fail and delete partial file!
+    state.entries = vec![
+        Entry::new(
+            Opcode::WriteUninstaller,
+            [s_bad, 0x0100_0000, patch.len() as i32, s_bad, 0, 0],
+        ),
+        Entry::new(Opcode::Ret, [0; 6]),
+    ];
+    assert_eq!(execute_code_segment(&state, 0, null_mut()), 0);
+    assert_eq!(state.exec_flags_snapshot().exec_error, 1);
+    assert!(!bad_path.exists());
+}
+
+#[test]
+fn m1_lstrcmpi_and_m2_hkey_sign_extension_and_m3_string_truncation() {
+    // M1: Win32 lstrcmpi case-insensitive comparison
+    assert!(tstr_eq_ignore_case("HelloWorld", "hElLoWoRlD"));
+    assert!(!tstr_eq_ignore_case("Hello", "World"));
+
+    // M2: Predefined HKEY sign-extension on 32-bit and 64-bit
+    let hklm_i32 = 0x8000_0002u32 as i32;
+    let hkcu_i32 = 0x8000_0001u32 as i32;
+    assert_eq!(get_reg_root_key(hklm_i32, 0), HKEY_LOCAL_MACHINE);
+    assert_eq!(get_reg_root_key(hkcu_i32, 0), HKEY_CURRENT_USER);
+    assert_eq!(get_reg_root_key(0, 1), HKEY_LOCAL_MACHINE);
+
+    // Forced view bit masked off cleanly while preserving sign-extended HKEY_LOCAL_MACHINE
+    let hklm_64_i32 = (0x8000_0002u32 | REGROOTVIEW64) as i32;
+    let root_with_view = get_reg_root_key(hklm_64_i32, 0);
+    let osi = OsInfo {
+        wv_maj: 10,
+        wv_prod: 0x81, // WoW64 flag set on 32-bit so alt reg view is supported
+        ..OsInfo::default()
+    };
+    let (cleaned_key, _) =
+        get_reg_key_and_sam(&osi, 0, root_with_view, KEY_FROMSCRIPT).expect("valid HKEY");
+    assert_eq!(cleaned_key, HKEY_LOCAL_MACHINE);
+
+    // M3: O(N) truncation at NSIS_MAX_STRLEN - 1 TChar units
+    let long_literal = "A".repeat(NSIS_MAX_STRLEN + 500);
+    let mut st = StringTable::new(IS_UNICODE);
+    let off = st
+        .add_tokens(&[NsisToken::Literal(long_literal)])
+        .unwrap() as i32;
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    state.strings_raw = st.into_bytes();
+    let expanded = get_nsis_string(&state, off);
+    assert_eq!(expanded.len(), NSIS_MAX_STRLEN - 1);
 }

@@ -6,6 +6,7 @@
 //! `NSIS_MAX_STRLEN = 1024`, `NSIS_MAX_INST_TYPES = 32`, `NSIS_DEFAULT_LANG = 1033`).
 
 pub mod crc32;
+mod cursor;
 pub mod error;
 pub mod exec_flags;
 pub mod header;
@@ -13,6 +14,7 @@ pub mod lang;
 pub mod opcode;
 pub mod overlay;
 pub mod page;
+pub mod parsed;
 pub mod section;
 pub mod strings;
 pub mod ui;
@@ -72,6 +74,7 @@ pub use self::page::{
     PF_LICENSE_SELECTED, PF_LICENSE_STREAM, PF_NEXT_ENABLE, PF_NO_NEXT_FOCUS, PF_PAGE_EX,
     PWP_COMPLETED, PWP_CUSTOM, PWP_DIR, PWP_INSTFILES, PWP_LICENSE, PWP_SELCOM, PWP_UNINST,
 };
+pub use self::parsed::ParsedHeaderBlocks;
 pub use self::section::{
     Section, SECTION_HEADER_SIZE, SECTION_SIZE_ANSI, SECTION_SIZE_UNICODE, SF_BOLD, SF_EXPAND,
     SF_NAMECHG, SF_PSELECTED, SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED, SF_TOGGLED,

@@ -1,5 +1,3 @@
-use encoding_rs::Encoding;
-
 use crate::pe::error::{PeError, Result};
 
 /// Align `value` upward to the next multiple of `alignment`.
@@ -423,41 +421,4 @@ pub fn encode_utf16le_nul(s: &str) -> Vec<u8> {
     }
     out.extend_from_slice(&0u16.to_le_bytes());
     out
-}
-
-/// Maps a Windows ANSI/OEM/UTF codepage number to an `encoding_rs::Encoding`.
-pub fn encoding_for_windows_codepage(codepage: u32) -> &'static Encoding {
-    match codepage {
-        65001 => encoding_rs::UTF_8,
-        1250 => encoding_rs::WINDOWS_1250,
-        1251 => encoding_rs::WINDOWS_1251,
-        1252 | 0 => encoding_rs::WINDOWS_1252,
-        1253 => encoding_rs::WINDOWS_1253,
-        1254 => encoding_rs::WINDOWS_1254,
-        1255 => encoding_rs::WINDOWS_1255,
-        1256 => encoding_rs::WINDOWS_1256,
-        1257 => encoding_rs::WINDOWS_1257,
-        1258 => encoding_rs::WINDOWS_1258,
-        874 => encoding_rs::WINDOWS_874,
-        932 => encoding_rs::SHIFT_JIS,
-        936 => encoding_rs::GBK,
-        949 => encoding_rs::EUC_KR,
-        950 => encoding_rs::BIG5,
-        866 => encoding_rs::IBM866,
-        _ => encoding_rs::WINDOWS_1252,
-    }
-}
-
-/// Decodes a byte slice encoded in the given Windows codepage (e.g. `1252`, `932`, `65001`).
-pub fn decode_windows_codepage(bytes: &[u8], codepage: u32) -> String {
-    let enc = encoding_for_windows_codepage(codepage);
-    let (decoded, _, _) = enc.decode(bytes);
-    decoded.into_owned()
-}
-
-/// Encodes a string into bytes using the given Windows codepage (e.g. `1252`, `932`, `65001`).
-pub fn encode_windows_codepage(text: &str, codepage: u32) -> Vec<u8> {
-    let enc = encoding_for_windows_codepage(codepage);
-    let (encoded, _, _) = enc.encode(text);
-    encoded.into_owned()
 }

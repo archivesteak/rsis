@@ -6,6 +6,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use super::cursor::{CursorReader, CursorWriter};
 use super::error::FormatError;
 
 /// Maximum NSIS runtime string length in characters (`NSIS_MAX_STRLEN`, default 1024).
@@ -128,13 +129,12 @@ impl FirstHeader {
     /// Serializes `FirstHeader` into 28 little-endian bytes.
     pub fn to_le_bytes(&self) -> [u8; FIRST_HEADER_SIZE] {
         let mut out = [0u8; FIRST_HEADER_SIZE];
-        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
-        out[4..8].copy_from_slice(&self.siginfo[0].to_le_bytes());
-        out[8..12].copy_from_slice(&self.siginfo[1].to_le_bytes());
-        out[12..16].copy_from_slice(&self.siginfo[2].to_le_bytes());
-        out[16..20].copy_from_slice(&self.siginfo[3].to_le_bytes());
-        out[20..24].copy_from_slice(&self.length_of_header.to_le_bytes());
-        out[24..28].copy_from_slice(&self.length_of_all_following_data.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.flags);
+        w.write_u32_slice(&self.siginfo);
+        w.write_u32(self.length_of_header);
+        w.write_u32(self.length_of_all_following_data);
+        debug_assert_eq!(w.position(), FIRST_HEADER_SIZE);
         out
     }
 
@@ -143,20 +143,12 @@ impl FirstHeader {
     /// Note: this performs raw deserialization; call [`FirstHeader::validate`] or
     /// [`FirstHeader::is_valid`] to verify the signature and flags.
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < FIRST_HEADER_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: FIRST_HEADER_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let read_u32 = |off: usize| -> u32 {
-            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-        };
+        let mut r = CursorReader::new(bytes, FIRST_HEADER_SIZE)?;
         Ok(Self {
-            flags: read_u32(0),
-            siginfo: [read_u32(4), read_u32(8), read_u32(12), read_u32(16)],
-            length_of_header: read_u32(20),
-            length_of_all_following_data: read_u32(24),
+            flags: r.read_u32(),
+            siginfo: r.read_u32_array::<4>(),
+            length_of_header: r.read_u32(),
+            length_of_all_following_data: r.read_u32(),
         })
     }
 }
@@ -229,51 +221,63 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
+    #[inline]
+    fn write_to(&self, w: &mut CursorWriter<'_>) {
+        w.write_u32(self.offset);
+        w.write_u32(self.num);
+    }
+
+    #[inline]
+    fn read_from(r: &mut CursorReader<'_>) -> Self {
+        Self {
+            offset: r.read_u32(),
+            num: r.read_u32(),
+        }
+    }
+
+    #[inline]
+    fn write_to_64(&self, w: &mut CursorWriter<'_>) {
+        w.write_u64(self.offset as u64);
+        w.write_u32(self.num);
+    }
+
+    #[inline]
+    fn read_from_64(r: &mut CursorReader<'_>) -> Result<Self, FormatError> {
+        let offset64 = r.read_u64();
+        let offset = u32::try_from(offset64).map_err(|_| FormatError::OffsetOverflow(offset64))?;
+        let num = r.read_u32();
+        Ok(Self { offset, num })
+    }
+
     /// Serializes `BlockHeader` for 32-bit targets (8 bytes: `u32` offset + `u32` num).
     pub fn to_le_bytes(&self) -> [u8; BLOCK_HEADER_SIZE] {
         let mut out = [0u8; BLOCK_HEADER_SIZE];
-        out[0..4].copy_from_slice(&self.offset.to_le_bytes());
-        out[4..8].copy_from_slice(&self.num.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        self.write_to(&mut w);
+        debug_assert_eq!(w.position(), BLOCK_HEADER_SIZE);
         out
     }
 
     /// Deserializes `BlockHeader` for 32-bit targets (8 bytes).
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < BLOCK_HEADER_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: BLOCK_HEADER_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        Ok(Self {
-            offset: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            num: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        })
+        let mut r = CursorReader::new(bytes, BLOCK_HEADER_SIZE)?;
+        Ok(Self::read_from(&mut r))
     }
 
     /// Serializes `BlockHeader` for 64-bit targets (12 bytes: `u64` offset + `u32` num),
     /// matching `block_header_writer::write` in `Source/fileform.cpp`.
     pub fn to_le_bytes_64(&self) -> [u8; BLOCK_HEADER_SIZE_64] {
         let mut out = [0u8; BLOCK_HEADER_SIZE_64];
-        out[0..8].copy_from_slice(&(self.offset as u64).to_le_bytes());
-        out[8..12].copy_from_slice(&self.num.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        self.write_to_64(&mut w);
+        debug_assert_eq!(w.position(), BLOCK_HEADER_SIZE_64);
         out
     }
 
     /// Deserializes `BlockHeader` for 64-bit targets (12 bytes).
     pub fn from_le_bytes_64(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < BLOCK_HEADER_SIZE_64 {
-            return Err(FormatError::BufferTooShort {
-                expected: BLOCK_HEADER_SIZE_64,
-                actual: bytes.len(),
-            });
-        }
-        let offset64 = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let offset = u32::try_from(offset64).map_err(|_| FormatError::OffsetOverflow(offset64))?;
-        let num = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        Ok(Self { offset, num })
+        let mut r = CursorReader::new(bytes, BLOCK_HEADER_SIZE_64)?;
+        Self::read_from_64(&mut r)
     }
 }
 
@@ -529,158 +533,120 @@ impl CommonHeader {
         }
     }
 
-    fn write_tail(&self, out: &mut [u8]) {
-        let mut off = 0usize;
-        let mut put4 = |bytes: [u8; 4]| {
-            out[off..off + 4].copy_from_slice(&bytes);
-            off += 4;
-        };
+    fn write_tail(&self, w: &mut CursorWriter<'_>) {
+        w.write_u32(self.install_reg_rootkey);
+        w.write_i32(self.install_reg_key_ptr);
+        w.write_i32(self.install_reg_value_ptr);
 
-        put4(self.install_reg_rootkey.to_le_bytes());
-        put4(self.install_reg_key_ptr.to_le_bytes());
-        put4(self.install_reg_value_ptr.to_le_bytes());
+        w.write_i32(self.bg_color1);
+        w.write_i32(self.bg_color2);
+        w.write_i32(self.bg_textcolor);
 
-        put4(self.bg_color1.to_le_bytes());
-        put4(self.bg_color2.to_le_bytes());
-        put4(self.bg_textcolor.to_le_bytes());
+        w.write_u32(self.lb_bg);
+        w.write_u32(self.lb_fg);
 
-        put4(self.lb_bg.to_le_bytes());
-        put4(self.lb_fg.to_le_bytes());
+        w.write_u32(self.langtable_size);
+        w.write_i32(self.license_bg);
 
-        put4(self.langtable_size.to_le_bytes());
-        put4(self.license_bg.to_le_bytes());
+        w.write_i32(self.code_on_init);
+        w.write_i32(self.code_on_inst_success);
+        w.write_i32(self.code_on_inst_failed);
+        w.write_i32(self.code_on_user_abort);
+        w.write_i32(self.code_on_gui_init);
+        w.write_i32(self.code_on_gui_end);
+        w.write_i32(self.code_on_mouse_over_section);
+        w.write_i32(self.code_on_verify_inst_dir);
+        w.write_i32(self.code_on_sel_change);
+        w.write_i32(self.code_on_reboot_failed);
 
-        put4(self.code_on_init.to_le_bytes());
-        put4(self.code_on_inst_success.to_le_bytes());
-        put4(self.code_on_inst_failed.to_le_bytes());
-        put4(self.code_on_user_abort.to_le_bytes());
-        put4(self.code_on_gui_init.to_le_bytes());
-        put4(self.code_on_gui_end.to_le_bytes());
-        put4(self.code_on_mouse_over_section.to_le_bytes());
-        put4(self.code_on_verify_inst_dir.to_le_bytes());
-        put4(self.code_on_sel_change.to_le_bytes());
-        put4(self.code_on_reboot_failed.to_le_bytes());
+        w.write_i32_slice(&self.install_types);
 
-        for t in self.install_types {
-            put4(t.to_le_bytes());
-        }
+        w.write_i32(self.install_directory_ptr);
+        w.write_i32(self.install_directory_auto_append);
 
-        put4(self.install_directory_ptr.to_le_bytes());
-        put4(self.install_directory_auto_append.to_le_bytes());
-
-        put4(self.str_uninstchild.to_le_bytes());
-        put4(self.str_uninstcmd.to_le_bytes());
-        put4(self.str_wininit.to_le_bytes());
-
-        debug_assert_eq!(off, 232);
+        w.write_i32(self.str_uninstchild);
+        w.write_i32(self.str_uninstcmd);
+        w.write_i32(self.str_wininit);
     }
 
-    fn read_tail(flags: u32, blocks: [BlockHeader; BLOCKS_NUM], tail: &[u8]) -> Self {
-        let read_u32 = |idx: usize| -> u32 {
-            let off = idx * 4;
-            u32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]])
-        };
-        let read_i32 = |idx: usize| -> i32 {
-            let off = idx * 4;
-            i32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]])
-        };
-
-        let mut install_types = [0i32; INSTALL_TYPES_LEN];
-        for (i, slot) in install_types.iter_mut().enumerate() {
-            *slot = read_i32(20 + i);
-        }
-
+    fn read_tail(flags: u32, blocks: [BlockHeader; BLOCKS_NUM], r: &mut CursorReader<'_>) -> Self {
         Self {
             flags,
             blocks,
-            install_reg_rootkey: read_u32(0),
-            install_reg_key_ptr: read_i32(1),
-            install_reg_value_ptr: read_i32(2),
-            bg_color1: read_i32(3),
-            bg_color2: read_i32(4),
-            bg_textcolor: read_i32(5),
-            lb_bg: read_u32(6),
-            lb_fg: read_u32(7),
-            langtable_size: read_u32(8),
-            license_bg: read_i32(9),
-            code_on_init: read_i32(10),
-            code_on_inst_success: read_i32(11),
-            code_on_inst_failed: read_i32(12),
-            code_on_user_abort: read_i32(13),
-            code_on_gui_init: read_i32(14),
-            code_on_gui_end: read_i32(15),
-            code_on_mouse_over_section: read_i32(16),
-            code_on_verify_inst_dir: read_i32(17),
-            code_on_sel_change: read_i32(18),
-            code_on_reboot_failed: read_i32(19),
-            install_types,
-            install_directory_ptr: read_i32(53),
-            install_directory_auto_append: read_i32(54),
-            str_uninstchild: read_i32(55),
-            str_uninstcmd: read_i32(56),
-            str_wininit: read_i32(57),
+            install_reg_rootkey: r.read_u32(),
+            install_reg_key_ptr: r.read_i32(),
+            install_reg_value_ptr: r.read_i32(),
+            bg_color1: r.read_i32(),
+            bg_color2: r.read_i32(),
+            bg_textcolor: r.read_i32(),
+            lb_bg: r.read_u32(),
+            lb_fg: r.read_u32(),
+            langtable_size: r.read_u32(),
+            license_bg: r.read_i32(),
+            code_on_init: r.read_i32(),
+            code_on_inst_success: r.read_i32(),
+            code_on_inst_failed: r.read_i32(),
+            code_on_user_abort: r.read_i32(),
+            code_on_gui_init: r.read_i32(),
+            code_on_gui_end: r.read_i32(),
+            code_on_mouse_over_section: r.read_i32(),
+            code_on_verify_inst_dir: r.read_i32(),
+            code_on_sel_change: r.read_i32(),
+            code_on_reboot_failed: r.read_i32(),
+            install_types: r.read_i32_array::<INSTALL_TYPES_LEN>(),
+            install_directory_ptr: r.read_i32(),
+            install_directory_auto_append: r.read_i32(),
+            str_uninstchild: r.read_i32(),
+            str_uninstcmd: r.read_i32(),
+            str_wininit: r.read_i32(),
         }
     }
 
     /// Serializes `CommonHeader` for 32-bit targets (exact 300 bytes) matching `header_writer::write`.
     pub fn to_le_bytes(&self) -> [u8; COMMON_HEADER_SIZE] {
         let mut out = [0u8; COMMON_HEADER_SIZE];
-        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
-        for (i, blk) in self.blocks.iter().enumerate() {
-            let off = 4 + i * BLOCK_HEADER_SIZE;
-            out[off..off + BLOCK_HEADER_SIZE].copy_from_slice(&blk.to_le_bytes());
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.flags);
+        for blk in &self.blocks {
+            blk.write_to(&mut w);
         }
-        self.write_tail(&mut out[68..]);
+        self.write_tail(&mut w);
+        debug_assert_eq!(w.position(), COMMON_HEADER_SIZE);
         out
     }
 
     /// Deserializes `CommonHeader` from at least 300 little-endian bytes (32-bit target).
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < COMMON_HEADER_SIZE {
-            return Err(FormatError::BufferTooShort {
-                expected: COMMON_HEADER_SIZE,
-                actual: bytes.len(),
-            });
-        }
-        let flags = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut r = CursorReader::new(bytes, COMMON_HEADER_SIZE)?;
+        let flags = r.read_u32();
         let mut blocks = [BlockHeader::default(); BLOCKS_NUM];
-        for (i, slot) in blocks.iter_mut().enumerate() {
-            let off = 4 + i * BLOCK_HEADER_SIZE;
-            *slot = BlockHeader::from_le_bytes(&bytes[off..off + BLOCK_HEADER_SIZE])?;
+        for slot in &mut blocks {
+            *slot = BlockHeader::read_from(&mut r);
         }
-        Ok(Self::read_tail(flags, blocks, &bytes[68..COMMON_HEADER_SIZE]))
+        Ok(Self::read_tail(flags, blocks, &mut r))
     }
 
     /// Serializes `CommonHeader` for 64-bit targets (exact 332 bytes).
     pub fn to_le_bytes_64(&self) -> [u8; COMMON_HEADER_SIZE_64] {
         let mut out = [0u8; COMMON_HEADER_SIZE_64];
-        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
-        for (i, blk) in self.blocks.iter().enumerate() {
-            let off = 4 + i * BLOCK_HEADER_SIZE_64;
-            out[off..off + BLOCK_HEADER_SIZE_64].copy_from_slice(&blk.to_le_bytes_64());
+        let mut w = CursorWriter::new(&mut out);
+        w.write_u32(self.flags);
+        for blk in &self.blocks {
+            blk.write_to_64(&mut w);
         }
-        self.write_tail(&mut out[100..]);
+        self.write_tail(&mut w);
+        debug_assert_eq!(w.position(), COMMON_HEADER_SIZE_64);
         out
     }
 
     /// Deserializes `CommonHeader` from at least 332 little-endian bytes (64-bit target).
     pub fn from_le_bytes_64(bytes: &[u8]) -> Result<Self, FormatError> {
-        if bytes.len() < COMMON_HEADER_SIZE_64 {
-            return Err(FormatError::BufferTooShort {
-                expected: COMMON_HEADER_SIZE_64,
-                actual: bytes.len(),
-            });
-        }
-        let flags = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut r = CursorReader::new(bytes, COMMON_HEADER_SIZE_64)?;
+        let flags = r.read_u32();
         let mut blocks = [BlockHeader::default(); BLOCKS_NUM];
-        for (i, slot) in blocks.iter_mut().enumerate() {
-            let off = 4 + i * BLOCK_HEADER_SIZE_64;
-            *slot = BlockHeader::from_le_bytes_64(&bytes[off..off + BLOCK_HEADER_SIZE_64])?;
+        for slot in &mut blocks {
+            *slot = BlockHeader::read_from_64(&mut r)?;
         }
-        Ok(Self::read_tail(
-            flags,
-            blocks,
-            &bytes[100..COMMON_HEADER_SIZE_64],
-        ))
+        Ok(Self::read_tail(flags, blocks, &mut r))
     }
 }

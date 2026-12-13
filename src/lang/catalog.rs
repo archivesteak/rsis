@@ -1,16 +1,19 @@
 //! `LanguageCatalog`, user `LangString` / `LicenseLangString` storage, `$(...)` reference
 //! resolution, and NSIS `NB_LANGTABLES`-compatible slot allocation and binary packing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::lang::error::{LangError, LangWarning};
-use crate::lang::nlf_id::{NlfStringId, TableMode};
+use crate::lang::nlf_id::{BuiltinStringId, TableMode};
 use crate::lang::source::LanguageSource;
+use crate::lang::spec::{encoding_for_codepage, is_unicode_codepage};
 use crate::lang::{
-    DEFAULT_BRANDING_VERSION, LANGTABLE_HEADER_BYTES, LanguageSpec, MAX_LANG_STRINGS,
-    NSIS_DEFAULT_LANG,
+    LanguageSpec, DEFAULT_ASCII_CODEPAGE, DEFAULT_BRANDING_VERSION, LANGTABLE_HEADER_BYTES,
+    MAX_LANG_STRINGS, NSIS_DEFAULT_LANG,
 };
 
 fn default_true() -> bool {
@@ -19,6 +22,23 @@ fn default_true() -> bool {
 
 fn default_last_used_lang() -> u16 {
     NSIS_DEFAULT_LANG
+}
+
+/// Policy controlling how untranslated user `LangString` / `LicenseLangString` slots are
+/// resolved for a language that has no explicit translation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MissingTranslationPolicy {
+    /// Leave untranslated user `LangString` slots empty (`""`), matching NSIS `lang.cpp:586-596`
+    /// while still emitting [`LangWarning::MissingTranslation`].
+    Empty,
+    /// Fall back to English (`1033`), then the first registered language with a translation,
+    /// while emitting [`LangWarning::MissingTranslation`] with `fallback_lang_id`.
+    #[default]
+    FallbackToDefault,
+}
+
+fn is_default_missing_policy(policy: &MissingTranslationPolicy) -> bool {
+    *policy == MissingTranslationPolicy::FallbackToDefault
 }
 
 /// Global font override corresponding to NSIS `SetFont` (`build_font` / `build_font_size`).
@@ -63,6 +83,18 @@ pub struct ResolvedString {
     pub warning: Option<LangWarning>,
 }
 
+impl ResolvedString {
+    /// Construct a directly resolved string with no fallback and no warning.
+    pub fn direct(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            used_fallback: false,
+            fallback_lang_id: None,
+            warning: None,
+        }
+    }
+}
+
 /// Result of recursively expanding `$(Name)` / `$(^Internal)` references inside a string template.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandedString {
@@ -79,8 +111,8 @@ pub struct LangSlotInfo {
     pub nsis_ref: i32,
     /// Canonical name (e.g., `"^Branding"`, `"^SetupCaption"`, or `"WelcomeMsg"`).
     pub name: String,
-    /// If this slot is a built-in NLF string, its `NlfStringId`.
-    pub builtin_id: Option<NlfStringId>,
+    /// If this slot is a built-in string, its `BuiltinStringId`.
+    pub builtin_id: Option<BuiltinStringId>,
     /// Whether NSIS variable/`$(...)` preprocessing applies to this slot.
     pub process: bool,
     /// Whether this slot carries license data (`LicenseLangString` or `^LicenseData`).
@@ -110,6 +142,24 @@ impl ResolvedLangTable {
     }
 }
 
+/// Lazy O(1) lowercase-name lookup cache for [`ResolvedLangTables::slot_index`].
+#[derive(Debug, Default)]
+struct SlotIndexCache(OnceLock<HashMap<String, usize>>);
+
+impl Clone for SlotIndexCache {
+    fn clone(&self) -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl PartialEq for SlotIndexCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SlotIndexCache {}
+
 /// Complete resolved set of language tables for Installer or Uninstaller mode,
 /// compatible with NSIS `NB_LANGTABLES` binary packing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +172,8 @@ pub struct ResolvedLangTables {
     pub tables: Vec<ResolvedLangTable>,
     /// Non-fatal warnings emitted during resolution (missing translations, undefined references).
     pub warnings: Vec<LangWarning>,
+    #[serde(skip)]
+    slot_index_cache: SlotIndexCache,
 }
 
 impl ResolvedLangTables {
@@ -139,12 +191,23 @@ impl ResolvedLangTables {
         LANGTABLE_HEADER_BYTES + self.slots.len() * std::mem::size_of::<i32>()
     }
 
-    /// Look up the zero-based slot index for a LangString or built-in `^Internal` name (case-insensitive).
+    /// O(1) case-insensitive lookup of the zero-based slot index for a LangString or built-in `^Internal` name.
     pub fn slot_index(&self, name: &str) -> Option<usize> {
-        self.slots
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-            .map(|s| s.slot)
+        let map = self.slot_index_cache.0.get_or_init(|| {
+            let mut m = HashMap::with_capacity(self.slots.len());
+            for s in &self.slots {
+                m.entry(s.name.to_ascii_lowercase()).or_insert(s.slot);
+            }
+            m
+        });
+        if map.len() == self.slots.len() {
+            map.get(&name.to_ascii_lowercase()).copied()
+        } else {
+            self.slots
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name))
+                .map(|s| s.slot)
+        }
     }
 
     /// Look up the negative NSIS reference (`-(slot + 1)`) for a name (case-insensitive).
@@ -152,8 +215,8 @@ impl ResolvedLangTables {
         self.slot_index(name).map(|slot| -(slot as i32) - 1)
     }
 
-    /// Look up the zero-based slot index for a built-in `NlfStringId`, if allocated.
-    pub fn builtin_slot(&self, id: NlfStringId) -> Option<usize> {
+    /// Look up the zero-based slot index for a built-in `BuiltinStringId`, if allocated.
+    pub fn builtin_slot(&self, id: BuiltinStringId) -> Option<usize> {
         self.slots
             .iter()
             .find(|s| s.builtin_id == Some(id))
@@ -176,14 +239,22 @@ impl ResolvedLangTables {
 
     /// Pack all language tables into the exact binary format of NSIS `NB_LANGTABLES`.
     ///
-    /// `encode_string` receives `(table, slot_info, raw_string)` and must return the string offset
-    /// (`i32`) in `NB_STRINGS` (or `0` for empty string / negative alias ref).
+    /// `encode_string` receives `(table, slot_info, raw_string)` and returns the string offset
+    /// (`i32`) in `NB_STRINGS` (`0` for empty, positive offset, or negative direct-alias ref
+    /// `-(target_slot + 1)`).
+    ///
+    /// Runs a second pass per language table mirroring `ref/nsis/Source/lang.cpp:620-654` to
+    /// dereference any negative alias references (e.g. `^NameDA -> "$(^Name)"` or chained user
+    /// `LangString` aliases) with cycle and bounds protection so `NB_LANGTABLES` never contains
+    /// raw negative integers.
     pub fn pack_nb_langtables<F>(&self, mut encode_string: F) -> Vec<u8>
     where
         F: FnMut(&ResolvedLangTable, &LangSlotInfo, &str) -> i32,
     {
         let table_size = self.langtable_size_bytes();
+        let slot_count = self.slots.len();
         let mut out = Vec::with_capacity(self.tables.len() * table_size);
+        let mut offsets = Vec::with_capacity(slot_count);
 
         for table in self.tables_in_nsis_binary_order() {
             out.extend_from_slice(&table.lang_id.to_le_bytes());
@@ -191,13 +262,51 @@ impl ResolvedLangTables {
             let rtl_flag: i32 = if table.rtl { 1 } else { 0 };
             out.extend_from_slice(&rtl_flag.to_le_bytes());
 
+            // Pass 1: encode each slot's string offset (or negative alias ref).
+            offsets.clear();
             for slot_info in &self.slots {
                 let text = table
                     .strings
                     .get(slot_info.slot)
                     .map(String::as_str)
                     .unwrap_or("");
-                let offset = encode_string(table, slot_info, text);
+                offsets.push(encode_string(table, slot_info, text));
+            }
+
+            // Pass 2: dereference negative LangString alias chains with cycle & bounds protection.
+            for slot_idx in 0..slot_count {
+                let mut val = offsets[slot_idx];
+                if val < 0 {
+                    let mut steps = 0usize;
+                    while val < 0 {
+                        if steps >= slot_count {
+                            val = 0;
+                            break;
+                        }
+                        let Some(target) = val
+                            .checked_neg()
+                            .and_then(|n| n.checked_sub(1))
+                            .and_then(|n| usize::try_from(n).ok())
+                        else {
+                            val = 0;
+                            break;
+                        };
+                        if target == slot_idx {
+                            val = 0;
+                            break;
+                        }
+                        let Some(&next) = offsets.get(target) else {
+                            val = 0;
+                            break;
+                        };
+                        val = next;
+                        steps += 1;
+                    }
+                    offsets[slot_idx] = val;
+                }
+            }
+
+            for &offset in &offsets {
                 out.extend_from_slice(&offset.to_le_bytes());
             }
         }
@@ -221,9 +330,9 @@ pub struct LanguageCatalog {
     #[serde(default)]
     lang_strings: IndexMap<String, LangStringEntry>,
 
-    /// Global overrides for built-in NLF strings (corresponding to NSIS `UserInnerStrings`).
+    /// Global overrides for built-in strings (corresponding to NSIS `UserInnerStrings`).
     #[serde(default)]
-    inner_overrides: IndexMap<NlfStringId, String>,
+    inner_overrides: IndexMap<BuiltinStringId, String>,
 
     /// Optional global dialog font override (`SetFont`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -240,6 +349,10 @@ pub struct LanguageCatalog {
     /// Most recently referenced/added language ID (used when `lang_id == 0`, matching NSIS `last_used_lang`).
     #[serde(default = "default_last_used_lang")]
     last_used_lang: u16,
+
+    /// Policy controlling resolution of missing user `LangString` translations.
+    #[serde(default, skip_serializing_if = "is_default_missing_policy")]
+    missing_translation_policy: MissingTranslationPolicy,
 }
 
 impl Default for LanguageCatalog {
@@ -262,6 +375,7 @@ impl LanguageCatalog {
             branding_version: None,
             no_space_texts: false,
             last_used_lang: NSIS_DEFAULT_LANG,
+            missing_translation_policy: MissingTranslationPolicy::default(),
         }
     }
 
@@ -374,20 +488,57 @@ impl LanguageCatalog {
         }
     }
 
-    /// Set a global override for a built-in NLF string (matching NSIS `SetInnerString`).
+    /// Returns the codepage of the first registered language, or [`DEFAULT_ASCII_CODEPAGE`] (`1252`)
+    /// when no languages are registered (or when the first language uses system-default codepage `0`).
+    #[inline]
+    pub fn default_codepage(&self) -> u32 {
+        self.languages
+            .values()
+            .next()
+            .map(|spec| {
+                if spec.codepage == 0 {
+                    DEFAULT_ASCII_CODEPAGE
+                } else {
+                    spec.codepage
+                }
+            })
+            .unwrap_or(DEFAULT_ASCII_CODEPAGE)
+    }
+
+    /// Returns the configured [`MissingTranslationPolicy`].
+    #[inline]
+    pub fn missing_translation_policy(&self) -> MissingTranslationPolicy {
+        self.missing_translation_policy
+    }
+
+    /// Configures how untranslated user `LangString` slots are resolved
+    /// ([`MissingTranslationPolicy::Empty`] for strict NSIS `lang.cpp:586-596` parity, or
+    /// [`MissingTranslationPolicy::FallbackToDefault`] for English/first-language fallback).
+    #[inline]
+    pub fn set_missing_translation_policy(&mut self, policy: MissingTranslationPolicy) {
+        self.missing_translation_policy = policy;
+    }
+
+    /// Set a global override for a built-in string (matching NSIS `SetInnerString`).
     ///
     /// Returns the previous override value if one was already set.
     pub fn set_inner_string(
         &mut self,
-        id: NlfStringId,
+        id: BuiltinStringId,
         value: impl Into<String>,
     ) -> Option<String> {
         self.inner_overrides.insert(id, value.into())
     }
 
     /// Get the global inner-string override for `id`, if set.
-    pub fn inner_string(&self, id: NlfStringId) -> Option<&str> {
+    pub fn inner_string(&self, id: BuiltinStringId) -> Option<&str> {
         self.inner_overrides.get(&id).map(String::as_str)
+    }
+
+    /// Returns `true` if a global inner-string override has been set for `id`.
+    #[inline]
+    pub fn has_inner_override(&self, id: BuiltinStringId) -> bool {
+        self.inner_overrides.contains_key(&id)
     }
 
     /// Set the installer application name (`Name` directive), automatically computing
@@ -400,11 +551,11 @@ impl LanguageCatalog {
             _ if name.contains('&') => Some(name.replace('&', "&&")),
             _ => None,
         };
-        self.inner_overrides.insert(NlfStringId::Name, name);
+        self.inner_overrides.insert(BuiltinStringId::Name, name);
         if let Some(da) = computed_da {
-            self.inner_overrides.insert(NlfStringId::NameDA, da);
+            self.inner_overrides.insert(BuiltinStringId::NameDA, da);
         } else {
-            self.inner_overrides.shift_remove(&NlfStringId::NameDA);
+            self.inner_overrides.shift_remove(&BuiltinStringId::NameDA);
         }
     }
 
@@ -528,11 +679,14 @@ impl LanguageCatalog {
             .map(String::as_str)
     }
 
-    /// Validate that no registered language requires Unicode-only mode (`codepage == 1200`)
-    /// when targeting an ANSI installer (matching `lang.cpp:753`).
+    /// Validate that every registered language is compatible with an ANSI installer:
+    /// - Rejects Unicode-only codepages (`1200`, `1201`, `12000`, `12001`, `65001`) with
+    ///   [`LangError::UnicodeOnlyLanguageInAnsi`] (matching `lang.cpp:753`).
+    /// - Rejects unknown/unsupported codepages (`encoding_for_codepage(cp).is_none()`) with
+    ///   [`LangError::UnsupportedCodepage`].
     pub fn validate_for_ansi(&self) -> Result<(), LangError> {
         for spec in self.languages.values() {
-            if spec.is_unicode_only() {
+            if is_unicode_codepage(spec.codepage) {
                 return Err(LangError::UnicodeOnlyLanguageInAnsi {
                     lang_id: spec.lang_id,
                     name: spec
@@ -541,23 +695,35 @@ impl LanguageCatalog {
                         .unwrap_or_else(|| format!("LANGID {}", spec.lang_id)),
                 });
             }
+            if encoding_for_codepage(spec.codepage).is_none() {
+                return Err(LangError::UnsupportedCodepage(spec.codepage));
+            }
         }
         Ok(())
     }
 
     /// Resolve a single `LangString` or built-in `^Internal` name for `lang_id`
-    /// (without expanding nested `$(...)` references inside the resolved value).
-    ///
-    /// Preserves English / first-language fallback and returns a non-fatal `LangWarning`
-    /// when a user translation is missing or undefined.
+    /// (without expanding nested `$(...)` references inside the resolved value),
+    /// using the catalog's configured [`MissingTranslationPolicy`].
     pub fn resolve_lang_string(&self, name: &str, lang_id: u16) -> ResolvedString {
+        self.resolve_lang_string_with_policy(name, lang_id, self.missing_translation_policy)
+    }
+
+    /// Resolve a single `LangString` or built-in `^Internal` name for `lang_id`
+    /// using an explicit [`MissingTranslationPolicy`].
+    pub fn resolve_lang_string_with_policy(
+        &self,
+        name: &str,
+        lang_id: u16,
+        policy: MissingTranslationPolicy,
+    ) -> ResolvedString {
         let effective_langs = self.effective_languages();
-        self.resolve_lang_string_with_langs(name, lang_id, &effective_langs)
+        self.resolve_lang_string_with_langs(name, lang_id, &effective_langs, policy)
     }
 
     /// Recursively expand all `$(Name)` and `$(^Internal)` references in `text` for `lang_id`.
     ///
-    /// Honors NSIS `$$` escaping, preserves English / first-language fallback, collects
+    /// Honors NSIS `$$` escaping, respects `self.missing_translation_policy()`, collects
     /// non-fatal `LangWarning`s, and returns `Err(LangError::RecursiveLangString)` on cycles.
     pub fn expand_references(
         &self,
@@ -567,7 +733,14 @@ impl LanguageCatalog {
         let effective_langs = self.effective_languages();
         let mut warnings = Vec::new();
         let mut stack = Vec::new();
-        let expanded = self.expand_rec(text, lang_id, &effective_langs, &mut stack, &mut warnings)?;
+        let expanded = self.expand_rec(
+            text,
+            lang_id,
+            &effective_langs,
+            self.missing_translation_policy,
+            &mut stack,
+            &mut warnings,
+        )?;
         Ok(ExpandedString {
             text: expanded,
             warnings,
@@ -616,12 +789,13 @@ impl LanguageCatalog {
         name: &str,
         lang_id: u16,
         effective_langs: &[LanguageSpec],
+        policy: MissingTranslationPolicy,
     ) -> ResolvedString {
         let target_spec = effective_langs.iter().find(|s| s.lang_id == lang_id);
         let target_lang_name = target_spec.and_then(|s| s.name.clone());
 
         // Built-in ^Internal string resolution
-        if let Some(id) = NlfStringId::from_lang_string_name(name) {
+        if let Some(id) = BuiltinStringId::from_lang_string_name(name) {
             return self.resolve_builtin_with_langs(id, lang_id, target_spec, effective_langs);
         }
 
@@ -638,20 +812,18 @@ impl LanguageCatalog {
         };
 
         if let Some(val) = entry.translations.get(&lang_id) {
-            return ResolvedString {
-                value: val.clone(),
-                used_fallback: false,
-                fallback_lang_id: None,
-                warning: None,
-            };
+            return ResolvedString::direct(val.clone());
         }
 
-        // Missing translation for `lang_id` -> English (1033) fallback, then first registered
-        // language with a translation, then first defined translation in insertion order.
-        let fallback = self.find_user_fallback(entry, lang_id, effective_langs);
-        let (value, fallback_lang_id) = match fallback {
-            Some((fb_lang, fb_val)) => (fb_val.to_string(), Some(fb_lang)),
-            None => (String::new(), None),
+        // Missing translation for `lang_id`
+        let (value, fallback_lang_id) = match policy {
+            MissingTranslationPolicy::Empty => (String::new(), None),
+            MissingTranslationPolicy::FallbackToDefault => {
+                match self.find_user_fallback(entry, lang_id, effective_langs) {
+                    Some((fb_lang, fb_val)) => (fb_val.to_string(), Some(fb_lang)),
+                    None => (String::new(), None),
+                }
+            }
         };
 
         ResolvedString {
@@ -697,7 +869,7 @@ impl LanguageCatalog {
 
     fn resolve_builtin_with_langs(
         &self,
-        id: NlfStringId,
+        id: BuiltinStringId,
         lang_id: u16,
         target_spec: Option<&LanguageSpec>,
         effective_langs: &[LanguageSpec],
@@ -706,59 +878,39 @@ impl LanguageCatalog {
         if let Some(entry) = self.get_lang_string(id.lang_string_name()) {
             if let Some(val) = entry.translations.get(&lang_id) {
                 if !val.is_empty() {
-                    return ResolvedString {
-                        value: val.clone(),
-                        used_fallback: false,
-                        fallback_lang_id: None,
-                        warning: None,
-                    };
+                    return ResolvedString::direct(val.clone());
                 }
             }
         }
 
         // 2. SpaceTexts none
         if self.no_space_texts
-            && matches!(id, NlfStringId::SpaceAvail | NlfStringId::SpaceReq)
+            && matches!(id, BuiltinStringId::SpaceAvail | BuiltinStringId::SpaceReq)
         {
-            return ResolvedString {
-                value: String::new(),
-                used_fallback: false,
-                fallback_lang_id: None,
-                warning: None,
-            };
+            return ResolvedString::direct(String::new());
         }
 
         // 3. Virtual ^NameDA fallback (lang.cpp:876-880)
-        if id == NlfStringId::NameDA {
+        if id == BuiltinStringId::NameDA {
             let val = self
                 .inner_overrides
-                .get(&NlfStringId::NameDA)
+                .get(&BuiltinStringId::NameDA)
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .unwrap_or_else(|| "$(^Name)".to_string());
-            return ResolvedString {
-                value: val,
-                used_fallback: false,
-                fallback_lang_id: None,
-                warning: None,
-            };
+            return ResolvedString::direct(val);
         }
 
         // 4. Global UserInnerStrings override (lang.cpp:881-883)
         if let Some(override_val) = self.inner_overrides.get(&id) {
             if !override_val.is_empty() {
-                return ResolvedString {
-                    value: override_val.clone(),
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(override_val.clone());
             }
         }
 
-        // 5. Special metadata strings (^Font, ^FontSize, ^RTL, ^Language)
+        // 5. Special metadata strings (^Font, ^FontSize, ^RTL, ^Language, ^LicenseData)
         match id {
-            NlfStringId::Font => {
+            BuiltinStringId::Font => {
                 let value = self
                     .global_font
                     .as_ref()
@@ -766,18 +918,13 @@ impl LanguageCatalog {
                     .or_else(|| target_spec.and_then(|s| s.font_name.clone()))
                     .or_else(|| {
                         target_spec
-                            .and_then(|s| s.get_string(NlfStringId::Font))
+                            .and_then(|s| s.get_string(BuiltinStringId::Font))
                             .map(ToOwned::to_owned)
                     })
                     .unwrap_or_else(|| id.default_english().unwrap_or("MS Shell Dlg").to_string());
-                return ResolvedString {
-                    value,
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(value);
             }
-            NlfStringId::FontSize => {
+            BuiltinStringId::FontSize => {
                 let value = self
                     .global_font
                     .as_ref()
@@ -785,49 +932,29 @@ impl LanguageCatalog {
                     .or_else(|| target_spec.and_then(|s| s.font_size.map(|n| n.to_string())))
                     .or_else(|| {
                         target_spec
-                            .and_then(|s| s.get_string(NlfStringId::FontSize))
+                            .and_then(|s| s.get_string(BuiltinStringId::FontSize))
                             .map(ToOwned::to_owned)
                     })
                     .unwrap_or_else(|| id.default_english().unwrap_or("8").to_string());
-                return ResolvedString {
-                    value,
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(value);
             }
-            NlfStringId::Rtl => {
+            BuiltinStringId::Rtl => {
                 let rtl = target_spec.is_some_and(|s| s.rtl);
-                return ResolvedString {
-                    value: if rtl { "1" } else { "0" }.to_string(),
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(if rtl { "1" } else { "0" });
             }
-            NlfStringId::Language => {
+            BuiltinStringId::Language => {
                 let value = target_spec
                     .and_then(|s| s.name.clone())
                     .or_else(|| {
                         target_spec
-                            .and_then(|s| s.get_string(NlfStringId::Language))
+                            .and_then(|s| s.get_string(BuiltinStringId::Language))
                             .map(ToOwned::to_owned)
                     })
                     .unwrap_or_else(|| id.default_english().unwrap_or("English").to_string());
-                return ResolvedString {
-                    value,
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(value);
             }
-            NlfStringId::LicenseData => {
-                return ResolvedString {
-                    value: String::new(),
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+            BuiltinStringId::LicenseData => {
+                return ResolvedString::direct(String::new());
             }
             _ => {}
         }
@@ -835,24 +962,21 @@ impl LanguageCatalog {
         // 6. Direct string from target language spec
         if let Some(spec) = target_spec {
             if let Some(raw) = spec.get_string(id) {
-                let value = if id == NlfStringId::Branding {
+                let value = if id == BuiltinStringId::Branding {
                     format_branding(raw, self.branding_version())
                 } else {
                     raw.to_string()
                 };
-                return ResolvedString {
-                    value,
-                    used_fallback: false,
-                    fallback_lang_id: None,
-                    warning: None,
-                };
+                return ResolvedString::direct(value);
             }
         }
 
         // 7. Fallback to English (1033) spec -> first registered language spec -> NSIS default English
         let fallback_spec = effective_langs
             .iter()
-            .find(|s| s.lang_id == NSIS_DEFAULT_LANG && s.lang_id != lang_id && s.get_string(id).is_some())
+            .find(|s| {
+                s.lang_id == NSIS_DEFAULT_LANG && s.lang_id != lang_id && s.get_string(id).is_some()
+            })
             .or_else(|| {
                 effective_langs
                     .iter()
@@ -864,7 +988,7 @@ impl LanguageCatalog {
             None => (id.default_english().unwrap_or(""), Some(NSIS_DEFAULT_LANG)),
         };
 
-        let value = if id == NlfStringId::Branding {
+        let value = if id == BuiltinStringId::Branding {
             format_branding(raw, self.branding_version())
         } else {
             raw.to_string()
@@ -883,71 +1007,61 @@ impl LanguageCatalog {
         text: &str,
         lang_id: u16,
         effective_langs: &[LanguageSpec],
+        policy: MissingTranslationPolicy,
         stack: &mut Vec<String>,
         warnings: &mut Vec<LangWarning>,
     ) -> Result<String, LangError> {
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        let mut i = 0;
-
-        while i < len {
-            if bytes[i] == b'$' {
-                if i + 1 < len && bytes[i + 1] == b'$' {
-                    out.push_str("$$");
-                    i += 2;
-                    continue;
-                }
-                if i + 1 < len && bytes[i + 1] == b'(' {
-                    if let Some(rel_close) = text[i + 2..].find(')') {
-                        let ref_name = &text[i + 2..i + 2 + rel_close];
-                        if !ref_name.is_empty() {
-                            let canonical = ref_name.to_ascii_lowercase();
-                            if stack.iter().any(|s| s == &canonical) {
-                                return Err(LangError::RecursiveLangString {
-                                    name: ref_name.to_string(),
-                                    lang_id,
-                                });
-                            }
-                            let resolved = self.resolve_lang_string_with_langs(
-                                ref_name,
-                                lang_id,
-                                effective_langs,
-                            );
-                            if let Some(w) = resolved.warning {
-                                warnings.push(w);
-                            }
-                            let should_process = self.should_process_name(ref_name);
-                            if should_process && resolved.value.contains("$(") {
-                                stack.push(canonical);
-                                let nested = self.expand_rec(
-                                    &resolved.value,
-                                    lang_id,
-                                    effective_langs,
-                                    stack,
-                                    warnings,
-                                )?;
-                                stack.pop();
-                                out.push_str(&nested);
-                            } else {
-                                out.push_str(&resolved.value);
-                            }
-                            i = i + 2 + rel_close + 1;
-                            continue;
-                        }
-                    }
-                }
+        let mut out = String::with_capacity(text.len());
+        scan_lang_refs(text, |chunk| match chunk {
+            LangRefChunk::Literal(lit) => {
+                out.push_str(lit);
+                Ok(())
             }
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-
+            LangRefChunk::EscapedDollar => {
+                out.push_str("$$");
+                Ok(())
+            }
+            LangRefChunk::Reference(ref_name) => {
+                let canonical = ref_name.to_ascii_lowercase();
+                if stack.iter().any(|s| s == &canonical) {
+                    return Err(LangError::RecursiveLangString {
+                        name: ref_name.to_string(),
+                        lang_id,
+                    });
+                }
+                let resolved = self.resolve_lang_string_with_langs(
+                    ref_name,
+                    lang_id,
+                    effective_langs,
+                    policy,
+                );
+                if let Some(w) = resolved.warning {
+                    warnings.push(w);
+                }
+                let should_process = self.should_process_name(ref_name);
+                if should_process && resolved.value.contains("$(") {
+                    stack.push(canonical);
+                    let nested = self.expand_rec(
+                        &resolved.value,
+                        lang_id,
+                        effective_langs,
+                        policy,
+                        stack,
+                        warnings,
+                    )?;
+                    stack.pop();
+                    out.push_str(&nested);
+                } else {
+                    out.push_str(&resolved.value);
+                }
+                Ok(())
+            }
+        })?;
         Ok(out)
     }
 
     fn should_process_name(&self, name: &str) -> bool {
-        if let Some(id) = NlfStringId::from_lang_string_name(name) {
+        if let Some(id) = BuiltinStringId::from_lang_string_name(name) {
             return id.is_processed();
         }
         if let Some(entry) = self.get_lang_string(name) {
@@ -971,26 +1085,44 @@ fn format_branding(template: &str, version: &str) -> String {
     }
 }
 
-/// Extract all `$(Name)` / `$(^Internal)` LangString reference names from `text`,
-/// respecting NSIS `$$` escaping.
-pub fn extract_references(text: &str) -> Vec<String> {
+enum LangRefChunk<'a> {
+    Literal(&'a str),
+    EscapedDollar,
+    Reference(&'a str),
+}
+
+/// Unified zero-copy scanner for NSIS `$$` escapes and `$(Name)` / `$(^Internal)` references.
+fn scan_lang_refs<'a, E>(
+    text: &'a str,
+    mut on_chunk: impl FnMut(LangRefChunk<'a>) -> Result<(), E>,
+) -> Result<(), E> {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut refs = Vec::new();
-    let mut i = 0;
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
 
     while i < len {
-        if bytes[i] == b'$' {
-            if i + 1 < len && bytes[i + 1] == b'$' {
+        if bytes[i] == b'$' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'$' {
+                if i > literal_start {
+                    on_chunk(LangRefChunk::Literal(&text[literal_start..i]))?;
+                }
+                on_chunk(LangRefChunk::EscapedDollar)?;
                 i += 2;
+                literal_start = i;
                 continue;
             }
-            if i + 1 < len && bytes[i + 1] == b'(' {
+            if next == b'(' {
                 if let Some(rel_close) = text[i + 2..].find(')') {
                     let ref_name = &text[i + 2..i + 2 + rel_close];
                     if !ref_name.is_empty() {
-                        refs.push(ref_name.to_string());
+                        if i > literal_start {
+                            on_chunk(LangRefChunk::Literal(&text[literal_start..i]))?;
+                        }
+                        on_chunk(LangRefChunk::Reference(ref_name))?;
                         i = i + 2 + rel_close + 1;
+                        literal_start = i;
                         continue;
                     }
                 }
@@ -999,6 +1131,22 @@ pub fn extract_references(text: &str) -> Vec<String> {
         i += 1;
     }
 
+    if literal_start < len {
+        on_chunk(LangRefChunk::Literal(&text[literal_start..len]))?;
+    }
+    Ok(())
+}
+
+/// Extract all `$(Name)` / `$(^Internal)` LangString reference names from `text`,
+/// respecting NSIS `$$` escaping.
+pub fn extract_references(text: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let _ = scan_lang_refs::<std::convert::Infallible>(text, |chunk| {
+        if let LangRefChunk::Reference(name) = chunk {
+            refs.push(name.to_string());
+        }
+        Ok(())
+    });
     refs
 }
 
@@ -1025,6 +1173,12 @@ pub struct LangTablePlanner {
     slots: Vec<LangSlotInfo>,
     /// Case-insensitive name (`to_ascii_lowercase`) -> slot index.
     slot_by_lower: IndexMap<String, usize>,
+    /// Tracks which slots were actually referenced/used (static slots start `false`,
+    /// matching `NLFRefs` in `lang.cpp:305-335`).
+    used_slots: Vec<bool>,
+    /// When `true` (default), all 36 static exehead slots are populated in `finish()`;
+    /// when `false`, unreferenced static slots remain empty (`""`) matching `lang.cpp:855`.
+    populate_unused_static_slots: bool,
 }
 
 impl LangTablePlanner {
@@ -1032,13 +1186,21 @@ impl LangTablePlanner {
     pub fn new(mode: TableMode) -> Self {
         let mut planner = Self {
             mode,
-            slots: Vec::with_capacity(NlfStringId::STATIC_SLOT_COUNT),
-            slot_by_lower: IndexMap::with_capacity(NlfStringId::STATIC_SLOT_COUNT),
+            slots: Vec::with_capacity(BuiltinStringId::STATIC_SLOT_COUNT),
+            slot_by_lower: IndexMap::with_capacity(BuiltinStringId::STATIC_SLOT_COUNT),
+            used_slots: Vec::with_capacity(BuiltinStringId::STATIC_SLOT_COUNT),
+            populate_unused_static_slots: true,
         };
-        for id in NlfStringId::static_ids(mode) {
-            let _ = planner.alloc_slot(id.lang_string_name(), Some(id), id.is_processed(), false);
+        for id in BuiltinStringId::static_ids(mode) {
+            let _ = planner.alloc_slot(
+                id.lang_string_name(),
+                Some(id),
+                id.is_processed(),
+                false,
+                false,
+            );
         }
-        debug_assert_eq!(planner.slots.len(), NlfStringId::STATIC_SLOT_COUNT);
+        debug_assert_eq!(planner.slots.len(), BuiltinStringId::STATIC_SLOT_COUNT);
         planner
     }
 
@@ -1054,7 +1216,30 @@ impl LangTablePlanner {
         self.slots.len()
     }
 
-    /// Allocate (or reuse) a slot for `name` and return its negative NSIS reference `-(slot + 1)`.
+    /// Returns `true` if `slot` has been marked as referenced/used.
+    #[inline]
+    pub fn is_slot_used(&self, slot: usize) -> bool {
+        self.used_slots.get(slot).copied().unwrap_or(false)
+    }
+
+    /// Explicitly marks `slot` as used.
+    #[inline]
+    pub fn mark_slot_used(&mut self, slot: usize) {
+        if let Some(used) = self.used_slots.get_mut(slot) {
+            *used = true;
+        }
+    }
+
+    /// Controls whether unreferenced static exehead slots (`0..36`) are populated in [`finish`](Self::finish).
+    ///
+    /// Defaults to `true`. Setting this to `false` mirrors NSIS `FillLanguageTable` (`lang.cpp:855`),
+    /// leaving unreferenced static slots empty (`""`) to avoid bloating `NB_STRINGS`.
+    #[inline]
+    pub fn set_populate_unused_static_slots(&mut self, populate: bool) {
+        self.populate_unused_static_slots = populate;
+    }
+
+    /// Allocate (or reuse) a slot for `name`, mark it used, and return its negative NSIS reference `-(slot + 1)`.
     ///
     /// Mirrors `CEXEBuild::DefineLangString(name)`.
     pub fn define_lang_string(&mut self, name: &str) -> Result<i32, LangError> {
@@ -1069,29 +1254,36 @@ impl LangTablePlanner {
     ) -> Result<i32, LangError> {
         let lower = name.to_ascii_lowercase();
         if let Some(&slot) = self.slot_by_lower.get(&lower) {
+            self.used_slots[slot] = true;
             if let Some(proc_flag) = process_override {
                 self.slots[slot].process = proc_flag;
             }
             return Ok(-(slot as i32) - 1);
         }
 
-        let builtin_id = NlfStringId::from_lang_string_name(name);
+        let builtin_id = BuiltinStringId::from_lang_string_name(name);
         let canonical_name = builtin_id
             .map(|id| id.lang_string_name())
             .unwrap_or(name);
         let process = process_override
-            .unwrap_or_else(|| builtin_id.is_none_or(NlfStringId::is_processed));
-        let is_license = builtin_id == Some(NlfStringId::LicenseData);
+            .unwrap_or_else(|| builtin_id.is_none_or(BuiltinStringId::is_processed));
+        let is_license = builtin_id == Some(BuiltinStringId::LicenseData);
 
-        let slot = self.alloc_slot(canonical_name, builtin_id, process, is_license)?;
+        let slot = self.alloc_slot(canonical_name, builtin_id, process, is_license, true)?;
         Ok(-(slot as i32) - 1)
     }
 
-    /// Allocate (or reuse) a slot for a built-in `NlfStringId` and return `-(slot + 1)`.
+    /// Allocate (or reuse) a slot for a built-in `BuiltinStringId`, mark it used, and return `-(slot + 1)`.
     ///
     /// Mirrors `CEXEBuild::DefineInnerLangString(id)`.
-    pub fn define_inner_lang_string(&mut self, id: NlfStringId) -> Result<i32, LangError> {
+    pub fn define_inner_lang_string(&mut self, id: BuiltinStringId) -> Result<i32, LangError> {
         self.define_lang_string_with_process(id.lang_string_name(), Some(id.is_processed()))
+    }
+
+    /// Allocate (or reuse) and explicitly mark a built-in `BuiltinStringId` slot as used,
+    /// returning its negative NSIS reference `-(slot + 1)`.
+    pub fn define_used_inner_lang_string(&mut self, id: BuiltinStringId) -> Result<i32, LangError> {
+        self.define_inner_lang_string(id)
     }
 
     /// Allocate slots for every user-defined `LangString` and `LicenseLangString` in `catalog`.
@@ -1099,11 +1291,18 @@ impl LangTablePlanner {
         for entry in catalog.lang_strings().values() {
             let lower = entry.name.to_ascii_lowercase();
             if let Some(&slot) = self.slot_by_lower.get(&lower) {
+                self.used_slots[slot] = true;
                 self.slots[slot].process = entry.process;
                 self.slots[slot].is_license = entry.is_license;
             } else {
-                let builtin_id = NlfStringId::from_lang_string_name(&entry.name);
-                self.alloc_slot(&entry.name, builtin_id, entry.process, entry.is_license)?;
+                let builtin_id = BuiltinStringId::from_lang_string_name(&entry.name);
+                self.alloc_slot(
+                    &entry.name,
+                    builtin_id,
+                    entry.process,
+                    entry.is_license,
+                    true,
+                )?;
             }
         }
         Ok(())
@@ -1120,10 +1319,11 @@ impl LangTablePlanner {
     /// - Synchronizes canonical names and `is_license`/`process` flags from `catalog`
     /// - Detects recursive `$(...)` cycles (matching `lang.cpp:616-654`)
     /// - Computes exact NSIS `dlg_offset` values (`0`, `100`, `200`, ..., matching `lang.cpp:749-816`)
-    /// - Emits non-fatal warnings for missing/undefined translations while preserving fallback
+    /// - Emits non-fatal warnings for missing/undefined translations respecting `catalog.missing_translation_policy()`
     pub fn finish(mut self, catalog: &LanguageCatalog) -> Result<ResolvedLangTables, LangError> {
         let effective_langs = catalog.effective_languages();
         let num_langs = effective_langs.len();
+        let policy = catalog.missing_translation_policy;
 
         // Sync process/is_license/canonical name for already-allocated user slots.
         for slot in &mut self.slots {
@@ -1139,14 +1339,39 @@ impl LangTablePlanner {
         }
 
         // Fixed-point loop resolving strings and discovering transitive `$(...)` references.
-        let mut per_lang_strings: Vec<Vec<String>> = vec![Vec::new(); num_langs];
+        let mut per_lang_strings: Vec<Vec<String>> =
+            vec![vec![String::new(); self.slots.len()]; num_langs];
+        let mut resolved_slots: Vec<bool> = vec![false; self.slots.len()];
         let mut warnings: Vec<LangWarning> = Vec::new();
         let mut undefined_warned: HashSet<String> = HashSet::new();
-        let mut resolved_up_to = 0usize;
+        let mut progress = true;
 
-        while resolved_up_to < self.slots.len() {
+        while progress {
+            progress = false;
             let current_len = self.slots.len();
-            for slot_idx in resolved_up_to..current_len {
+            for lang_strings in &mut per_lang_strings {
+                if lang_strings.len() < current_len {
+                    lang_strings.resize(current_len, String::new());
+                }
+            }
+            if resolved_slots.len() < current_len {
+                resolved_slots.resize(current_len, false);
+            }
+
+            for slot_idx in 0..current_len {
+                if resolved_slots[slot_idx] {
+                    continue;
+                }
+                if !self.populate_unused_static_slots
+                    && slot_idx < BuiltinStringId::STATIC_SLOT_COUNT
+                    && !self.used_slots[slot_idx]
+                {
+                    continue;
+                }
+
+                resolved_slots[slot_idx] = true;
+                progress = true;
+
                 let slot_name = self.slots[slot_idx].name.clone();
                 let should_process = self.slots[slot_idx].process;
 
@@ -1157,6 +1382,7 @@ impl LangTablePlanner {
                         &slot_name,
                         spec.lang_id,
                         &effective_langs,
+                        policy,
                     );
 
                     if let Some(warning) = resolved.warning {
@@ -1176,19 +1402,24 @@ impl LangTablePlanner {
                         }
                     }
 
-                    per_lang_strings[lang_idx].push(resolved.value);
+                    per_lang_strings[lang_idx][slot_idx] = resolved.value;
                 }
 
                 for ref_name in newly_discovered {
                     let lower = ref_name.to_ascii_lowercase();
-                    if !self.slot_by_lower.contains_key(&lower) {
-                        let builtin_id = NlfStringId::from_lang_string_name(&ref_name);
+                    if let Some(&existing_slot) = self.slot_by_lower.get(&lower) {
+                        if !self.used_slots[existing_slot] {
+                            self.used_slots[existing_slot] = true;
+                            progress = true;
+                        }
+                    } else {
+                        let builtin_id = BuiltinStringId::from_lang_string_name(&ref_name);
                         let user_entry = catalog.get_lang_string(&ref_name);
                         let canonical = builtin_id
                             .map(|id| id.lang_string_name())
                             .or_else(|| user_entry.map(|e| e.name.as_str()))
                             .unwrap_or(ref_name.as_str());
-                        let is_license = builtin_id == Some(NlfStringId::LicenseData)
+                        let is_license = builtin_id == Some(BuiltinStringId::LicenseData)
                             || user_entry.is_some_and(|e| e.is_license);
                         let process = if let Some(id) = builtin_id {
                             id.is_processed()
@@ -1197,11 +1428,11 @@ impl LangTablePlanner {
                         } else {
                             true
                         };
-                        self.alloc_slot(canonical, builtin_id, process, is_license)?;
+                        self.alloc_slot(canonical, builtin_id, process, is_license, true)?;
+                        progress = true;
                     }
                 }
             }
-            resolved_up_to = current_len;
         }
 
         // Cycle detection per language across all allocated slots.
@@ -1241,15 +1472,17 @@ impl LangTablePlanner {
             slots: self.slots,
             tables,
             warnings,
+            slot_index_cache: SlotIndexCache::default(),
         })
     }
 
     fn alloc_slot(
         &mut self,
         name: &str,
-        builtin_id: Option<NlfStringId>,
+        builtin_id: Option<BuiltinStringId>,
         process: bool,
         is_license: bool,
+        used: bool,
     ) -> Result<usize, LangError> {
         let slot = self.slots.len();
         if slot >= MAX_LANG_STRINGS {
@@ -1268,6 +1501,7 @@ impl LangTablePlanner {
         };
         self.slots.push(info);
         self.slot_by_lower.insert(name.to_ascii_lowercase(), slot);
+        self.used_slots.push(used);
         Ok(slot)
     }
 
