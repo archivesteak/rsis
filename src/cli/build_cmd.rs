@@ -1,37 +1,170 @@
-//! Implementations of `rsis build` and `rsis dump-ir`.
+//! Implementations of `rsis build` and `rsis dump-ir` supporting `.toml`, `.ts`/`.mts`/`.js`/`.mjs`,
+//! and `.nsi` inputs (rejecting `.json` specs cleanly).
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::compiler::{
-    compile_ir, compile_ir_to_writer, CompileError, CompileOptions, CompileReport, FinalizeHook,
-};
-use crate::format::ENTRY_SIZE;
-use crate::ir::{
-    FrontendKind, FrontendOptions, InstallerFrontend, InstallerIr, IrJsonFrontend, TargetArch,
-};
-use crate::lang::{JsonLanguageSource, NlfFileSource};
-use crate::nsi::compiler::resolve_source_date_epoch;
-use crate::nsi::{NsiFrontend, NsiWarning};
+use serde::Serialize;
 
-use crate::cli::args::{BuildArgs, DumpIrArgs, FrontendArg, LangSourceArg};
+use crate::cli::args::{
+    ArchArg, BuildArgs, CompressorArg, DumpIrArgs, InputFormatArg, LangSourceArg,
+};
 use crate::cli::error::{format_nsi_warning, CliError, Result};
-use crate::cli::inspect::{inspect_file_detailed, BreakdownSummary, InspectOptions};
+use crate::cli::inspect::{hex_32, inspect_file_detailed, BreakdownSummary, InspectOptions};
 use crate::cli::paths::{
     canonicalize_clean, clean_path, is_protected_dir, resolve_nsis_dir, resolve_output_path,
     resolve_stub_dir,
 };
+use crate::compiler::{
+    compile_build_unit, compile_build_unit_to_writer, lower_nsi_ir, BuildUnit, CompileOptions,
+    CompileReport, NsiCompileResultHooksExt, ProgramReport,
+};
+use crate::ir::{FrontendOptions, InstallerIr, TargetArch};
+use crate::lang::{JsonLanguageSource, LanguageSource, NlfFileSource, DEFAULT_LANG_ID};
+use crate::nsi::compiler::resolve_source_date_epoch;
+use crate::nsi::NsiFrontend;
+#[cfg(feature = "makensis-compat")]
+use crate::nsi::NsiWarning;
+use crate::spec::{
+    from_file as spec_from_file, from_str_with_base_dir, lower_spec_with_base_dir, InstallerSpec,
+    SpecError, SpecFormat, SpecLanguage,
+};
+use crate::ts::{parse_ts_file_with_options, parse_ts_str_with_options, TsEvalOptions};
+use crate::vm::RsisManifest;
 
 static NEXT_STAGE_FILE_ID: AtomicU64 = AtomicU64::new(1);
-
 const STAGE_BUF_CAP: usize = 256 * 1024;
 
-/// Parse CLI `-D SYM[=VAL]` entries into `FrontendOptions::defines` and return any `NSISDIR` define.
-fn populate_defines(defines: &[String], opts: &mut FrontendOptions) -> Option<PathBuf> {
+/// Concrete input format resolved for `rsis build` / `rsis dump-ir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedInputFormat {
+    Toml,
+    Ts,
+    Nsi,
+}
+
+impl ResolvedInputFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Toml => "toml",
+            Self::Ts => "ts",
+            Self::Nsi => "nsi",
+        }
+    }
+}
+
+/// Structured JSON output printed by `rsis build --json` and `rsis cpack --json`.
+#[derive(Debug, Serialize)]
+pub struct BuildJsonReport {
+    pub ok: bool,
+    pub frontend: String,
+    pub out_path: String,
+    pub target: String,
+    pub codec: String,
+    pub solid: bool,
+    pub stub_source: String,
+    pub total_size: u64,
+    pub overlay_offset: u64,
+    pub overlay_size: u64,
+    pub payload_size: u64,
+    pub uncompressed_total_size: u64,
+    pub header_sha256: String,
+    pub body_sha256: String,
+    pub unique_assets: usize,
+    pub deduplicated_assets: usize,
+    pub install: ProgramReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uninstall: Option<ProgramReport>,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub echoes: Vec<String>,
+}
+
+/// Structured JSON output emitted by `rsis dump-ir` (without `--disasm`).
+#[derive(Debug, Serialize)]
+struct DumpIrOutput {
+    frontend: String,
+    target: String,
+    codec: String,
+    solid: bool,
+    out_file: String,
+    install_asset_count: usize,
+    uninstall_asset_count: usize,
+    install_manifest: RsisManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uninstall_manifest: Option<RsisManifest>,
+}
+
+/// Resolve the concrete input format from `(input, stdin, format_arg)`, rejecting `.json` specs cleanly.
+pub fn resolve_input_format(
+    input: Option<&Path>,
+    stdin: bool,
+    format_arg: InputFormatArg,
+) -> Result<ResolvedInputFormat> {
+    if stdin {
+        if input.is_some() {
+            return Err(CliError::Usage(
+                "cannot pass both an input file path and --stdin".to_string(),
+            ));
+        }
+        return match format_arg {
+            InputFormatArg::Toml => Ok(ResolvedInputFormat::Toml),
+            InputFormatArg::Ts => Ok(ResolvedInputFormat::Ts),
+            InputFormatArg::Nsi => Ok(ResolvedInputFormat::Nsi),
+            InputFormatArg::Auto => Err(CliError::Usage(
+                "--stdin requires an explicit --format (toml, ts, or nsi)".to_string(),
+            )),
+        };
+    }
+
+    let path = input.ok_or_else(|| {
+        CliError::Usage(
+            "missing input file path (pass a .toml, .ts/.mts/.js/.mjs, or .nsi file, or use --stdin --format <toml|ts|nsi>)".to_string(),
+        )
+    })?;
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("json") {
+            return Err(CliError::Spec(SpecError::unsupported_format(
+                "json",
+                "JSON installer specs are not supported; RSIS uses TOML (`.toml`), TypeScript (`.ts`/`.mts`/`.js`/`.mjs`), or NSIS (`.nsi`)",
+            )));
+        }
+    }
+
+    match format_arg {
+        InputFormatArg::Toml => Ok(ResolvedInputFormat::Toml),
+        InputFormatArg::Ts => Ok(ResolvedInputFormat::Ts),
+        InputFormatArg::Nsi => Ok(ResolvedInputFormat::Nsi),
+        InputFormatArg::Auto => match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("toml") => Ok(ResolvedInputFormat::Toml),
+            Some("ts" | "mts" | "js" | "mjs") => Ok(ResolvedInputFormat::Ts),
+            Some("nsi" | "nsh") => Ok(ResolvedInputFormat::Nsi),
+            Some(other) => Err(CliError::Usage(format!(
+                "unrecognized input extension '.{other}' for '{}' (expected .toml, .ts/.mts/.js/.mjs, or .nsi; or specify --format toml|ts|nsi)",
+                path.display()
+            ))),
+            None => Err(CliError::Usage(format!(
+                "cannot infer input format for '{}' without a file extension (pass --format toml|ts|nsi)",
+                path.display()
+            ))),
+        },
+    }
+}
+
+/// Parse `-D SYM[=VAL]` entries into a key/value map and return any `NSISDIR` define.
+pub(crate) fn parse_defines(
+    defines: &[String],
+) -> (indexmap::IndexMap<String, String>, Option<PathBuf>) {
+    let mut map = indexmap::IndexMap::new();
     let mut define_nsis_dir = None;
     for raw in defines {
         let (k, v) = match raw.split_once('=') {
@@ -41,69 +174,113 @@ fn populate_defines(defines: &[String], opts: &mut FrontendOptions) -> Option<Pa
         if k.eq_ignore_ascii_case("NSISDIR") && !v.is_empty() {
             define_nsis_dir = Some(PathBuf::from(&v));
         }
-        opts.defines.insert(k, v);
+        map.insert(k, v);
     }
-    define_nsis_dir
+    (map, define_nsis_dir)
 }
 
-/// Resolve effective [`FrontendKind`] for `rsis build`.
-fn resolve_frontend_kind(input: &Path, arg: FrontendArg) -> Result<FrontendKind> {
-    match arg {
-        FrontendArg::Nsi => Ok(FrontendKind::Nsi),
-        FrontendArg::IrJson => Ok(FrontendKind::IrJson),
-        FrontendArg::Auto => {
-            if let Some(kind) = FrontendKind::from_path(input) {
-                return Ok(kind);
-            }
-            if let Some(ext) = input.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("nsh") {
-                    return Ok(FrontendKind::Nsi);
-                }
-            }
-            // Fallback content sniff for files without a standard extension
-            let sample = fs::read(input).map_err(|err| {
-                CliError::io(format!("reading input file '{}'", input.display()), err)
-            })?;
-            let stripped = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&sample);
-            if let Some(&first_non_ws) = stripped.iter().find(|b| !b.is_ascii_whitespace()) {
-                if first_non_ws == b'{' {
-                    return Ok(FrontendKind::IrJson);
-                }
-            }
-            Ok(FrontendKind::Nsi)
-        }
+/// Apply CLI overrides onto a declarative [`InstallerSpec`].
+pub(crate) struct SpecCliOverrides {
+    pub arch: Option<ArchArg>,
+    pub compressor: Option<CompressorArg>,
+    pub solid: Option<bool>,
+    pub level: Option<u32>,
+    pub dict_size: Option<u32>,
+    pub effective_epoch: Option<i64>,
+    pub base_dir: Option<PathBuf>,
+    pub out_file: Option<PathBuf>,
+}
+
+pub(crate) fn apply_spec_overrides(spec: &mut InstallerSpec, ov: &SpecCliOverrides) {
+    if let Some(arch) = ov.arch {
+        spec.arch = arch.into();
+    }
+    if let Some(codec) = ov.compressor {
+        spec.compression.codec = codec.into();
+    }
+    if let Some(solid) = ov.solid {
+        spec.compression.solid = solid;
+    }
+    if let Some(level) = ov.level {
+        spec.compression.level = Some(level);
+    }
+    if let Some(dict_mb) = ov.dict_size {
+        spec.compression.dict_size_mb = dict_mb;
+    }
+    if let Some(epoch) = ov.effective_epoch {
+        spec.source_date_epoch = Some(epoch);
+    }
+    if let Some(ref bd) = ov.base_dir {
+        spec.base_dir = Some(bd.clone());
+    }
+    if let Some(ref out) = ov.out_file {
+        spec.out_file = out.clone();
     }
 }
 
-/// Load a single external language file (`.json` or `.nlf`) into `ir.languages`.
+/// Apply CLI overrides onto a legacy `.nsi` [`InstallerIr`].
+fn apply_ir_overrides(
+    ir: &mut InstallerIr,
+    arch: Option<ArchArg>,
+    compressor: Option<CompressorArg>,
+    solid: Option<bool>,
+    level: Option<u32>,
+    dict_size: Option<u32>,
+    effective_epoch: Option<i64>,
+) {
+    if let Some(a) = arch {
+        let target: TargetArch = a.into();
+        ir.config.target_arch = target;
+        ir.config.unicode = true;
+    }
+    if let Some(c) = compressor {
+        ir.config.compression = c.into();
+    }
+    if let Some(s) = solid {
+        ir.config.solid = s;
+    }
+    if let Some(lvl) = level {
+        ir.config.compress_level = lvl;
+    }
+    if let Some(dict_mb) = dict_size {
+        ir.config.dict_size_mb = dict_mb;
+    }
+    if let Some(epoch) = effective_epoch {
+        ir.config.source_date_epoch = Some(epoch);
+    }
+}
+
+fn detect_lang_file_is_json(path: &Path, source_mode: LangSourceArg) -> Result<bool> {
+    if !path.is_file() {
+        return Err(CliError::InputNotFound(path.to_path_buf()));
+    }
+
+    Ok(match source_mode {
+        LangSourceArg::Json => true,
+        LangSourceArg::Nlf => false,
+        LangSourceArg::Auto => match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("json") => true,
+            Some(ext) if ext.eq_ignore_ascii_case("nlf") => false,
+            _ => {
+                let bytes = fs::read(path).map_err(|err| {
+                    CliError::io(format!("reading language file '{}'", path.display()), err)
+                })?;
+                let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                stripped
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|&b| b == b'{')
+            }
+        },
+    })
+}
+
 fn load_lang_file(
     ir: &mut InstallerIr,
     path: &Path,
     source_mode: LangSourceArg,
 ) -> Result<u16> {
-    if !path.is_file() {
-        return Err(CliError::InputNotFound(path.to_path_buf()));
-    }
-
-    let use_json = match source_mode {
-        LangSourceArg::Json => true,
-        LangSourceArg::Nlf => false,
-        LangSourceArg::Auto => {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("json") {
-                    true
-                } else if ext.eq_ignore_ascii_case("nlf") {
-                    false
-                } else {
-                    sniff_is_json(path)?
-                }
-            } else {
-                sniff_is_json(path)?
-            }
-        }
-    };
-
-    if use_json {
+    if detect_lang_file_is_json(path, source_mode)? {
         let src = JsonLanguageSource::from_path(path);
         Ok(ir.languages.upsert_source(&src)?)
     } else {
@@ -112,22 +289,63 @@ fn load_lang_file(
     }
 }
 
-fn sniff_is_json(path: &Path) -> Result<bool> {
-    let bytes = fs::read(path)
-        .map_err(|err| CliError::io(format!("reading language file '{}'", path.display()), err))?;
-    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    Ok(stripped
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|&b| b == b'{'))
+fn append_spec_lang_files(
+    spec: &mut InstallerSpec,
+    lang_files: &[PathBuf],
+    source_mode: LangSourceArg,
+) -> Result<Vec<u16>> {
+    let mut ids = Vec::with_capacity(lang_files.len());
+    for path in lang_files {
+        let loaded = if detect_lang_file_is_json(path, source_mode)? {
+            JsonLanguageSource::from_path(path).load()?
+        } else {
+            NlfFileSource::from_path(path).load()?
+        };
+        let lang_id = loaded.lang_id;
+        // Preserve default English (1033) when user attaches extra `--lang-file` onto a spec that
+        // relied on implicit default English.
+        if spec.languages.is_empty() && lang_id != DEFAULT_LANG_ID {
+            spec.languages.push(SpecLanguage {
+                lang_id: DEFAULT_LANG_ID,
+                name: Some("English".to_string()),
+                font_name: None,
+                font_size: None,
+                rtl: false,
+                file: None,
+                strings: Default::default(),
+            });
+        }
+        let abs_path = canonicalize_clean(path);
+        if let Some(existing) = spec.languages.iter_mut().find(|l| l.lang_id == lang_id) {
+            existing.file = Some(abs_path);
+        } else {
+            spec.languages.push(SpecLanguage {
+                lang_id,
+                name: loaded.name,
+                font_name: loaded.font_name,
+                font_size: loaded.font_size,
+                rtl: loaded.rtl,
+                file: Some(abs_path),
+                strings: Default::default(),
+            });
+        }
+        ids.push(lang_id);
+    }
+    Ok(ids)
 }
 
 /// Resolve the working directory for external build hooks (`!packhdr`, `!uninstfinalize`, `!finalize`).
 pub(crate) fn resolve_hook_cwd(
     script_file: Option<&Path>,
+    base_dir: Option<&Path>,
     no_cd: bool,
     nsis_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    if let Some(bd) = base_dir {
+        if !bd.as_os_str().is_empty() && !is_protected_dir(bd, nsis_dir) {
+            return Some(clean_path(bd));
+        }
+    }
     if !no_cd {
         if let Some(script_dir) = script_file
             .map(canonicalize_clean)
@@ -193,19 +411,82 @@ fn promote_staged_file(guard: &mut StageFileGuard, out_path: &Path) -> Result<()
         }
     }
 
-    // On Windows `fs::rename` fails if the destination file already exists.
-    if out_path.exists() {
-        let _ = fs::remove_file(out_path);
+    #[cfg(not(windows))]
+    {
+        match fs::rename(guard.path(), out_path) {
+            Ok(()) => {
+                guard.disarm();
+                Ok(())
+            }
+            Err(_) => {
+                // Cross-device fallback: copy to a sibling temp file next to `out_path`,
+                // then atomically rename so the previous executable is never deleted on error.
+                let sibling_tmp = make_stage_path(out_path);
+                let mut sib_guard = StageFileGuard::new(sibling_tmp);
+                fs::copy(guard.path(), sib_guard.path()).map_err(|err| {
+                    CliError::io(
+                        format!(
+                            "copying staged installer '{}' to '{}'",
+                            guard.path().display(),
+                            sib_guard.path().display()
+                        ),
+                        err,
+                    )
+                })?;
+                fs::rename(sib_guard.path(), out_path).map_err(|err| {
+                    CliError::io(
+                        format!(
+                            "replacing '{}' with staged installer '{}'",
+                            out_path.display(),
+                            sib_guard.path().display()
+                        ),
+                        err,
+                    )
+                })?;
+                sib_guard.disarm();
+                Ok(())
+            }
+        }
     }
 
-    match fs::rename(guard.path(), out_path) {
-        Ok(()) => {
+    #[cfg(windows)]
+    {
+        if fs::rename(guard.path(), out_path).is_ok() {
             guard.disarm();
-            Ok(())
+            return Ok(());
         }
-        Err(_) => {
-            // Cross-device fallback: copy into destination; guard cleans up the staging file on drop.
-            fs::copy(guard.path(), out_path).map_err(|err| {
+
+        // Preserve any existing destination via backup-rename so a failed replace/copy rolls back
+        // instead of deleting the previous working executable.
+        let backup_path = if out_path.exists() {
+            let seq = NEXT_STAGE_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let bak = out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(format!(".rsis_bak_{pid}_{seq}.tmp")))
+                .unwrap_or_else(|| PathBuf::from(format!(".rsis_bak_{pid}_{seq}.tmp")));
+            fs::rename(out_path, &bak).map_err(|err| {
+                CliError::io(
+                    format!(
+                        "moving existing output '{}' aside to backup '{}'",
+                        out_path.display(),
+                        bak.display()
+                    ),
+                    err,
+                )
+            })?;
+            Some(bak)
+        } else {
+            None
+        };
+
+        let replace_res = match fs::rename(guard.path(), out_path) {
+            Ok(()) => {
+                guard.disarm();
+                Ok(())
+            }
+            Err(_) => fs::copy(guard.path(), out_path).map(|_| ()).map_err(|err| {
                 CliError::io(
                     format!(
                         "copying staged installer '{}' to '{}'",
@@ -214,94 +495,31 @@ fn promote_staged_file(guard: &mut StageFileGuard, out_path: &Path) -> Result<()
                     ),
                     err,
                 )
-            })?;
-            Ok(())
-        }
-    }
-}
+            }),
+        };
 
-#[cfg(windows)]
-fn run_cli_shell_command(command: &str, cwd: Option<&Path>) -> io::Result<(i32, String)> {
-    use std::os::windows::process::CommandExt;
-
-    if command.trim().is_empty() {
-        return Ok((1, String::new()));
-    }
-    let comspec = env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
-    let mut cmd = Command::new(comspec);
-    cmd.raw_arg("/C");
-    cmd.raw_arg(format!("IF 1==1 {command}"));
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd.output()?;
-    let code = output.status.code().unwrap_or(-1);
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Ok((code, stderr))
-}
-
-#[cfg(not(windows))]
-fn run_cli_shell_command(command: &str, cwd: Option<&Path>) -> io::Result<(i32, String)> {
-    if command.trim().is_empty() {
-        return Ok((1, String::new()));
-    }
-    let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd.output()?;
-    let code = output.status.code().unwrap_or(-1);
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Ok((code, stderr))
-}
-
-fn run_cli_finalize_hooks(
-    hooks: &[FinalizeHook],
-    target_path: &Path,
-    hook_cwd: Option<&Path>,
-) -> std::result::Result<(), CompileError> {
-    let target_str = target_path.to_string_lossy();
-    for hook in hooks {
-        let expanded_cmd = hook.command.replace("%1", &target_str);
-        let (exit_code, stderr) =
-            run_cli_shell_command(&expanded_cmd, hook_cwd).map_err(|err| {
-                CompileError::HookFailed {
-                    kind: "Finalize",
-                    command: expanded_cmd.clone(),
-                    exit_code: None,
-                    detail: format!("failed to launch command: {err}"),
-                }
-            })?;
-
-        if !hook.cmp_op.check(exit_code, hook.cmp_val) {
-            let mut detail = format!(
-                "returned {exit_code}, failed check '{} {}'",
-                hook.cmp_op.as_str(),
-                hook.cmp_val
-            );
-            let trimmed = stderr.trim();
-            if !trimmed.is_empty() {
-                detail.push_str(": ");
-                detail.push_str(trimmed);
+        match (replace_res, backup_path) {
+            (Ok(()), Some(bak)) => {
+                let _ = fs::remove_file(bak);
+                Ok(())
             }
-            return Err(CompileError::HookFailed {
-                kind: "Finalize",
-                command: expanded_cmd,
-                exit_code: Some(exit_code),
-                detail,
-            });
+            (Ok(()), None) => Ok(()),
+            (Err(err), Some(bak)) => {
+                let _ = fs::rename(&bak, out_path);
+                Err(err)
+            }
+            (Err(err), None) => Err(err),
         }
     }
-    Ok(())
 }
 
-/// Compile `ir` with a strict warning gate when `warn_as_error` is enabled:
-/// stages output to a temporary file via `compile_ir_to_writer`, aborts and deletes the staging
-/// file without touching `out_path` or invoking `!finalize` if any backend or localization
-/// warnings are produced, and promotes + finalizes `out_path` only once the warning gate passes.
+/// Compile `unit` with a strict warning gate when `warn_as_error` is enabled:
+/// stages output to a temporary file via `compile_build_unit_to_writer`, aborts and deletes the
+/// staging file without touching `out_path` or invoking `!finalize` / `!packhdr` if any backend
+/// or localization warnings are produced, and promotes + finalizes `out_path` only once the
+/// warning gate passes.
 pub(crate) fn compile_with_warning_gate<F>(
-    ir: &InstallerIr,
+    unit: BuildUnit,
     compile_opts: &CompileOptions,
     warn_as_error: bool,
     warn_flag: &'static str,
@@ -311,7 +529,7 @@ where
     F: FnMut(&str),
 {
     if !warn_as_error {
-        let report = compile_ir(ir, compile_opts)?;
+        let report = compile_build_unit(unit, compile_opts)?;
         for lw in &report.lang_warnings {
             report_warning(&format!("warning: {lw}"));
         }
@@ -321,10 +539,30 @@ where
         return Ok(report);
     }
 
+    // Abort BEFORE running backend hooks (`!packhdr`, `!uninstfinalize`) when lowering already
+    // emitted warnings.
+    let mut pre_warnings: Vec<String> = Vec::new();
+    for lw in &unit.lang_warnings {
+        let msg = format!("warning: {lw}");
+        report_warning(&msg);
+        pre_warnings.push(msg);
+    }
+    for cw in &unit.warnings {
+        let msg = format!("warning: {cw}");
+        report_warning(&msg);
+        pre_warnings.push(msg);
+    }
+    if !pre_warnings.is_empty() {
+        return Err(CliError::warnings_as_errors_with_details(
+            pre_warnings,
+            warn_flag,
+        ));
+    }
+
     let out_path = compile_opts
         .out_path_override
         .clone()
-        .unwrap_or_else(|| ir.config.out_file.clone());
+        .unwrap_or_else(|| unit.config.out_file.clone());
     let mut stage_guard = StageFileGuard::new(make_stage_path(&out_path));
 
     let stage_file = File::create(stage_guard.path()).map_err(|err| {
@@ -337,7 +575,7 @@ where
         )
     })?;
     let mut writer = BufWriter::with_capacity(STAGE_BUF_CAP, stage_file);
-    let mut report = compile_ir_to_writer(ir, compile_opts, &mut writer)?;
+    let mut report = compile_build_unit_to_writer(unit, compile_opts, &mut writer)?;
     writer.flush().map_err(|err| {
         CliError::io(
             format!(
@@ -349,18 +587,20 @@ where
     })?;
     drop(writer);
 
-    let mut backend_warning_count = 0usize;
+    let mut backend_warnings = Vec::new();
     for lw in &report.lang_warnings {
-        backend_warning_count += 1;
-        report_warning(&format!("warning: {lw}"));
+        let msg = format!("warning: {lw}");
+        report_warning(&msg);
+        backend_warnings.push(msg);
     }
     for cw in &report.warnings {
-        backend_warning_count += 1;
-        report_warning(&format!("warning: {cw}"));
+        let msg = format!("warning: {cw}");
+        report_warning(&msg);
+        backend_warnings.push(msg);
     }
-    if backend_warning_count > 0 {
-        return Err(CliError::warnings_as_errors(
-            backend_warning_count,
+    if !backend_warnings.is_empty() {
+        return Err(CliError::warnings_as_errors_with_details(
+            backend_warnings,
             warn_flag,
         ));
     }
@@ -369,158 +609,377 @@ where
     report.wrote_file = true;
 
     if !compile_opts.finalize.is_empty() {
-        run_cli_finalize_hooks(
+        crate::compiler::hooks::run_finalize_hooks(
+            "Finalize",
             &compile_opts.finalize,
             &out_path,
             compile_opts.hook_cwd.as_deref(),
         )?;
         if let Ok(meta) = fs::metadata(&out_path) {
-            if let Ok(sz) = usize::try_from(meta.len()) {
-                report.total_size = sz;
-            }
+            report.total_size = meta.len();
         }
     }
 
     Ok(report)
 }
 
-/// Execute `rsis build`.
-pub fn run_build(args: BuildArgs) -> Result<()> {
-    if !args.input.is_file() {
-        return Err(CliError::InputNotFound(args.input));
+fn read_stdin_string() -> Result<String> {
+    let mut buf = String::new();
+    io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|err| CliError::io("reading input from stdin", err))?;
+    Ok(buf)
+}
+
+/// Shared loader producing a [`BuildUnit`] + frontend warnings/echoes for `build` and `dump-ir`.
+struct LoadedFrontend {
+    format: ResolvedInputFormat,
+    unit: BuildUnit,
+    warnings: Vec<String>,
+    echoes: Vec<String>,
+    compile_opts: CompileOptions,
+    loaded_lang_ids: Vec<u16>,
+    nsis_dir: Option<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_build_unit(
+    input: Option<&Path>,
+    stdin: bool,
+    format_arg: InputFormatArg,
+    base_dir: Option<&Path>,
+    out_override: Option<&Path>,
+    arch: Option<ArchArg>,
+    compressor: Option<CompressorArg>,
+    solid_override: Option<bool>,
+    level: Option<u32>,
+    dict_size: Option<u32>,
+    defines: &[String],
+    include_dirs: &[PathBuf],
+    lang_files: &[PathBuf],
+    lang_source: LangSourceArg,
+    nsis_dir_arg: Option<&Path>,
+    no_config: bool,
+    no_cd: bool,
+    reproducible: bool,
+) -> Result<LoadedFrontend> {
+    let format = resolve_input_format(input, stdin, format_arg)?;
+    if !stdin {
+        if let Some(p) = input {
+            if !p.is_file() {
+                return Err(CliError::InputNotFound(p.to_path_buf()));
+            }
+        }
     }
 
+    let (define_map, define_nsis_dir) = parse_defines(defines);
+    let nsis_dir = resolve_nsis_dir(nsis_dir_arg, define_nsis_dir.as_deref());
+
     let mut frontend_opts = FrontendOptions {
-        target_arch_override: args.arch.map(Into::into),
-        validate: false, // Validate after applying --lang-file and --arch overrides
+        defines: define_map.clone(),
+        include_dirs: include_dirs.to_vec(),
+        target_arch_override: arch.map(Into::into),
+        validate: false,
         ..FrontendOptions::default()
     };
-    let define_nsis_dir = populate_defines(&args.defines, &mut frontend_opts);
-    if args.no_cd {
+    if let Some(bd) = base_dir {
+        frontend_opts.base_dir = Some(bd.to_path_buf());
+    } else if no_cd {
         frontend_opts.base_dir = env::current_dir().ok();
     }
 
     let env_or_define_epoch = resolve_source_date_epoch(None, &frontend_opts);
-    let effective_epoch = env_or_define_epoch.or(if args.reproducible { Some(0) } else { None });
-
-    let nsis_dir = resolve_nsis_dir(args.nsis_dir.as_deref(), define_nsis_dir.as_deref());
-    let stub_dir = resolve_stub_dir(args.stub_dir.as_deref(), nsis_dir.as_deref());
-    let frontend_kind = resolve_frontend_kind(&args.input, args.frontend)?;
+    let effective_epoch = env_or_define_epoch.or(if reproducible { Some(0) } else { None });
 
     let mut compile_opts = CompileOptions::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut echoes: Vec<String> = Vec::new();
+    let mut loaded_lang_ids: Vec<u16> = Vec::new();
+    let mut spec_base_dir: Option<PathBuf> = None;
 
-    let (mut ir, nsi_warnings, echo_messages): (InstallerIr, Vec<NsiWarning>, Vec<String>) =
-        match frontend_kind {
-            FrontendKind::IrJson => {
-                // Zero `.nsi` parsing: load `InstallerIr` directly from JSON.
-                let mut ir = IrJsonFrontend::new().load(&args.input, &frontend_opts)?;
-                if env_or_define_epoch.is_some() {
-                    ir.config.source_date_epoch = env_or_define_epoch;
-                } else if args.reproducible && ir.config.source_date_epoch.is_none() {
-                    ir.config.source_date_epoch = Some(0);
-                }
-                (ir, Vec::new(), Vec::new())
-            }
-            FrontendKind::Nsi | FrontendKind::Programmatic => {
-                let mut frontend = match &nsis_dir {
-                    Some(dir) => NsiFrontend::with_nsis_dir(dir),
-                    None => NsiFrontend::new(),
-                };
-                frontend = frontend
-                    .no_config(args.no_config)
-                    .source_date_epoch(effective_epoch);
-                let res = frontend.compile_file_detailed(&args.input, &frontend_opts)?;
-                res.apply_hooks_to(&mut compile_opts);
-                (res.ir, res.warnings, res.echo_messages)
-            }
-        };
-
-    // Emit frontend echoes and warnings BEFORE backend compilation so `--warnings-as-errors`
-    // aborts cleanly without ever creating or modifying the output `.exe`.
-    for echo in &echo_messages {
-        println!("{echo}");
-    }
-    for warn in &nsi_warnings {
-        eprintln!("{}", format_nsi_warning(warn));
-    }
-    if args.warnings_as_errors && !nsi_warnings.is_empty() {
-        return Err(CliError::warnings_as_errors(
-            nsi_warnings.len(),
-            "--warnings-as-errors",
-        ));
-    }
-
-    // Load any external language files (--lang-file) via JsonLanguageSource or NlfFileSource
-    let mut loaded_lang_ids = Vec::with_capacity(args.lang_files.len());
-    for lang_file in &args.lang_files {
-        let lang_id = load_lang_file(&mut ir, lang_file, args.lang_source)?;
-        loaded_lang_ids.push(lang_id);
-    }
-
-    // Apply --arch override cleanly (64-bit targets require Unicode)
-    if let Some(arch) = args.arch {
-        let target: TargetArch = arch.into();
-        ir.config.target_arch = target;
-        if target.is_64bit() {
-            ir.config.unicode = true;
+    let unit = match format {
+        ResolvedInputFormat::Toml => {
+            let mut spec = if stdin {
+                let text = read_stdin_string()?;
+                from_str_with_base_dir(&text, SpecFormat::Toml, base_dir.map(Path::to_path_buf))?
+            } else {
+                spec_from_file(input.expect("checked above"))?
+            };
+            let ov = SpecCliOverrides {
+                arch,
+                compressor,
+                solid: solid_override,
+                level,
+                dict_size,
+                effective_epoch,
+                base_dir: base_dir.map(Path::to_path_buf),
+                out_file: None,
+            };
+            apply_spec_overrides(&mut spec, &ov);
+            loaded_lang_ids.extend(append_spec_lang_files(&mut spec, lang_files, lang_source)?);
+            spec_base_dir = spec.base_dir.clone();
+            let effective_base = base_dir.or(spec.base_dir.as_deref());
+            lower_spec_with_base_dir(&spec, effective_base)?
         }
-    }
+        ResolvedInputFormat::Ts => {
+            let ts_opts = TsEvalOptions {
+                base_dir: base_dir.map(Path::to_path_buf),
+                defines: define_map,
+                ..TsEvalOptions::default()
+            };
+            let mut spec = if stdin {
+                let text = read_stdin_string()?;
+                parse_ts_str_with_options(&text, "<stdin>.ts", &ts_opts)?
+            } else {
+                parse_ts_file_with_options(input.expect("checked above"), &ts_opts)?
+            };
+            let ov = SpecCliOverrides {
+                arch,
+                compressor,
+                solid: solid_override,
+                level,
+                dict_size,
+                effective_epoch,
+                base_dir: base_dir.map(Path::to_path_buf),
+                out_file: None,
+            };
+            apply_spec_overrides(&mut spec, &ov);
+            loaded_lang_ids.extend(append_spec_lang_files(&mut spec, lang_files, lang_source)?);
+            spec_base_dir = spec.base_dir.clone();
+            let effective_base = base_dir.or(spec.base_dir.as_deref());
+            lower_spec_with_base_dir(&spec, effective_base)?
+        }
+        ResolvedInputFormat::Nsi => {
+            let mut frontend = match &nsis_dir {
+                Some(dir) => NsiFrontend::with_nsis_dir(dir),
+                None => NsiFrontend::new(),
+            };
+            frontend = frontend
+                .no_config(no_config)
+                .source_date_epoch(effective_epoch);
 
-    // Resolve output path (never implicitly writing into protected D:\NSIS\Examples\)
+            let res = if stdin {
+                let text = read_stdin_string()?;
+                frontend.compile_str_detailed(&text, "<stdin>", &frontend_opts)?
+            } else {
+                frontend.compile_file_detailed(input.expect("checked above"), &frontend_opts)?
+            };
+            res.apply_hooks_to(&mut compile_opts);
+            let mut ir = res.ir;
+            for w in &res.warnings {
+                warnings.push(format_nsi_warning(w));
+            }
+            echoes.extend(res.echo_messages);
+
+            for lang_file in lang_files {
+                let lang_id = load_lang_file(&mut ir, lang_file, lang_source)?;
+                loaded_lang_ids.push(lang_id);
+            }
+
+            apply_ir_overrides(
+                &mut ir,
+                arch,
+                compressor,
+                solid_override,
+                level,
+                dict_size,
+                effective_epoch,
+            );
+            ir.validate()?;
+            lower_nsi_ir(&ir)?
+        }
+    };
+
+    // Resolve output path cleanly (respecting `--out`, `--base-dir`, `--no-cd`, and protected dirs).
     let out_path = resolve_output_path(
-        args.out.as_deref(),
-        &ir.config.out_file,
-        Some(&args.input),
-        args.no_cd,
+        out_override,
+        &unit.config.out_file,
+        input,
+        base_dir,
+        no_cd,
         nsis_dir.as_deref(),
     );
-
-    // Validate finalized IR before backend compilation
-    ir.validate()?;
-
     compile_opts = compile_opts.with_out_path(out_path);
-    if let Some(ref sd) = stub_dir {
-        compile_opts = compile_opts.with_stub_dir(sd);
+    if let Some(bd) = base_dir {
+        compile_opts = compile_opts.with_base_dir(bd);
+    } else if let Some(ref sbd) = spec_base_dir {
+        compile_opts = compile_opts.with_base_dir(sbd);
+    } else if let Some(parent) = input
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        compile_opts = compile_opts.with_base_dir(parent);
     }
     if let Some(ref nd) = nsis_dir {
         compile_opts = compile_opts.with_nsis_dir(nd);
     }
-    if let Some(hook_cwd) = resolve_hook_cwd(Some(&args.input), args.no_cd, nsis_dir.as_deref()) {
+    if let Some(hook_cwd) = resolve_hook_cwd(input, base_dir, no_cd, nsis_dir.as_deref()) {
         compile_opts = compile_opts.with_hook_cwd(hook_cwd);
     }
 
+    Ok(LoadedFrontend {
+        format,
+        unit,
+        warnings,
+        echoes,
+        compile_opts,
+        loaded_lang_ids,
+        nsis_dir,
+    })
+}
+
+/// Execute `rsis build`.
+pub fn run_build(args: BuildArgs) -> Result<()> {
+    let solid_override = if args.solid {
+        Some(true)
+    } else if args.no_solid {
+        Some(false)
+    } else {
+        None
+    };
+
+    let loaded = load_build_unit(
+        args.input.as_deref(),
+        args.stdin,
+        args.format,
+        args.base_dir.as_deref(),
+        args.out.as_deref(),
+        args.arch,
+        args.compressor,
+        solid_override,
+        args.level,
+        args.dict_size,
+        &args.defines,
+        &args.include_dirs,
+        &args.lang_files,
+        args.lang_source,
+        args.nsis_dir.as_deref(),
+        args.no_config,
+        args.no_cd,
+        args.reproducible,
+    )?;
+
+    // Emit frontend echoes and warnings before backend compilation so `-W` aborts cleanly
+    // without touching the output executable.
+    if !args.json {
+        for echo in &loaded.echoes {
+            println!("{echo}");
+        }
+        for warn in &loaded.warnings {
+            eprintln!("{warn}");
+        }
+    }
+    if args.warnings_as_errors && !loaded.warnings.is_empty() {
+        return Err(CliError::warnings_as_errors_with_details(
+            loaded.warnings,
+            "--warnings-as-errors",
+        ));
+    }
+
+    let mut compile_opts = loaded.compile_opts;
+    if let Some(ref stub_path) = args.stub {
+        compile_opts = compile_opts.with_stub_path(stub_path);
+    } else if let Some(stub_dir) =
+        resolve_stub_dir(args.stub_dir.as_deref(), loaded.nsis_dir.as_deref())
+    {
+        compile_opts = compile_opts.with_stub_dir(stub_dir);
+    }
+
+    let target_label = loaded
+        .unit
+        .config
+        .target_arch
+        .nsis_target_name(loaded.unit.config.unicode)
+        .to_string();
+    let codec_label = loaded.unit.config.compression.as_str().to_string();
+    let solid = loaded.unit.config.solid;
+
+    let mut all_warnings = loaded.warnings;
     let report = compile_with_warning_gate(
-        &ir,
+        loaded.unit,
         &compile_opts,
         args.warnings_as_errors,
         "--warnings-as-errors",
-        |msg| eprintln!("{msg}"),
+        |msg| {
+            if !args.json {
+                eprintln!("{msg}");
+            }
+            all_warnings.push(msg.to_string());
+        },
     )?;
 
-    print_build_summary(&ir, frontend_kind, &loaded_lang_ids, &report);
-
-    if args.stats {
-        print_build_stats(&report);
+    if args.json {
+        print_build_json(
+            loaded.format.as_str(),
+            &target_label,
+            &codec_label,
+            solid,
+            &report,
+            all_warnings,
+            loaded.echoes,
+        )?;
+    } else {
+        print_build_summary(
+            loaded.format.as_str(),
+            &target_label,
+            &codec_label,
+            solid,
+            &loaded.loaded_lang_ids,
+            &report,
+        );
+        if args.stats {
+            print_build_stats(&report);
+        }
     }
 
     Ok(())
 }
 
-fn print_build_summary(
-    ir: &InstallerIr,
-    frontend_kind: FrontendKind,
+pub(crate) fn print_build_json(
+    frontend: &str,
+    target: &str,
+    codec: &str,
+    solid: bool,
+    report: &CompileReport,
+    warnings: Vec<String>,
+    echoes: Vec<String>,
+) -> Result<()> {
+    let payload = BuildJsonReport {
+        ok: true,
+        frontend: frontend.to_string(),
+        out_path: report.out_path.display().to_string(),
+        target: target.to_string(),
+        codec: codec.to_string(),
+        solid,
+        stub_source: report.stub_source.clone(),
+        total_size: report.total_size,
+        overlay_offset: report.overlay_offset,
+        overlay_size: report.overlay_size,
+        payload_size: report.payload_size,
+        uncompressed_total_size: report.uncompressed_total_size,
+        header_sha256: hex_32(&report.header_sha256),
+        body_sha256: hex_32(&report.body_sha256),
+        unique_assets: report.datablock_unique_assets,
+        deduplicated_assets: report.datablock_deduplicated_assets,
+        install: report.install.clone(),
+        uninstall: report.uninstall.clone(),
+        warnings,
+        echoes,
+    };
+    let json = serde_json::to_string_pretty(&payload)?;
+    println!("{json}");
+    Ok(())
+}
+
+pub(crate) fn print_build_summary(
+    frontend_label: &str,
+    target: &str,
+    codec: &str,
+    solid: bool,
     loaded_lang_ids: &[u16],
     report: &CompileReport,
 ) {
-    let target = ir.config.target_arch.nsis_target_name(ir.config.unicode);
-    let codec = ir.config.compression.as_str();
-    let framing = if ir.config.solid { "solid" } else { "non-solid" };
-    let frontend_label = match frontend_kind {
-        FrontendKind::Nsi => "nsi",
-        FrontendKind::IrJson => "ir-json",
-        FrontendKind::Programmatic => "programmatic",
-    };
-
+    let framing = if solid { "solid" } else { "non-solid" };
     println!("Output:      {}", report.out_path.display());
     println!("Frontend:    {frontend_label}");
     println!("Target:      {target} ({codec}, {framing})");
@@ -530,192 +989,161 @@ fn print_build_summary(
         println!("Lang files:  loaded LANGID [{}]", ids.join(", "));
     }
     println!(
-        "Install:     {} page(s), {} section(s), {} instruction(s) ({} B), {} B strings, {} lang table(s)",
+        "Install:     {} page(s), {} section(s), {} fn(s), {} instr(s), {} lang(s), {} B manifest",
         report.install.page_count,
         report.install.section_count,
-        report.install.entry_count,
-        report.install.entry_count * ENTRY_SIZE,
-        report.install.string_table_bytes,
-        report.install.lang_table_count,
+        report.install.function_count,
+        report.install.instruction_count,
+        report.install.lang_count,
+        report.install.manifest_uncompressed_bytes,
     );
     if let Some(ref uninst) = report.uninstall {
         println!(
-            "Uninstall:   {} page(s), {} section(s), {} instruction(s) ({} B), {} B strings, {} lang table(s)",
+            "Uninstall:   {} page(s), {} section(s), {} fn(s), {} instr(s), {} lang(s), {} B manifest",
             uninst.page_count,
             uninst.section_count,
-            uninst.entry_count,
-            uninst.entry_count * ENTRY_SIZE,
-            uninst.string_table_bytes,
-            uninst.lang_table_count,
+            uninst.function_count,
+            uninst.instruction_count,
+            uninst.lang_count,
+            uninst.manifest_uncompressed_bytes,
         );
     }
     println!(
-        "Datablock:   {} unique chunk(s) ({} deduplicated)",
-        report.datablock_unique_chunks, report.datablock_deduplicated_assets
+        "Datablock:   {} unique asset(s) ({} deduplicated)",
+        report.datablock_unique_assets, report.datablock_deduplicated_assets
     );
-    match report.crc32 {
-        Some(crc) => println!(
-            "Overlay:     offset 0x{:X}, payload {} B, CRC32 0x{crc:08X}",
-            report.overlay_offset, report.payload_size
-        ),
-        None => println!(
-            "Overlay:     offset 0x{:X}, payload {} B, CRC32 disabled",
-            report.overlay_offset, report.payload_size
-        ),
-    }
+    println!(
+        "RSISPAK v1:  offset 0x{:X}, overlay {} B, body_sha256 {}",
+        report.overlay_offset,
+        report.overlay_size,
+        hex_32(&report.body_sha256)
+    );
     println!("Total size:  {} bytes", report.total_size);
 }
 
 fn print_build_stats(report: &CompileReport) {
     let opts = InspectOptions {
-        ignore_crc: true,
+        ignore_integrity: true,
         disasm: false,
         breakdown: true,
     };
     if let Ok(inspected) = inspect_file_detailed(&report.out_path, opts) {
         if let Some(bd) = inspected.breakdown {
-            print_breakdown_stats(&bd, report);
+            print_breakdown_stats(&bd);
             return;
         }
     }
 
-    // Fallback when a `!finalize` hook wrapped/modified the file beyond standard NSIS structure.
     println!("\n[Build Stats]");
     println!("  PE stub + padding: {} B", report.overlay_offset);
-    println!(
-        "  Header (raw):      {} B",
-        report.install.uncompressed_header_bytes
-    );
-    println!("  Payload (packed):  {} B", report.payload_size);
-    if let Some(ref uninst) = report.uninstall {
-        println!(
-            "  Uninstaller hdr:   {} B",
-            uninst.uncompressed_header_bytes
-        );
-    }
+    println!("  RSISPAK overlay:   {} B", report.overlay_size);
+    println!("  Uncompressed:      {} B", report.uncompressed_total_size);
     println!("  Total EXE:         {} B", report.total_size);
 }
 
-fn print_breakdown_stats(bd: &BreakdownSummary, report: &CompileReport) {
+fn print_breakdown_stats(bd: &BreakdownSummary) {
     let total = bd.total_file_bytes.max(1) as f64;
     let pct = |bytes: u64| (bytes as f64 / total) * 100.0;
-
     println!("\n[Build Stats]");
     println!(
-        "  PE stub:     {:>10} B ({:5.1}%)",
+        "  PE stub:      {:>10} B ({:5.1}%)",
         bd.pe_stub_code_bytes,
-        pct(bd.pe_stub_code_bytes as u64)
+        pct(bd.pe_stub_code_bytes)
     );
     println!(
-        "  PE .rsrc:    {:>10} B ({:5.1}%)",
+        "  PE .rsrc:     {:>10} B ({:5.1}%)",
         bd.pe_rsrc_bytes,
-        pct(bd.pe_rsrc_bytes as u64)
+        pct(bd.pe_rsrc_bytes)
     );
     println!(
-        "  Padding:     {:>10} B ({:5.1}%)",
+        "  Padding:      {:>10} B ({:5.1}%)",
         bd.alignment_padding_bytes,
-        pct(bd.alignment_padding_bytes as u64)
+        pct(bd.alignment_padding_bytes)
     );
+    println!("  PAK header:   {:>10} B", bd.pak_header_bytes);
+    match bd.manifest_stored_bytes {
+        Some(ms) => println!(
+            "  Manifest:     {:>10} B stored / {} B uncompressed",
+            ms, bd.manifest_uncompressed_bytes
+        ),
+        None => println!(
+            "  Manifest:     {} B uncompressed (solid stream)",
+            bd.manifest_uncompressed_bytes
+        ),
+    }
     println!(
-        "  FirstHeader: {:>10} B",
-        bd.first_header_bytes
+        "  Datablock:    {:>10} B stored / {} B unique uncompressed ({} unique, {} dedup, saved {} B)",
+        bd.datablock_stored_bytes,
+        bd.datablock_uncompressed_bytes,
+        bd.unique_asset_count,
+        bd.deduplicated_asset_count,
+        bd.dedup_saved_uncompressed_bytes
     );
-    match bd.header_compressed_bytes {
-        Some(comp) => println!(
-            "  Header:      {:>10} B compressed / {} B uncompressed (strings {} B, langtables {} B)",
-            comp, bd.header_uncompressed_bytes, bd.header_strings_bytes, bd.header_lang_tables_bytes
-        ),
-        None => println!(
-            "  Header:      {:>10} B uncompressed (solid stream; strings {} B, langtables {} B)",
-            bd.header_uncompressed_bytes, bd.header_strings_bytes, bd.header_lang_tables_bytes
-        ),
-    }
-    match bd.datablock_stored_bytes {
-        Some(stored) => println!(
-            "  Datablock:   {:>10} B stored / {} B uncompressed ({} chunk(s), {} deduplicated)",
-            stored,
-            bd.datablock_uncompressed_bytes,
-            report.datablock_unique_chunks,
-            report.datablock_deduplicated_assets,
-        ),
-        None => println!(
-            "  Datablock:   {:>10} B uncompressed (solid stream; {} chunk(s), {} deduplicated)",
-            bd.datablock_uncompressed_bytes,
-            report.datablock_unique_chunks,
-            report.datablock_deduplicated_assets,
-        ),
-    }
-    if let Some(ref uninst) = bd.embedded_uninstaller {
-        match uninst.stored_bytes {
-            Some(stored) => println!(
-                "  Uninstaller: {:>10} B stored / {} B uncompressed ({} chunk(s))",
-                stored, uninst.uncompressed_bytes, uninst.chunk_count
-            ),
-            None => println!(
-                "  Uninstaller: {:>10} B uncompressed (solid stream; {} chunk(s))",
-                uninst.uncompressed_bytes, uninst.chunk_count
-            ),
-        }
-    } else {
-        println!("  Uninstaller:          0 B (none)");
-    }
-    if bd.crc32_bytes > 0 || bd.trailing_data_bytes > 0 {
-        println!(
-            "  Trailer:     {:>10} B (CRC32 {} B, trailing {} B)",
-            bd.crc32_bytes + bd.trailing_data_bytes,
-            bd.crc32_bytes,
-            bd.trailing_data_bytes
-        );
-    }
-    if bd.total_uncompressed_payload_bytes > 0 {
-        let ratio = (bd.payload_compressed_bytes as f64
-            / bd.total_uncompressed_payload_bytes as f64)
-            * 100.0;
-        let saved = bd
-            .total_uncompressed_payload_bytes
-            .saturating_sub(bd.payload_compressed_bytes as u64);
-        println!(
-            "  Compression: {:>10} B / {} B ({:.1}% ratio, saved {} B; dedup saved {} B)",
-            bd.payload_compressed_bytes,
-            bd.total_uncompressed_payload_bytes,
-            ratio,
-            saved,
-            bd.dedup_saved_uncompressed_bytes,
-        );
-    }
-    println!("  Total EXE:   {:>10} B (100.0%)", bd.total_file_bytes);
+    println!("  Asset table:  {:>10} B", bd.asset_table_bytes);
+    println!("  Ratio:        {:>9.1}%", bd.compression_ratio_pct);
+    println!("  Total EXE:    {:>10} B (100.0%)", bd.total_file_bytes);
 }
 
 /// Execute `rsis dump-ir`.
 pub fn run_dump_ir(args: DumpIrArgs) -> Result<()> {
-    if !args.script.is_file() {
-        return Err(CliError::InputNotFound(args.script));
-    }
+    let loaded = load_build_unit(
+        args.input.as_deref(),
+        args.stdin,
+        args.format,
+        args.base_dir.as_deref(),
+        None,
+        args.arch,
+        None,
+        None,
+        None,
+        None,
+        &args.defines,
+        &args.include_dirs,
+        &[],
+        LangSourceArg::Auto,
+        args.nsis_dir.as_deref(),
+        args.no_config,
+        args.no_cd,
+        args.reproducible,
+    )?;
 
-    let mut frontend_opts = FrontendOptions::default();
-    let define_nsis_dir = populate_defines(&args.defines, &mut frontend_opts);
-    if args.no_cd {
-        frontend_opts.base_dir = env::current_dir().ok();
-    }
-
-    let nsis_dir = resolve_nsis_dir(args.nsis_dir.as_deref(), define_nsis_dir.as_deref());
-    let mut frontend = match &nsis_dir {
-        Some(dir) => NsiFrontend::with_nsis_dir(dir),
-        None => NsiFrontend::new(),
-    };
-    frontend = frontend.no_config(args.no_config);
-
-    let compile_res = frontend.compile_file_detailed(&args.script, &frontend_opts)?;
-
-    // Send warnings/echoes to stderr so stdout stays valid JSON when `-o` is omitted.
-    for echo in &compile_res.echo_messages {
+    // Send warnings/echoes to stderr so stdout stays valid JSON/disassembly.
+    for echo in &loaded.echoes {
         eprintln!("{echo}");
     }
-    for warn in &compile_res.warnings {
-        eprintln!("{}", format_nsi_warning(warn));
+    for warn in &loaded.warnings {
+        eprintln!("{warn}");
+    }
+    if args.warnings_as_errors && !loaded.warnings.is_empty() {
+        return Err(CliError::warnings_as_errors_with_details(
+            loaded.warnings,
+            "--warnings-as-errors",
+        ));
     }
 
-    let json = IrJsonFrontend::to_json_pretty(&compile_res.ir)?;
+    let output_text = if args.disasm {
+        format_build_unit_disasm(loaded.format.as_str(), &loaded.unit)
+    } else {
+        let payload = DumpIrOutput {
+            frontend: loaded.format.as_str().to_string(),
+            target: loaded
+                .unit
+                .config
+                .target_arch
+                .nsis_target_name(loaded.unit.config.unicode)
+                .to_string(),
+            codec: loaded.unit.config.compression.as_str().to_string(),
+            solid: loaded.unit.config.solid,
+            out_file: loaded.unit.config.out_file.display().to_string(),
+            install_asset_count: loaded.unit.install_assets.len(),
+            uninstall_asset_count: loaded.unit.uninstall_assets.len(),
+            install_manifest: loaded.unit.install_manifest,
+            uninstall_manifest: loaded.unit.uninstall_manifest,
+        };
+        let mut s = serde_json::to_string_pretty(&payload)?;
+        s.push('\n');
+        s
+    };
 
     if let Some(ref out_path) = args.out {
         if let Some(parent) = out_path.parent() {
@@ -728,20 +1156,87 @@ pub fn run_dump_ir(args: DumpIrArgs) -> Result<()> {
                 })?;
             }
         }
-        let mut with_nl = json;
-        with_nl.push('\n');
-        fs::write(out_path, with_nl).map_err(|err| {
+        fs::write(out_path, output_text.as_bytes()).map_err(|err| {
             CliError::io(
-                format!("writing IR JSON to '{}'", out_path.display()),
+                format!("writing IR output to '{}'", out_path.display()),
                 err,
             )
         })?;
-        eprintln!("Wrote IR JSON to {}", out_path.display());
+        eprintln!("Wrote IR output to {}", out_path.display());
     } else {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{json}")
-            .map_err(|err| CliError::io("writing IR JSON to stdout", err))?;
+        stdout
+            .write_all(output_text.as_bytes())
+            .map_err(|err| CliError::io("writing IR output to stdout", err))?;
     }
 
     Ok(())
+}
+
+pub(crate) fn format_build_unit_disasm(frontend: &str, unit: &BuildUnit) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "; RSIS BuildUnit (frontend={frontend}, target={}, codec={}, solid={})",
+        unit.config.target_arch.nsis_target_name(unit.config.unicode),
+        unit.config.compression.as_str(),
+        unit.config.solid
+    );
+    let _ = writeln!(
+        out,
+        "; Install: {} page(s), {} section(s), {} language(s), {} asset(s)",
+        unit.install_manifest.pages.len(),
+        unit.install_manifest.sections.len(),
+        unit.install_manifest.languages.len(),
+        unit.install_assets.len()
+    );
+    let _ = writeln!(out, "\n[Install VmModule]");
+    out.push_str(&unit.install_manifest.vm.disassemble());
+
+    if let Some(ref uninst) = unit.uninstall_manifest {
+        let _ = writeln!(
+            out,
+            "\n; Uninstall: {} page(s), {} section(s), {} language(s), {} asset(s)",
+            uninst.pages.len(),
+            uninst.sections.len(),
+            uninst.languages.len(),
+            unit.uninstall_assets.len()
+        );
+        let _ = writeln!(out, "[Uninstall VmModule]");
+        out.push_str(&uninst.vm.disassemble());
+    }
+    out
+}
+
+/// Format an [`NsiWarning`] list helper re-exported for `compat_nsi`.
+#[cfg(feature = "makensis-compat")]
+pub(crate) fn format_nsi_warnings(warnings: &[NsiWarning]) -> Vec<String> {
+    warnings.iter().map(format_nsi_warning).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promote_staged_file_replaces_existing_without_losing_data_on_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let existing = tmp.path().join("existing.exe");
+        fs::write(&existing, b"OLD_EXE").unwrap();
+
+        // Missing staging file must leave `existing.exe` completely intact!
+        let missing_stage = tmp.path().join("missing.tmp");
+        let mut bad_guard = StageFileGuard::new(missing_stage);
+        assert!(promote_staged_file(&mut bad_guard, &existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD_EXE");
+
+        // Valid staging file replaces `existing.exe` cleanly.
+        let good_stage = tmp.path().join("good.tmp");
+        fs::write(&good_stage, b"NEW_EXE").unwrap();
+        let mut good_guard = StageFileGuard::new(good_stage.clone());
+        promote_staged_file(&mut good_guard, &existing).expect("promote succeeds");
+        assert_eq!(fs::read(&existing).unwrap(), b"NEW_EXE");
+        assert!(!good_stage.exists());
+    }
 }

@@ -1,0 +1,21 @@
+[package]
+name = "rsis-stub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["zstd"]
+zstd = ["rsis-core/codec-zstd"]
+lzma = ["rsis-core/codec-lzma"]
+all-codecs = ["zstd", "lzma"]
+
+[dependencies]
+rsis-core = { workspace = true, default-features = false }
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
+
+[dev-dependencies]
+rsis-core = { workspace = true, features = ["encode", "codec-zstd", "codec-lzma", "sha2"] }
+tempfile.workspace = true

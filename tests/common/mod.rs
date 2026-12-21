@@ -1,46 +1,63 @@
-//! Shared test harness for the RSIS end-to-end, differential, execution, plugin,
-//! non-NSI/non-NLF, and GUI verification suite.
+//! Shared test harness for the RSIS end-to-end, execution, GUI parity,
+//! non-NSI/non-NLF, and stub hardening verification suites.
 
 #![allow(dead_code)]
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
+use std::io::Cursor;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+#[cfg(not(windows))]
+use std::process::{Child, Command, ExitStatus};
+#[cfg(windows)]
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rsis::compiler::{compile_ir, CompileOptions, CompileReport};
-use rsis::compress::{decompress_nsis_payload, CompressionMethod, NsisPayload};
-use rsis::format::{
-    parse_installer_overlay, BgFont, CommonHeader, CtlColors, Entry, LangTable, Page,
-    ParsedHeaderBlocks, ParsedOverlay, Section,
-};
+use rsis::compiler::{compile_ir, compile_spec, CompileOptions, CompileReport};
+use rsis::compress::{decompress_raw, CompressionMethod, NonSolidReader, SolidStreamReader};
 use rsis::ir::{FrontendOptions, InstallerIr};
 use rsis::nsi::NsiFrontend;
+use rsis::pak::{
+    decode_asset_table, find_overlay, verify_overlay_body, AssetLocation, OverlayLocation,
+    RustSha256, RSISPAK_HEADER_SIZE,
+};
 use rsis::pe::{
     ParsedVersionInfo, PeFile, ResourceEditor, ResourceId, ANY_LANG_ID,
     IMAGE_DIRECTORY_ENTRY_IMPORT, RT_DIALOG, RT_GROUP_ICON, RT_MANIFEST, RT_VERSION,
 };
+use rsis::spec::{from_str_with_base_dir, InstallerSpec, SpecFormat};
+use rsis::ts::parse_ts_str;
+use rsis::vm::RsisManifest;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use windows_sys::core::{GUID, HRESULT};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, MAX_PATH};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
 };
 
+#[cfg(windows)]
 static REG_KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Returns the directory containing compiled Rust `stub` release executables.
+/// Returns the directory containing compiled Rust `stub` release executables (`target/stubs`).
 pub fn stub_dir() -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -53,49 +70,52 @@ pub fn stub_dir() -> PathBuf {
     dir
 }
 
-/// Returns the reference NSIS v3.12 installation directory (`D:\NSIS`).
-pub fn nsis_dir() -> PathBuf {
-    let dir = PathBuf::from(r"D:\NSIS");
-    assert!(
-        dir.is_dir(),
-        "NSIS reference installation not found at '{}'",
-        dir.display()
-    );
-    dir
+/// Returns an optional host NSIS installation directory when explicitly configured via
+/// `RSIS_TEST_NSIS_DIR` or `NSISDIR`, or installed in the standard Windows Program Files location.
+pub fn optional_nsis_dir() -> Option<PathBuf> {
+    for var in ["RSIS_TEST_NSIS_DIR", "NSISDIR"] {
+        if let Some(val) = std::env::var_os(var) {
+            let dir = PathBuf::from(val);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let dir = PathBuf::from(pf).join("NSIS");
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    None
 }
 
-/// Returns the path to `D:\NSIS\makensis.exe`.
-pub fn makensis_exe() -> PathBuf {
-    let exe = nsis_dir().join("makensis.exe");
-    assert!(
-        exe.is_file(),
-        "makensis.exe not found at '{}'",
-        exe.display()
-    );
-    exe
+/// Returns the path to an optional example script under `<NSISDIR>/Examples/<rel>` when present.
+pub fn optional_nsis_example(rel: &str) -> Option<PathBuf> {
+    let path = optional_nsis_dir()?.join("Examples").join(rel);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
 }
 
-/// Returns the path to an example script under `D:\NSIS\Examples\<rel>`.
-pub fn nsis_example(rel: &str) -> PathBuf {
-    let path = nsis_dir().join("Examples").join(rel);
-    assert!(
-        path.is_file(),
-        "NSIS example script not found at '{}'",
-        path.display()
-    );
-    path
-}
-
-/// Builds `CompileOptions` pinned to our genuine Rust `stub` directory and `D:\NSIS`.
+/// Builds `CompileOptions` pinned to our genuine Rust `stub` directory (`target/stubs`),
+/// optionally wiring a host NSIS directory only when configured/installed.
 pub fn rust_stub_compile_options(out_path: &Path) -> CompileOptions {
-    CompileOptions::new()
+    let mut opts = CompileOptions::new()
         .with_stub_dir(stub_dir())
-        .with_nsis_dir(nsis_dir())
-        .with_out_path(out_path)
+        .with_out_path(out_path);
+    if let Some(nsis) = optional_nsis_dir() {
+        opts = opts.with_nsis_dir(nsis);
+    }
+    opts
 }
 
-/// Asserts that `compile_ir` resolved one of our compiled Rust `stub` binaries
-/// from `target/stubs` and did NOT fall back to NSIS's C stubs in `D:\NSIS\Stubs`.
+/// Asserts that `compile_*` resolved one of our compiled Rust `stub` binaries
+/// from `target/stubs` and did NOT fall back to any external directory.
 pub fn assert_used_rust_stub(report: &CompileReport) {
     let stub_src = Path::new(&report.stub_source);
     let canon_stub_dir = fs::canonicalize(stub_dir()).expect("canonicalize stub_dir");
@@ -113,9 +133,42 @@ pub fn assert_used_rust_stub(report: &CompileReport) {
     );
 }
 
+/// Asserts that `bytes` contain ZERO legacy NSIS/Nullsoft branding strings (ASCII or UTF-16LE).
+pub fn assert_no_legacy_branding_strings(bytes: &[u8], label: &str) {
+    for needle in ["NullsoftInst", "Nullsoft.NSIS.exehead", "NSIS Error"] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+            "[{label}] binary contains forbidden ASCII string '{needle}'"
+        );
+        let wide: Vec<u8> = needle
+            .encode_utf16()
+            .flat_map(|cu| cu.to_le_bytes())
+            .collect();
+        assert!(
+            !bytes.windows(wide.len()).any(|w| w == wide.as_slice()),
+            "[{label}] binary contains forbidden UTF-16LE string '{needle}'"
+        );
+    }
+}
+
+/// Asserts that the file at `path` contains ZERO legacy NSIS/Nullsoft branding strings.
+pub fn assert_no_legacy_branding_file(path: &Path) {
+    let bytes = fs::read(path)
+        .unwrap_or_else(|e| panic!("failed to read '{}' for branding scan: {e}", path.display()));
+    assert_no_legacy_branding_strings(&bytes, &path.display().to_string());
+}
+
+/// Builds an `NsiFrontend` configured with an optional host NSIS directory when available (or standalone).
+fn make_nsi_frontend() -> NsiFrontend {
+    match optional_nsis_dir() {
+        Some(dir) => NsiFrontend::with_nsis_dir(dir),
+        None => NsiFrontend::new().no_config(true),
+    }
+}
+
 /// Compiles an `.nsi` script on disk via `NsiFrontend` + `compile_ir` using our Rust `stub`.
 pub fn compile_nsi_file_with_rsis(script: &Path, out_path: &Path) -> (InstallerIr, CompileReport) {
-    let frontend = NsiFrontend::with_nsis_dir(nsis_dir());
+    let frontend = make_nsi_frontend();
     let res = frontend
         .compile_file_detailed(script, &FrontendOptions::default())
         .unwrap_or_else(|e| panic!("rsis::nsi failed to compile '{}': {e}", script.display()));
@@ -144,7 +197,7 @@ pub fn compile_nsi_str_with_options(
     opts: &FrontendOptions,
     out_path: &Path,
 ) -> (InstallerIr, CompileReport) {
-    let frontend = NsiFrontend::with_nsis_dir(nsis_dir());
+    let frontend = make_nsi_frontend();
     let res = frontend
         .compile_str_detailed(script, virtual_name, opts)
         .unwrap_or_else(|e| panic!("rsis::nsi failed to compile '{virtual_name}': {e}"));
@@ -171,105 +224,203 @@ pub fn compile_ir_with_rsis(ir: &InstallerIr, out_path: &Path) -> CompileReport 
     report
 }
 
-/// Compiles an `.nsi` script on disk with reference `D:\NSIS\makensis.exe`, redirecting `OutFile`
-/// into an isolated path via `/XOutFile '...'`.
-pub fn compile_nsi_file_with_makensis(script: &Path, out_path: &Path) -> Output {
-    let out_cmd = format!("/XOutFile '{}'", out_path.display());
-    let output = Command::new(makensis_exe())
-        .arg("/V2")
-        .arg(script)
-        .arg(&out_cmd)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to launch makensis.exe for '{}': {e}", script.display()));
-    assert!(
-        output.status.success(),
-        "makensis failed on '{}' (exit {:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
-        script.display(),
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+/// Compiles a declarative [`InstallerSpec`] via `compile_spec` using our Rust `stub`.
+pub fn compile_spec_with_rsis(spec: &InstallerSpec, out_path: &Path) -> CompileReport {
+    let mut opts = CompileOptions::new()
+        .with_stub_dir(stub_dir())
+        .with_out_path(out_path);
+    if let Some(ref base) = spec.base_dir {
+        opts = opts.with_base_dir(base);
+    }
+    let report = compile_spec(spec, &opts).unwrap_or_else(|e| {
+        panic!(
+            "rsis::compiler failed to compile spec '{}' to '{}': {e}",
+            spec.name,
+            out_path.display()
+        )
+    });
+    assert_used_rust_stub(&report);
     assert!(
         out_path.is_file(),
-        "makensis succeeded on '{}' but output '{}' does not exist",
-        script.display(),
+        "expected compiled executable at '{}'",
         out_path.display()
     );
-    output
+    report
 }
 
-/// Fully parsed binary inspection view of a compiled NSIS/RSIS installer executable.
+/// Compiles an in-memory TOML installer spec using our Rust `stub`.
+pub fn compile_toml_str_with_rsis(
+    toml_src: &str,
+    base_dir: &Path,
+    out_path: &Path,
+) -> (InstallerSpec, CompileReport) {
+    let spec = from_str_with_base_dir(toml_src, SpecFormat::Toml, Some(base_dir.to_path_buf()))
+        .unwrap_or_else(|e| panic!("failed to parse TOML spec: {e}"));
+    spec.validate()
+        .unwrap_or_else(|e| panic!("TOML spec failed validation: {e}"));
+    let report = compile_spec_with_rsis(&spec, out_path);
+    (spec, report)
+}
+
+/// Compiles an in-memory TypeScript/JavaScript installer definition using our Rust `stub`.
+pub fn compile_ts_str_with_rsis(
+    ts_src: &str,
+    virtual_name: &str,
+    base_dir: &Path,
+    out_path: &Path,
+) -> (InstallerSpec, CompileReport) {
+    let spec = parse_ts_str(ts_src, virtual_name, Some(base_dir.to_path_buf()))
+        .unwrap_or_else(|e| panic!("failed to parse TS spec '{virtual_name}': {e}"));
+    spec.validate()
+        .unwrap_or_else(|e| panic!("TS spec '{virtual_name}' failed validation: {e}"));
+    let report = compile_spec_with_rsis(&spec, out_path);
+    (spec, report)
+}
+
+/// Fully parsed binary inspection view of a compiled PE + `RSISPAK` v1 installer executable.
 pub struct ParsedInstaller {
+    pub raw_bytes: Vec<u8>,
     pub pe: PeFile,
     pub resources: ResourceEditor,
-    pub overlay: ParsedOverlay,
-    pub payload: NsisPayload,
-    pub common_header: CommonHeader,
-    pub pages: Vec<Page>,
-    pub sections: Vec<Section>,
-    pub entries: Vec<Entry>,
-    pub strings_raw: Vec<u8>,
-    pub lang_tables: Vec<LangTable>,
-    pub ctl_colors: Vec<CtlColors>,
-    pub bg_font: Option<BgFont>,
+    pub overlay: OverlayLocation,
+    pub manifest: RsisManifest,
+    pub assets: Vec<AssetLocation>,
 }
 
 impl ParsedInstaller {
-    /// Parses an installer executable on disk, validating PE headers, `.rsrc`, overlay signature,
-    /// CRC32, header decompression, and all header blocks via `ParsedHeaderBlocks::parse`.
-    pub fn from_file(
-        path: &Path,
-        method: CompressionMethod,
-        solid: bool,
-        unicode: bool,
-        is_64bit: bool,
-    ) -> Result<Self, String> {
-        let bytes = fs::read(path)
-            .map_err(|e| format!("reading '{}': {e}", path.display()))?;
-        Self::from_bytes(&bytes, method, solid, unicode, is_64bit)
+    /// Parses a PE + `RSISPAK` v1 installer executable on disk, validating PE headers, `.rsrc`,
+    /// `header_sha256`, `body_sha256`, trailing `AssetLocation` table, and binary `RsisManifest`.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let bytes =
+            fs::read(path).map_err(|e| format!("reading '{}': {e}", path.display()))?;
+        Self::from_bytes(&bytes)
     }
 
-    /// Parses an installer executable from raw bytes.
-    pub fn from_bytes(
-        bytes: &[u8],
-        method: CompressionMethod,
-        solid: bool,
-        unicode: bool,
-        is_64bit: bool,
-    ) -> Result<Self, String> {
+    /// Parses a PE + `RSISPAK` v1 installer executable from raw bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let pe = PeFile::parse(bytes).map_err(|e| format!("PeFile::parse: {e}"))?;
         let resources =
             ResourceEditor::from_pe_bytes(bytes).map_err(|e| format!("ResourceEditor: {e}"))?;
-        let overlay =
-            parse_installer_overlay(bytes).map_err(|e| format!("parse_installer_overlay: {e}"))?;
-        let payload = decompress_nsis_payload(overlay.payload(bytes), method, solid)
-            .map_err(|e| format!("decompress_nsis_payload({method:?}, solid={solid}): {e}"))?;
 
-        if payload.header.len() != overlay.first_header.length_of_header as usize {
+        let pe_end_hint = pe
+            .headers()
+            .sections
+            .iter()
+            .map(|s| (s.pointer_to_raw_data as u64) + (s.size_of_raw_data as u64))
+            .max();
+
+        let mut cursor = Cursor::new(bytes);
+        let overlay = find_overlay(&mut cursor, bytes.len() as u64, pe_end_hint, RustSha256::new)
+            .map_err(|e| format!("find_overlay: {e}"))?;
+
+        verify_overlay_body(&mut cursor, &overlay, RustSha256::new(), |_, _| {})
+            .map_err(|e| format!("verify_overlay_body: {e}"))?;
+
+        let tbl_start = overlay.asset_table_file_offset() as usize;
+        let overlay_end = (overlay.offset + overlay.header.overlay_size) as usize;
+        let assets = decode_asset_table(&bytes[tbl_start..overlay_end], overlay.header.asset_count)
+            .map_err(|e| format!("decode_asset_table: {e}"))?;
+
+        let manifest_bytes = if overlay.header.is_solid() {
+            let body = &bytes[overlay.body_offset() as usize..tbl_start];
+            let mut sr = SolidStreamReader::new(Cursor::new(body), overlay.header.codec)
+                .map_err(|e| format!("SolidStreamReader::new: {e}"))?;
+            sr.read_entry_required()
+                .map_err(|e| format!("solid read manifest entry: {e}"))?
+        } else {
+            let man_start = (overlay.offset as usize) + RSISPAK_HEADER_SIZE;
+            let man_end = man_start + (overlay.header.manifest_stored_len as usize);
+            if overlay.header.is_manifest_compressed() {
+                decompress_raw(&bytes[man_start..man_end], overlay.header.codec)
+                    .map_err(|e| format!("decompress_raw manifest: {e}"))?
+            } else {
+                bytes[man_start..man_end].to_vec()
+            }
+        };
+
+        if manifest_bytes.len() != overlay.header.manifest_uncompressed_len as usize {
             return Err(format!(
-                "decompressed header length {} != FirstHeader::length_of_header {}",
-                payload.header.len(),
-                overlay.first_header.length_of_header
+                "decompressed manifest length {} != header.manifest_uncompressed_len {}",
+                manifest_bytes.len(),
+                overlay.header.manifest_uncompressed_len
             ));
         }
 
-        let parsed = ParsedHeaderBlocks::parse(&payload.header, is_64bit, unicode)
-            .map_err(|e| format!("ParsedHeaderBlocks::parse: {e}"))?;
+        let manifest = RsisManifest::decode(&manifest_bytes)
+            .map_err(|e| format!("RsisManifest::decode: {e}"))?;
 
         Ok(Self {
+            raw_bytes: bytes.to_vec(),
             pe,
             resources,
             overlay,
-            payload,
-            common_header: parsed.header,
-            pages: parsed.pages,
-            sections: parsed.sections,
-            entries: parsed.entries,
-            strings_raw: parsed.strings_raw,
-            lang_tables: parsed.lang_tables,
-            ctl_colors: parsed.ctl_colors,
-            bg_font: parsed.bg_font,
+            manifest,
+            assets,
         })
+    }
+
+    /// Compression codec declared in the `RSISPAK` v1 header.
+    pub fn codec(&self) -> CompressionMethod {
+        self.overlay.header.codec
+    }
+
+    /// Whether the `RSISPAK` v1 payload uses solid compression.
+    pub fn is_solid(&self) -> bool {
+        self.overlay.header.is_solid()
+    }
+
+    /// Whether this binary is an uninstaller (`FLAG_UNINSTALLER`).
+    pub fn is_uninstaller(&self) -> bool {
+        self.overlay.header.is_uninstaller()
+    }
+
+    /// Extracts and returns the uncompressed bytes of datablock asset `index`.
+    pub fn read_asset(&self, index: usize) -> Result<Vec<u8>, String> {
+        let loc = self
+            .assets
+            .get(index)
+            .copied()
+            .ok_or_else(|| format!("asset index {index} out of bounds ({})", self.assets.len()))?;
+        let tbl_start = self.overlay.asset_table_file_offset() as usize;
+
+        if self.overlay.header.is_solid() {
+            let body = &self.raw_bytes[self.overlay.body_offset() as usize..tbl_start];
+            let mut sr = SolidStreamReader::new(Cursor::new(body), self.overlay.header.codec)
+                .map_err(|e| format!("SolidStreamReader: {e}"))?;
+            while sr.uncompressed_bytes_read() < loc.offset {
+                let to_skip = loc.offset - sr.uncompressed_bytes_read();
+                sr.skip_bytes(to_skip)
+                    .map_err(|e| format!("solid skip_bytes({to_skip}): {e}"))?;
+            }
+            let data = sr
+                .read_entry_required()
+                .map_err(|e| format!("solid read asset #{index}: {e}"))?;
+            if data.len() as u64 != loc.uncompressed_len {
+                return Err(format!(
+                    "solid asset #{index} length {} != declared {}",
+                    data.len(),
+                    loc.uncompressed_len
+                ));
+            }
+            Ok(data)
+        } else {
+            let db_start = self.overlay.datablock_offset() as usize;
+            let mut nsr = NonSolidReader::new(
+                Cursor::new(&self.raw_bytes[db_start..tbl_start]),
+                self.overlay.header.codec,
+            );
+            let data = nsr
+                .read_chunk_at(loc.offset)
+                .map_err(|e| format!("non-solid read_chunk_at({}): {e}", loc.offset))?;
+            if data.len() as u64 != loc.uncompressed_len {
+                return Err(format!(
+                    "non-solid asset #{index} length {} != declared {}",
+                    data.len(),
+                    loc.uncompressed_len
+                ));
+            }
+            Ok(data)
+        }
     }
 
     /// Returns whether a specific numeric resource `(res_type, name_id)` exists for any language.
@@ -298,9 +449,9 @@ impl ParsedInstaller {
         ids
     }
 
-    /// Lists all Win32 LANGIDs in `NB_LANGTABLES` in table order.
+    /// Lists all Win32 LANGIDs in `RsisManifest::languages` in natural registration order.
     pub fn lang_ids(&self) -> Vec<u16> {
-        self.lang_tables.iter().map(|lt| lt.lang_id).collect()
+        self.manifest.languages.iter().map(|lt| lt.lang_id).collect()
     }
 
     /// Returns whether `RT_VERSION` is present.
@@ -388,10 +539,18 @@ pub fn pe_imported_dlls(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// Asserts that the PE executable at `path` has ZERO dynamic CRT DLL imports
 /// (`VCRUNTIME140.dll` / `vcruntime*.dll`, `api-ms-win-crt-*`, or `ucrtbase.dll`).
 pub fn assert_no_crt_dll_imports(path: &Path) -> Vec<String> {
-    let bytes = fs::read(path)
-        .unwrap_or_else(|e| panic!("failed to read '{}' for PE import inspection: {e}", path.display()));
-    let dlls = pe_imported_dlls(&bytes)
-        .unwrap_or_else(|e| panic!("failed to parse PE import table of '{}': {e}", path.display()));
+    let bytes = fs::read(path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read '{}' for PE import inspection: {e}",
+            path.display()
+        )
+    });
+    let dlls = pe_imported_dlls(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "failed to parse PE import table of '{}': {e}",
+            path.display()
+        )
+    });
     assert!(
         dlls.iter().any(|d| d.eq_ignore_ascii_case("KERNEL32.dll")),
         "expected KERNEL32.dll in import table of '{}', got {:?}",
@@ -409,7 +568,7 @@ pub fn assert_no_crt_dll_imports(path: &Path) -> Vec<String> {
         .collect();
     assert!(
         forbidden.is_empty(),
-        "stub '{}' must have ZERO dynamic CRT DLL imports (+crt-static), but imported {:?} (all imports: {:?})",
+        "stub '{}' must have ZERO dynamic CRT DLL imports (+crt-static / minimal entry), but imported {:?} (all imports: {:?})",
         path.display(),
         forbidden,
         dlls
@@ -501,6 +660,7 @@ impl Drop for ProcessGuard {
 
 /// Spawns a compiled installer/uninstaller executable with raw Windows command-line arguments,
 /// waiting up to `timeout` and terminating cleanly on timeout.
+#[cfg(windows)]
 pub fn run_installer_raw_args(exe: &Path, raw_args: &str, timeout: Duration) -> (u32, ExitStatus) {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null())
@@ -527,15 +687,15 @@ pub fn run_installer_raw_args(exe: &Path, raw_args: &str, timeout: Duration) -> 
 }
 
 /// Runs a compiled installer executable silently (`/S /D=<install_dir>`) using raw Windows
-/// command-line formatting (matching NSIS's requirement that `/D=` is unquoted and last).
-///
-/// Returns `(child_pid, exit_status)` and terminates the child cleanly if `timeout` elapses.
+/// command-line formatting (`/D=` unquoted and last).
+#[cfg(windows)]
 pub fn run_installer_silent(exe: &Path, install_dir: &Path, timeout: Duration) -> (u32, ExitStatus) {
     run_installer_raw_args(exe, &format!("/S /D={}", install_dir.display()), timeout)
 }
 
 /// Runs a compiled uninstaller executable silently (`/S _?=<install_dir>`) in direct waitable
 /// mode, returning `(child_pid, exit_status)`.
+#[cfg(windows)]
 pub fn run_uninstaller_silent(
     uninst_exe: &Path,
     install_dir: &Path,
@@ -549,31 +709,41 @@ pub fn run_uninstaller_silent(
 }
 
 /// Encodes a Rust string slice as a NUL-terminated UTF-16LE wide string for Win32 APIs.
+#[cfg(windows)]
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Decodes a NUL-terminated UTF-16 slice into a Rust `String`.
+#[cfg(windows)]
 pub fn from_wide_nul(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
 }
 
-/// RAII guard for an isolated `HKCU\Software\RSIS_Test_<pid>_<counter>` registry key.
+/// RAII guard for an isolated `HKCU\Software\RSIS_Test_<pid>_<counter>_<tag>` registry key.
 ///
 /// Guarantees recursive deletion of the entire test key tree via `RegDeleteTreeW` on `Drop`
 /// (including during unwind on test failure or panic).
+#[cfg(windows)]
 pub struct HkcuTestKeyGuard {
     subkey: String,
 }
 
+#[cfg(windows)]
 impl HkcuTestKeyGuard {
     /// Reserves a fresh, process- and thread-unique `HKCU` test subkey path.
     pub fn new(tag: &str) -> Self {
         let pid = std::process::id();
         let seq = REG_KEY_COUNTER.fetch_add(1, Ordering::Relaxed);
         let subkey = format!(r"Software\RSIS_Test_{pid}_{seq}_{tag}");
-        // Ensure no stale state exists before the test starts.
+        delete_hkcu_tree(&subkey);
+        Self { subkey }
+    }
+
+    /// Wraps an explicit `HKCU` subkey path (e.g., an isolated ARP `Uninstall\...` key) for cleanup.
+    pub fn wrap(subkey: impl Into<String>) -> Self {
+        let subkey = subkey.into();
         delete_hkcu_tree(&subkey);
         Self { subkey }
     }
@@ -609,8 +779,27 @@ impl HkcuTestKeyGuard {
         };
         hkcu_read_dword(&full, value_name)
     }
+
+    /// Reads a `REG_BINARY` value under `HKCU\<subkey>` (or an optional child subkey).
+    pub fn read_binary(&self, child: Option<&str>, value_name: &str) -> Option<Vec<u8>> {
+        let full = match child {
+            Some(c) if !c.is_empty() => format!(r"{}\{c}", self.subkey),
+            _ => self.subkey.clone(),
+        };
+        hkcu_read_binary(&full, value_name)
+    }
+
+    /// Deletes a single value under `HKCU\<subkey>` (or an optional child subkey).
+    pub fn delete_value(&self, child: Option<&str>, value_name: &str) -> bool {
+        let full = match child {
+            Some(c) if !c.is_empty() => format!(r"{}\{c}", self.subkey),
+            _ => self.subkey.clone(),
+        };
+        hkcu_delete_value(&full, value_name)
+    }
 }
 
+#[cfg(windows)]
 impl Drop for HkcuTestKeyGuard {
     fn drop(&mut self) {
         delete_hkcu_tree(&self.subkey);
@@ -618,6 +807,7 @@ impl Drop for HkcuTestKeyGuard {
 }
 
 /// Recursively deletes `HKCU\<subkey>` if present.
+#[cfg(windows)]
 pub fn delete_hkcu_tree(subkey: &str) {
     let w = to_wide(subkey);
     unsafe {
@@ -626,6 +816,7 @@ pub fn delete_hkcu_tree(subkey: &str) {
 }
 
 /// Returns `true` if `HKCU\<subkey>` can be opened for read access.
+#[cfg(windows)]
 pub fn hkcu_key_exists(subkey: &str) -> bool {
     let w = to_wide(subkey);
     let mut hkey: HKEY = null_mut();
@@ -641,6 +832,7 @@ pub fn hkcu_key_exists(subkey: &str) -> bool {
 }
 
 /// Reads a `REG_SZ` / `REG_EXPAND_SZ` registry value from `HKCU\<subkey>`, returning `(reg_type, value)`.
+#[cfg(windows)]
 pub fn hkcu_read_string(subkey: &str, value_name: &str) -> Option<(u32, String)> {
     let sub_w = to_wide(subkey);
     let val_w = to_wide(value_name);
@@ -692,6 +884,7 @@ pub fn hkcu_read_string(subkey: &str, value_name: &str) -> Option<(u32, String)>
 }
 
 /// Reads a `REG_DWORD` registry value from `HKCU\<subkey>`.
+#[cfg(windows)]
 pub fn hkcu_read_dword(subkey: &str, value_name: &str) -> Option<u32> {
     let sub_w = to_wide(subkey);
     let val_w = to_wide(value_name);
@@ -723,10 +916,81 @@ pub fn hkcu_read_dword(subkey: &str, value_name: &str) -> Option<u32> {
     Some(val)
 }
 
+/// Reads a `REG_BINARY` registry value from `HKCU\<subkey>`.
+#[cfg(windows)]
+pub fn hkcu_read_binary(subkey: &str, value_name: &str) -> Option<Vec<u8>> {
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+
+    let mut reg_type = 0u32;
+    let mut byte_len = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            null_mut(),
+            &mut byte_len,
+        )
+    };
+    if rc != ERROR_SUCCESS || reg_type != REG_BINARY {
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return None;
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    let mut actual_len = byte_len;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut actual_len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate(actual_len as usize);
+    Some(buf)
+}
+
+/// Deletes a single value under `HKCU\<subkey>`.
+#[cfg(windows)]
+pub fn hkcu_delete_value(subkey: &str, value_name: &str) -> bool {
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    let mut hkey: HKEY = null_mut();
+    let rc =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+    if rc != ERROR_SUCCESS {
+        return false;
+    }
+    let del_rc = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    del_rc == ERROR_SUCCESS
+}
+
 // ---------------------------------------------------------------------------
 // COM IShellLinkW + IPersistFile shortcut inspection (verifies .lnk resolves)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 const CLSID_SHELL_LINK: GUID = GUID {
     data1: 0x0002_1401,
     data2: 0x0000,
@@ -734,6 +998,7 @@ const CLSID_SHELL_LINK: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
+#[cfg(windows)]
 const IID_ISHELL_LINK_W: GUID = GUID {
     data1: 0x0002_14F9,
     data2: 0x0000,
@@ -741,6 +1006,7 @@ const IID_ISHELL_LINK_W: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
+#[cfg(windows)]
 const IID_IPERSIST_FILE: GUID = GUID {
     data1: 0x0000_010B,
     data2: 0x0000,
@@ -748,11 +1014,13 @@ const IID_IPERSIST_FILE: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
+#[cfg(windows)]
 #[repr(C)]
 struct IShellLinkW {
     vtbl: *const IShellLinkWVtbl,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct IShellLinkWVtbl {
     query_interface:
@@ -786,11 +1054,13 @@ struct IShellLinkWVtbl {
     set_path: unsafe extern "system" fn(*mut IShellLinkW, *const u16) -> HRESULT,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct IPersistFile {
     vtbl: *const IPersistFileVtbl,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct IPersistFileVtbl {
     query_interface:
@@ -806,6 +1076,7 @@ struct IPersistFileVtbl {
 }
 
 /// Resolved properties read from a Windows `.lnk` shell shortcut.
+#[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedShortcut {
     pub target_path: String,
@@ -816,6 +1087,7 @@ pub struct ResolvedShortcut {
 
 /// Loads a `.lnk` file via Windows COM (`IShellLinkW` + `IPersistFile`) and reads its target,
 /// arguments, description, and working directory.
+#[cfg(windows)]
 pub fn resolve_shortcut(lnk_path: &Path) -> Result<ResolvedShortcut, String> {
     let lnk_w = to_wide(&lnk_path.to_string_lossy());
     unsafe {

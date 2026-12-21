@@ -2,14 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+use rsis::common::DEFAULT_LANG_ID;
 use rsis::compress::CompressionMethod;
 use rsis::ir::{
-    AddResourceMode, BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode,
-    DirVerifyMode, FrontendKind, FrontendOptions, InstallColorsSpec, InstallerFrontend, IntOpKind,
-    IrInstruction, IrStmt, JumpTarget, LayoutUnit, LicenseBgColor, LicenseData,
-    LicenseForceSelection, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PageKind, PushPopOp,
-    RegRoot, RegWriteValue, ResourcePatch, SectionRef, SectionSetMode, ShowDetailsMode,
-    SilentInstallMode, SilentUninstallMode, TargetArch, VarRef,
+    AddResourceMode, BrandingTrimMode, BuiltinPluginCall, BuiltinVar, CallTarget, CompressMode,
+    CrcCheckMode, DirVerifyMode, FrontendKind, FrontendOptions, InstallColorsSpec,
+    InstallerFrontend, IntOpKind, IntWidth, IrInstruction, IrStmt, JumpTarget, LayoutUnit,
+    LicenseBgColor, LicenseData, LicenseForceSelection, MessageBoxFlags, MessageBoxReturn,
+    OverwriteMode, PageKind, PushPopOp, RegRoot, RegWriteValue, ResourcePatch, SectionRef,
+    SectionSetMode, ShowDetailsMode, SilentInstallMode, SilentUninstallMode, TargetArch, VarRef,
 };
 use rsis::lang::NlfStringId;
 use rsis::nsi::compiler::{system_time_to_filetime, unix_secs_to_filetime};
@@ -20,10 +21,8 @@ use rsis::nsi::lexer::{
 };
 use rsis::nsi::preproc::{format_intfmt, PreprocState};
 use rsis::nsi::{NsiError, NsiFrontend, PluginTarget};
-use rsis::pe::{
-    DpiAware, ExecutionLevel, LongPathAware, ResourceEditor, IDD_INST, IMAGE_FILE_MACHINE_AMD64,
-    IMAGE_FILE_MACHINE_ARM64, NSIS_DEFAULT_LANG, RT_DIALOG,
-};
+use rsis::pe::{DpiAware, ExecutionLevel, LongPathAware, ResourceEditor, IDD_INST, RT_DIALOG};
+use rsis::vm::{NsDialogOp, SystemIntrinsicOp, UserInfoOp};
 
 fn compile_mem(script: &str) -> rsis::nsi::CompileResult {
     let fe = NsiFrontend::new().no_config(true);
@@ -802,75 +801,27 @@ SectionEnd
     assert!(ir.resources.manifest.gdi_scaling);
     assert!(ir.resources.manifest.disable_window_filtering);
 
-    // ANSI mode must reject `FileWriteUTF16LE`
-    let ansi_bad = r#"
+    // `Unicode false` emits a deprecation warning and upgrades to Unicode (`NSIS_CHAR_SIZE = 2`).
+    let ansi_upgrade = r#"
 Unicode false
-!assert ${NSIS_CHAR_SIZE} = 1 "ansi char size"
-OutFile "ansi.exe"
+!assert ${NSIS_CHAR_SIZE} = 2 "RSIS upgrades Unicode false to Unicode"
+OutFile "unicode_upgraded.exe"
 Section "S"
-  FileWriteUTF16LE $0 "nope"
+  FileWriteUTF16LE $0 "ok"
 SectionEnd
 "#;
-    assert!(fe
-        .compile_str_detailed(ansi_bad, "ansi_bad.nsi", &FrontendOptions::default())
-        .is_err());
-}
-
-/// Build a minimal valid PE32+ (64-bit) DLL exporting a single named function (`func_name`).
-fn make_minimal_pe64_dll(func_name: &str) -> Vec<u8> {
-    let mut buf = vec![0u8; 0x600];
-    // DOS header
-    buf[0..2].copy_from_slice(b"MZ");
-    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
-
-    // PE signature + COFF header at 0x80
-    let pe = 0x80usize;
-    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
-    let coff = pe + 4;
-    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
-    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
-    buf[coff + 16..coff + 18].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 240
-    buf[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes()); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-
-    // PE32+ Optional Header at coff + 20 = 0x98
-    let opt = coff + 20;
-    buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ magic
-    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
-    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
-    buf[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
-    buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
-    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
-    // Export DataDirectory (index 0) at opt + 112: RVA = 0x1000, Size = 0x100
-    buf[opt + 112..opt + 116].copy_from_slice(&0x1000u32.to_le_bytes());
-    buf[opt + 116..opt + 120].copy_from_slice(&0x100u32.to_le_bytes());
-
-    // Section header `.edata` at opt + 0xF0 = 0x188
-    let sec = opt + 0xF0;
-    buf[sec..sec + 6].copy_from_slice(b".edata");
-    buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes()); // VirtualSize
-    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
-    buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
-    buf[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
-
-    // Export Directory at file offset 0x200 (RVA 0x1000)
-    let ed = 0x200usize;
-    buf[ed + 12..ed + 16].copy_from_slice(&0x1080u32.to_le_bytes()); // Name RVA
-    buf[ed + 16..ed + 20].copy_from_slice(&1u32.to_le_bytes()); // Base = 1
-    buf[ed + 20..ed + 24].copy_from_slice(&1u32.to_le_bytes()); // NumberOfFunctions = 1
-    buf[ed + 24..ed + 28].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames = 1
-    buf[ed + 28..ed + 32].copy_from_slice(&0x1040u32.to_le_bytes()); // AddressOfFunctions RVA
-    buf[ed + 32..ed + 36].copy_from_slice(&0x1050u32.to_le_bytes()); // AddressOfNames RVA
-    buf[ed + 36..ed + 40].copy_from_slice(&0x1060u32.to_le_bytes()); // AddressOfNameOrdinals RVA
-
-    buf[ed + 0x40..ed + 0x44].copy_from_slice(&0x1000u32.to_le_bytes()); // func RVA
-    buf[ed + 0x50..ed + 0x54].copy_from_slice(&0x1090u32.to_le_bytes()); // name[0] RVA
-    buf[ed + 0x60..ed + 0x62].copy_from_slice(&0u16.to_le_bytes()); // ordinal[0] = 0
-    buf[ed + 0x80..ed + 0x8B].copy_from_slice(b"System.dll\0");
-    let fn_bytes = func_name.as_bytes();
-    buf[ed + 0x90..ed + 0x90 + fn_bytes.len()].copy_from_slice(fn_bytes);
-    buf[ed + 0x90 + fn_bytes.len()] = 0;
-
-    buf
+    let upgraded = fe
+        .compile_str_detailed(ansi_upgrade, "ansi_upgrade.nsi", &FrontendOptions::default())
+        .expect("Unicode false upgrades cleanly to Unicode with warning");
+    assert!(upgraded.ir.config.unicode);
+    assert!(
+        upgraded
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("Unicode-only")),
+        "expected Unicode-only upgrade warning, got {:?}",
+        upgraded.warnings
+    );
 }
 
 #[test]
@@ -1197,13 +1148,10 @@ SectionEnd
 }
 
 #[test]
-fn c5_intptrop_x64_and_h7_plugin_add_size_false_and_target_arch_override() {
+fn c5_intptrop_x64_builtin_plugins_and_target_arch_override() {
     let dir = tempfile::tempdir().unwrap();
-    let plug_x64 = dir.path().join("Plugins").join("amd64-unicode");
-    fs::create_dir_all(&plug_x64).unwrap();
-    fs::write(plug_x64.join("System.dll"), make_minimal_pe64_dll("Int64Op")).unwrap();
 
-    // Test CLI hook #1 (`target_arch_override`) + C5 (`IntPtrOp` on 64-bit) + H7 (`add_size: false`)
+    // Test CLI hook #1 (`target_arch_override`) + `IntPtrOp` native IR width + built-in `System::Int64Op`
     let script = r#"
 !assert ${NSIS_PTR_SIZE} = 8 "target_arch_override sets NSIS_PTR_SIZE=8 before script"
 !assert "${NSIS_CPU}" == "amd64" "target_arch_override sets NSIS_CPU=amd64"
@@ -1217,6 +1165,8 @@ Section "Main"
   IntPtrOp $0 $1 + 16
   IntPtrOp $2 $0 ~
   IntPtrOp $3 $2 !
+  System::Int64Op 100 + 200
+  Pop $4
 SectionEnd
 "#;
 
@@ -1225,7 +1175,7 @@ SectionEnd
         target_arch_override: Some(TargetArch::X64),
         ..Default::default()
     };
-    let fe = NsiFrontend::with_nsis_dir(dir.path()).no_config(true);
+    let fe = NsiFrontend::new().no_config(true);
     let res = fe
         .compile_str_detailed(script, "x64_intptr.nsi", &opts)
         .unwrap();
@@ -1234,37 +1184,30 @@ SectionEnd
     assert!(res.ir.config.unicode);
     let body = &res.ir.install.sections[0].body;
 
-    // C5: Should have emitted 3 `System::Int64Op` calls + 3 `Pop`s, and NO `IrInstruction::IntOp`.
-    assert!(!body
+    // IntPtrOp emits native pointer-width `IrInstruction::IntOp { width: IntWidth::Ptr, .. }`
+    let ptr_intops = body
         .iter()
-        .any(|s| matches!(s, IrStmt::Instruction(IrInstruction::IntOp { .. }))));
-    let dll_calls = body
-        .iter()
-        .filter(|s| matches!(
-            s,
-            IrStmt::Instruction(IrInstruction::RegisterDll { function, .. })
-                if function.as_str() == "Int64Op"
-        ))
+        .filter(|s| {
+            matches!(
+                s,
+                IrStmt::Instruction(IrInstruction::IntOp {
+                    width: IntWidth::Ptr,
+                    ..
+                })
+            )
+        })
         .count();
-    assert_eq!(dll_calls, 3);
-    // C5 `~` expands to `^ 0xFFFFFFFFFFFFFFFF`
+    assert_eq!(ptr_intops, 3);
+
+    // Built-in `System::Int64Op` emits `IrInstruction::BuiltinPluginCall` with zero external DLL assets!
     assert!(body.iter().any(|s| matches!(
         s,
-        IrStmt::Instruction(IrInstruction::PushPop(PushPopOp::Push(expr)))
-            if expr.as_str() == "0xFFFFFFFFFFFFFFFF"
-    )));
-    assert!(body.iter().any(|s| matches!(
-        s,
-        IrStmt::Instruction(IrInstruction::PushPop(PushPopOp::Pop(VarRef::Builtin(BuiltinVar::V0))))
-    )));
-    // H7: Plugin DLL `ExtractFile` must have `add_size == false`
-    assert!(body.iter().any(|s| matches!(
-        s,
-        IrStmt::Instruction(IrInstruction::ExtractFile {
-            add_size: false,
+        IrStmt::Instruction(IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::System(SystemIntrinsicOp::Int64Op),
             ..
         })
     )));
+    assert!(res.ir.datablock.is_empty());
 }
 
 #[test]
@@ -1562,7 +1505,7 @@ SectionEnd
 }
 
 #[test]
-fn h6_h11_warn_h14_m1_and_plugin_override_eviction() {
+fn h6_h11_warn_h14_m1_and_external_plugin_rejection() {
     let dir = tempfile::tempdir().unwrap();
 
     // H11 warning when Uninstall section exists without WriteUninstaller
@@ -1579,46 +1522,57 @@ fn h6_h11_warn_h14_m1_and_plugin_override_eviction() {
         .iter()
         .any(|w| w.message.contains("WriteUninstaller never used")));
 
-    // H6: `!addplugindir` without target switch defaults to current target ONLY (x86-unicode, not x64)
-    // Plus M-plugin override: second dir's `Demo.dll` exporting `NewFunc` evicts first dir's `OldFunc`!
-    // Plus `ReserveFile /plugin *.dll` finds DLLs in `!addplugindir` dirs!
-    let pdir1 = dir.path().join("p1");
-    let pdir2 = dir.path().join("p2");
-    fs::create_dir_all(&pdir1).unwrap();
-    fs::create_dir_all(&pdir2).unwrap();
-    fs::write(pdir1.join("Demo.dll"), make_minimal_pe64_dll("OldFunc")).unwrap();
-    fs::write(pdir2.join("Demo.dll"), make_minimal_pe64_dll("NewFunc")).unwrap();
-
     let opts_x64 = FrontendOptions {
         base_dir: Some(dir.path().to_path_buf()),
         target_arch_override: Some(TargetArch::X64),
         ..Default::default()
     };
-    let ok_script = r#"
-OutFile "plug_ovr.exe"
-!addplugindir "p1"
-!addplugindir "p2"
-ReserveFile /plugin *.dll
+
+    // External NSIS `.dll` plugins and `ReserveFile /plugin` are rejected in RSIS!
+    let external_plugin_script = r#"
+OutFile "plug_ext.exe"
 Section "Main"
   Demo::NewFunc
 SectionEnd
 "#;
-    let res_ok = fe
-        .compile_str_detailed(ok_script, "plug_ovr.nsi", &opts_x64)
-        .unwrap();
-    assert!(!res_ok.ir.datablock.is_empty());
+    assert!(fe
+        .compile_str_detailed(external_plugin_script, "plug_ext.nsi", &opts_x64)
+        .is_err());
 
-    // Stale `OldFunc` from overridden `p1/Demo.dll` must have been evicted!
-    let stale_script = r#"
-OutFile "plug_stale.exe"
-!addplugindir "p1"
-!addplugindir "p2"
+    let reserve_plugin_err = r#"
+OutFile "reserve_plug.exe"
+ReserveFile /plugin *.dll
 Section "Main"
-  Demo::OldFunc
+  Nop
 SectionEnd
 "#;
     assert!(fe
-        .compile_str_detailed(stale_script, "plug_stale.nsi", &opts_x64)
+        .compile_str_detailed(reserve_plugin_err, "reserve_plug.nsi", &opts_x64)
+        .is_err());
+
+    let reserve_plugin_nonfatal = r#"
+OutFile "reserve_plug_nf.exe"
+ReserveFile /nonfatal /plugin *.dll
+Section "Main"
+  Nop
+SectionEnd
+"#;
+    let nf_res = fe
+        .compile_str_detailed(reserve_plugin_nonfatal, "reserve_plug_nf.nsi", &opts_x64)
+        .expect("ReserveFile /nonfatal /plugin warns instead of erroring");
+    assert!(nf_res
+        .warnings
+        .iter()
+        .any(|w| w.message.contains("external NSIS plugin DLLs")));
+
+    let callinstdll_err = r#"
+OutFile "callinstdll.exe"
+Section "Main"
+  CallInstDLL "$PLUGINSDIR\foo.dll" MyFunc
+SectionEnd
+"#;
+    assert!(fe
+        .compile_str_detailed(callinstdll_err, "callinstdll.nsi", &opts_x64)
         .is_err());
 
     // H14: `!execute` spawns directly without `cmd /C`, so shell built-in `"exit 0"` returns -1
@@ -1657,15 +1611,6 @@ SectionEnd
         .expect("File must record timestamp");
     let ticks = ((file_ts.high as u64) << 32) | (file_ts.low as u64);
     assert_eq!(ticks % 20_000_000, 0, "File timestamp must be rounded to 2s FAT boundary");
-}
-
-/// Build a minimal valid PE32+ (64-bit) DLL with an explicit COFF `Machine` (`AMD64` or `ARM64`)
-/// exporting a single named function (`func_name`).
-fn make_minimal_pe64_dll_with_machine(machine: u16, func_name: &str) -> Vec<u8> {
-    let mut buf = make_minimal_pe64_dll(func_name);
-    let coff = 0x80usize + 4;
-    buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
-    buf
 }
 
 #[test]
@@ -1762,13 +1707,15 @@ SectionEnd
     assert!(ir.datablock[3].for_uninstaller);
     assert_eq!(ir.datablock[3].compress_mode, Some(CompressMode::Force));
 
-    // Solid + LZMA warnings: SetCompressionLevel with LZMA (8025) & SetCompress off in solid mode (8021)
+    // Solid mode warnings: SetCompressionLevel after data compressed in solid mode (8025)
+    // and SetCompress off in solid mode (8021).
     let warn_script = r#"
 OutFile "lzma_solid_warn.exe"
 SetCompressor /SOLID lzma
-SetCompressionLevel 5
 SetCompress off
 Section "S"
+  File "f1.bin"
+  SetCompressionLevel 5
 SectionEnd
 "#;
     let warn_res = fe
@@ -1778,8 +1725,8 @@ SectionEnd
         warn_res
             .warnings
             .iter()
-            .any(|w| w.code == Some(8025) && w.message.contains("LZMA")),
-        "expected SetCompressionLevel LZMA warning 8025, got: {:?}",
+            .any(|w| w.code == Some(8025) && w.message.contains("compress whole")),
+        "expected SetCompressionLevel solid warning 8025, got: {:?}",
         warn_res.warnings
     );
     assert!(
@@ -1892,30 +1839,8 @@ SectionEnd
 }
 
 #[test]
-fn wave2b_arm64_target_and_plugin_machine_validation() {
+fn wave2b_arm64_target_and_builtin_plugins() {
     let dir = tempfile::tempdir().unwrap();
-    let plug_arm64 = dir.path().join("Plugins").join("arm64-unicode");
-    let plug_amd64 = dir.path().join("Plugins").join("amd64-unicode");
-    fs::create_dir_all(&plug_arm64).unwrap();
-    fs::create_dir_all(&plug_amd64).unwrap();
-
-    // Place a valid ARM64 DLL and a MISMATCHED AMD64 DLL inside `Plugins/arm64-unicode/`
-    fs::write(
-        plug_arm64.join("GoodArm.dll"),
-        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_ARM64, "HelloArm"),
-    )
-    .unwrap();
-    fs::write(
-        plug_arm64.join("WrongAmd.dll"),
-        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_AMD64, "HelloAmd"),
-    )
-    .unwrap();
-    // Place a MISMATCHED ARM64 DLL inside `Plugins/amd64-unicode/`
-    fs::write(
-        plug_amd64.join("WrongArm.dll"),
-        make_minimal_pe64_dll_with_machine(IMAGE_FILE_MACHINE_ARM64, "HelloArm"),
-    )
-    .unwrap();
 
     assert_eq!(
         PluginTarget::parse_nsis("arm64-unicode"),
@@ -1923,14 +1848,14 @@ fn wave2b_arm64_target_and_plugin_machine_validation() {
     );
     assert_eq!(PluginTarget::Arm64Unicode.dir_name(), "arm64-unicode");
 
-    let fe = NsiFrontend::with_nsis_dir(dir.path()).no_config(true);
+    let fe = NsiFrontend::new().no_config(true);
     let opts = FrontendOptions {
         base_dir: Some(dir.path().to_path_buf()),
         ..Default::default()
     };
 
     // 1. `CPU arm64` sets TargetArch::Arm64, Unicode=true, NSIS_CPU="arm64", NSIS_PTR_SIZE=8, NSIS_ARM64=1,
-    //    and loads valid ARM64 plugin DLL.
+    //    and built-in native plugins work cleanly with zero DLL files on disk.
     let arm64_ok = r#"
 CPU arm64
 !assert "${NSIS_CPU}" S== "arm64" "NSIS_CPU"
@@ -1946,41 +1871,56 @@ CPU arm64
 
 OutFile "arm64_app.exe"
 Section "Main"
-  GoodArm::HelloArm
+  nsDialogs::Create 1018
+  Pop $0
+  UserInfo::GetAccountType
+  Pop $1
+  System::Int64Op 21 * 2
+  Pop $2
 SectionEnd
 "#;
     let res = fe
         .compile_str_detailed(arm64_ok, "arm64.nsi", &opts)
-        .expect("ARM64 script with matching ARM64 plugin must compile");
+        .expect("ARM64 script with built-in plugins must compile");
     assert_eq!(res.ir.config.target_arch, TargetArch::Arm64);
     assert!(res.ir.config.unicode);
-    assert!(res
-        .ir
-        .plugins
-        .iter()
-        .any(|p| p.name == "GoodArm" && p.target_arch == Some(TargetArch::Arm64)));
+    let body = &res.ir.install.sections[0].body;
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::NsDialogs(NsDialogOp::Create),
+            ..
+        })
+    )));
+    assert!(body.iter().any(|s| matches!(
+        s,
+        IrStmt::Instruction(IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::UserInfo(UserInfoOp::GetAccountType),
+            ..
+        })
+    )));
 
-    // 2. `Unicode false` on ARM64 must be rejected (`target_arch.is_64bit()`)
-    let arm64_ansi_err = "CPU arm64\nUnicode false\nOutFile x.exe\nSection S\nSectionEnd\n";
+    // 2. `Unicode false` on ARM64 emits deprecation warning and stays Unicode
+    let arm64_ansi_warn = "CPU arm64\nUnicode false\nOutFile x.exe\nSection S\nSectionEnd\n";
+    let res_ansi = fe
+        .compile_str_detailed(arm64_ansi_warn, "arm64_ansi.nsi", &opts)
+        .expect("Unicode false upgrades cleanly with warning");
+    assert!(res_ansi.ir.config.unicode);
+    assert!(res_ansi
+        .warnings
+        .iter()
+        .any(|w| w.message.contains("Unicode-only")));
+
+    // 3. Unknown/external plugins are rejected on all targets
+    let arm64_ext = "Target arm64-unicode\nOutFile x.exe\nSection S\nExternalDll::Call\nSectionEnd\n";
     assert!(fe
-        .compile_str_detailed(arm64_ansi_err, "arm64_ansi.nsi", &opts)
+        .compile_str_detailed(arm64_ext, "ext_arm64.nsi", &opts)
         .is_err());
 
-    // 3. Mismatched AMD64 DLL in `Plugins/arm64-unicode/` must NOT be accepted on ARM64 target!
-    let arm64_wrong_dll = "Target arm64-unicode\nOutFile x.exe\nSection S\nWrongAmd::HelloAmd\nSectionEnd\n";
-    assert!(
-        fe.compile_str_detailed(arm64_wrong_dll, "wrong_amd.nsi", &opts)
-            .is_err(),
-        "AMD64 DLL must be rejected for ARM64 target"
-    );
-
-    // 4. Mismatched ARM64 DLL in `Plugins/amd64-unicode/` must NOT be accepted on AMD64 target!
-    let amd64_wrong_dll = "Target amd64-unicode\nOutFile x.exe\nSection S\nWrongArm::HelloArm\nSectionEnd\n";
-    assert!(
-        fe.compile_str_detailed(amd64_wrong_dll, "wrong_arm.nsi", &opts)
-            .is_err(),
-        "ARM64 DLL must be rejected for AMD64 target"
-    );
+    let amd64_ext = "Target amd64-unicode\nOutFile x.exe\nSection S\nExternalDll::Call\nSectionEnd\n";
+    assert!(fe
+        .compile_str_detailed(amd64_ext, "ext_amd64.nsi", &opts)
+        .is_err());
 }
 
 /// Build a minimal valid PE32 executable containing an `.rsrc` section with `RT_DIALOG` `IDD_INST`.
@@ -2022,7 +1962,7 @@ fn make_minimal_ui_pe() -> Vec<u8> {
 
     // Insert a valid minimal 24-byte `DLGTEMPLATE` at `RT_DIALOG` / `IDD_INST`
     let mut re = ResourceEditor::from_pe_bytes(&buf).unwrap();
-    re.update_resource(RT_DIALOG, IDD_INST, NSIS_DEFAULT_LANG, vec![0u8; 24]);
+    re.update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, vec![0u8; 24]);
     re.save().unwrap()
 }
 
@@ -2178,6 +2118,7 @@ SectionEnd
 
     #[cfg(feature = "compiler")]
     {
+        use rsis::compiler::NsiCompileResultHooksExt;
         let mut comp_opts = rsis::compiler::CompileOptions::new();
         hook_res.apply_hooks_to(&mut comp_opts);
         assert_eq!(
@@ -2192,4 +2133,541 @@ SectionEnd
             rsis::compiler::HookExitCmp::NotEqual
         );
     }
+}
+
+// ============================================================================
+// Wave 1 Bug Reproduction & Regression Tests (H1-H4, M1-M4, M6-M7, L1-L5)
+// ============================================================================
+
+fn parse_str(script: &str) -> rsis::nsi::Result<rsis::nsi::CompileResult> {
+    NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(script, "wave1.nsi", &FrontendOptions::default())
+}
+
+#[test]
+fn h1_utf8_prefix_and_suffix_do_not_panic() {
+    let fe = NsiFrontend::new().no_config(true);
+    let opts = FrontendOptions::default();
+
+    // `!include` with multibyte UTF-8 where byte index 9 splits a char (`tok[..9]` panic)
+    let err = fe
+        .compile_str_detailed("!include \"ééééé\" \"x\"\nOutFile a.exe\nSection S\nSectionEnd\n", "h1_inc.nsi", &opts)
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // `!appendfile` with multibyte UTF-8 where byte index 9 splits a char (`p[..9]` panic)
+    let tmp = tempfile::tempdir().unwrap();
+    let opts_tmp = FrontendOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let res = fe.compile_str_detailed(
+        "!appendfile \"ééééé\" \"x\"\nOutFile a.exe\nSection S\nSectionEnd\n",
+        "h1_app.nsi",
+        &opts_tmp,
+    );
+    assert!(res.is_ok(), "unexpected error: {res:?}");
+
+    // `System::Call` and `ReserveFile /plugin` with multibyte UTF-8 (`strip_dll_ext` panic)
+    let reg = rsis::nsi::PluginRegistry::default();
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["éaé::Func()"])
+        .is_err());
+    assert!(!rsis::nsi::PluginRegistry::is_builtin_plugin_name("éaé"));
+}
+
+#[test]
+fn h2_preproc_dag_and_depth_expansion_are_bounded() {
+    let fe = NsiFrontend::new().no_config(true);
+    let opts = FrontendOptions::default();
+
+    // Exponential DAG define blowup ("billion laughs") — define in reverse order so values
+    // retain unexpanded `${...}` references and expand into a DAG at `Name "${D0}"`.
+    let mut dag_script = String::new();
+    for i in 0..22 {
+        let next = i + 1;
+        dag_script.push_str(&format!(
+            "!define D{i} \"${{D{next}}}${{D{next}}}${{D{next}}}${{D{next}}}\"\n"
+        ));
+    }
+    dag_script.push_str("!define D22 \"xxxxxxxx\"\n");
+    dag_script.push_str("Name \"${D0}\"\nOutFile dag.exe\nSection S\nSectionEnd\n");
+    assert!(
+        fe.compile_str_detailed(&dag_script, "h2_dag.nsi", &opts)
+            .is_err(),
+        "DAG billion-laughs define expansion should fail with expansion limit"
+    );
+
+    // Deep non-cyclic define chain (define in reverse order so references stay unexpanded until use)
+    let mut chain_script = String::new();
+    for i in 0..120 {
+        chain_script.push_str(&format!("!define C{i} \"${{C{}}}\"\n", i + 1));
+    }
+    chain_script.push_str("!define C120 \"end\"\n");
+    chain_script.push_str("Name \"${C0}\"\nOutFile chain.exe\nSection S\nSectionEnd\n");
+    assert!(
+        fe.compile_str_detailed(&chain_script, "h2_chain.nsi", &opts)
+            .is_err(),
+        "deep define expansion chain should fail with depth limit"
+    );
+
+    // Macro DAG blowup (depth 20, 2^20 = 1M invocations if unbudgeted)
+    let mut mac_script = String::from("!macro M0\n  Nop\n!macroend\n");
+    for i in 1..=20 {
+        let prev = i - 1;
+        mac_script.push_str(&format!(
+            "!macro M{i}\n  !insertmacro M{prev}\n  !insertmacro M{prev}\n!macroend\n"
+        ));
+    }
+    mac_script.push_str("OutFile mac.exe\nSection S\n  !insertmacro M20\nSectionEnd\n");
+    assert!(
+        fe.compile_str_detailed(&mac_script, "h2_mac.nsi", &opts)
+            .is_err(),
+        "exponential macro DAG should fail with invocation budget"
+    );
+}
+
+#[test]
+fn h3_format_intfmt_caps_width_precision_and_output() {
+    let wide = format_intfmt("%100000d", 1);
+    assert!(
+        wide.len() <= 16_384,
+        "format_intfmt width should be capped, got len={}",
+        wide.len()
+    );
+    let prec = format_intfmt("%.100000d", 1);
+    assert!(
+        prec.len() <= 16_384,
+        "format_intfmt precision should be capped, got len={}",
+        prec.len()
+    );
+    let c_wide = format_intfmt("%100000c", 65);
+    assert!(
+        c_wide.len() <= 16_384,
+        "format_intfmt %c width should be capped, got len={}",
+        c_wide.len()
+    );
+    let repeated = format_intfmt(&"%4096d".repeat(10), 1);
+    assert!(
+        repeated.len() <= 16_384,
+        "format_intfmt total output length should be capped, got len={}",
+        repeated.len()
+    );
+
+    // Script directive `!define /intfmt` rejects absurd width/precision cleanly
+    let fe = NsiFrontend::new().no_config(true);
+    let err = fe.compile_str_detailed(
+        "!define /intfmt X \"%9999999999d\" 1\nOutFile a.exe\nSection S\nSectionEnd\n",
+        "h3_script.nsi",
+        &FrontendOptions::default(),
+    );
+    assert!(err.is_err(), "!define /intfmt with huge width should fail");
+}
+
+#[test]
+fn m1_lang_string_preserves_un_prefix() {
+    let script = r#"
+OutFile "lang_un.exe"
+LangString Msg 1033 "Install"
+LangString un.Msg 1033 "Uninstall"
+Section "S"
+SectionEnd
+"#;
+    let res = parse_str(script).expect("compile LangString un.Msg");
+    let inst = res
+        .ir
+        .languages
+        .get_lang_string("Msg")
+        .expect("Msg defined");
+    let uninst = res
+        .ir
+        .languages
+        .get_lang_string("un.Msg")
+        .expect("un.Msg preserved");
+    assert_eq!(inst.translations.get(&1033).map(String::as_str), Some("Install"));
+    assert_eq!(
+        uninst.translations.get(&1033).map(String::as_str),
+        Some("Uninstall")
+    );
+}
+
+#[test]
+fn m2_l2_if_int64_precision_and_short_circuit() {
+    let script = r#"
+!if 0x100000000 = 0
+  !error "0x100000000 should not truncate to 0 in 3-token !if"
+!endif
+!if 0x100000000
+!else
+  !error "0x100000000 should be truthy in single-token !if"
+!endif
+!if (0x7FFFFFFFFFFFFFFF) = (0x7FFFFFFFFFFFFFFE)
+  !error ">53-bit integers must not compare equal via f64"
+!endif
+!if (0x7FFFFFFFFFFFFFFF) > (0x7FFFFFFFFFFFFFFE)
+!else
+  !error ">53-bit integer relational comparison lost precision"
+!endif
+!if 0x100000000 && 1
+!else
+  !error "0x100000000 && 1 should be true"
+!endif
+!if 0 && (1 / 0)
+  !error "0 && (1 / 0) should short-circuit false"
+!endif
+!if 1 || (1 / 0)
+!else
+  !error "1 || (1 / 0) should short-circuit true"
+!endif
+OutFile "if_m2.exe"
+Section "S"
+SectionEnd
+"#;
+    parse_str(script).expect("!if precision and short-circuit assertions");
+}
+
+#[test]
+fn m3_if_expr_depth_limit() {
+    let fe = NsiFrontend::new().no_config(true);
+    let deep_parens = format!(
+        "!if {}1{}\n!endif\nOutFile d.exe\nSection S\nSectionEnd\n",
+        "( ".repeat(200),
+        " )".repeat(200)
+    );
+    assert!(
+        fe.compile_str_detailed(&deep_parens, "m3_depth.nsi", &FrontendOptions::default())
+            .is_err(),
+        "deeply nested parens in !if should return an error instead of stack overflow"
+    );
+    let deep_unary = format!(
+        "!if {}1\n!endif\nOutFile d.exe\nSection S\nSectionEnd\n",
+        "~ ".repeat(200)
+    );
+    assert!(
+        fe.compile_str_detailed(&deep_unary, "m3_unary.nsi", &FrontendOptions::default())
+            .is_err(),
+        "deeply nested unary ops in !if should return an error instead of stack overflow"
+    );
+}
+
+#[test]
+fn m4_system_call_and_reserve_plugin_reject_paths_and_bad_args() {
+    let reg = rsis::nsi::PluginRegistry::default();
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["C:\\evil\\user32.dll::GetSystemMetrics(i 92) i .r0"])
+        .is_err());
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["../evil/user32.dll::GetSystemMetrics(i 92) i .r0"])
+        .is_err());
+    assert!(!rsis::nsi::PluginRegistry::is_builtin_plugin_name("..\\evil\\nsDialogs.dll"));
+    assert!(!rsis::nsi::PluginRegistry::is_builtin_plugin_name("../evil/nsDialogs.dll"));
+    assert!(rsis::nsi::PluginRegistry::is_builtin_plugin_name("nsDialogs.dll"));
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["*$0+0x1234(i 1)"])
+        .is_err());
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["*$0(i 1)"])
+        .is_ok());
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["user32::GetSystemMetrics(i 92) i .r0", "extra"])
+        .is_err());
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["kernel32::lstrcmpi(ts, ts) i.s", "a", "b"])
+        .is_ok());
+    assert!(reg
+        .resolve_builtin_call("System::Call", &["user32::GetSystemMetrics(i 92) i ?e .r0"])
+        .is_err());
+}
+
+#[test]
+fn m6_synthetic_label_and_plugin_init_collisions() {
+    // User labels matching __nsi_rel_0 and __nsi_curaddr_0 must not collide with compiler labels
+    let script = r#"
+OutFile "m6.exe"
+Section "S"
+__nsi_rel_0:
+__nsi_curaddr_0:
+  Goto +2
+  Nop
+  GetCurrentAddress $0
+SectionEnd
+"#;
+    let res = parse_str(script).expect("synthetic labels should skip user-defined names");
+    res.ir.validate().expect("IR should have no duplicate labels");
+
+    // User function colliding with Initialize_____Plugins must error instead of silently overwriting
+    let collide_script = r#"
+OutFile "m6_init.exe"
+Function Initialize_____Plugins
+  Nop
+FunctionEnd
+Section "S"
+  InitPluginsDir
+SectionEnd
+"#;
+    assert!(
+        parse_str(collide_script).is_err(),
+        "user-defined Initialize_____Plugins should error when InitPluginsDir is used"
+    );
+}
+
+#[test]
+fn m7_create_shortcut_hotkey_f_and_non_ascii() {
+    let script = r#"
+OutFile "hk.exe"
+Section "S"
+  CreateShortcut "$DESKTOP\F.lnk" "$INSTDIR\a.exe" "" "" 0 SW_SHOWNORMAL ALT|CONTROL|F "F key"
+  CreateShortcut "$DESKTOP\U.lnk" "$INSTDIR\a.exe" "" "" 0 SW_SHOWNORMAL ALT|CONTROL|é "Bad key"
+SectionEnd
+"#;
+    let res = parse_str(script).expect("compile CreateShortcut hotkeys");
+    let body = &res.ir.install.sections[0].body;
+    match &body[0] {
+        rsis::nsi::ir::IrStmt::Instruction(rsis::nsi::ir::IrInstruction::CreateShortcut {
+            hotkey, ..
+        }) => {
+            assert_eq!(*hotkey, ((0x04 | 0x02) << 8) | (b'F' as u16));
+        }
+        other => panic!("expected CreateShortcut, got {other:?}"),
+    }
+    match &body[1] {
+        rsis::nsi::ir::IrStmt::Instruction(rsis::nsi::ir::IrInstruction::CreateShortcut {
+            hotkey, ..
+        }) => {
+            assert_eq!(*hotkey, (0x04 | 0x02) << 8);
+        }
+        other => panic!("expected CreateShortcut, got {other:?}"),
+    }
+    assert!(res
+        .warnings
+        .iter()
+        .any(|w| w.code == Some(6018) && w.message.contains("unrecognized hotkey")));
+}
+
+#[test]
+fn l1_l3_l4_extra_tokens_multisz_and_preproc_edge_cases() {
+    // L1: Section /o and SectionGroup /e with 5th extra token must fail
+    assert!(parse_str("OutFile a.exe\nSection /o \"Name\" ID EXTRA\nSectionEnd\n").is_err());
+    assert!(parse_str("OutFile a.exe\nSectionGroup /e \"Name\" ID EXTRA\nSectionGroupEnd\n").is_err());
+    // L1: trailing operator in !ifdef
+    assert!(parse_str("!define FOO 1\n!ifdef FOO &\n!endif\nOutFile a.exe\nSection S\nSectionEnd\n").is_err());
+    // L1: invalid /TIMEOUT=, /IMGID=, PEDllCharacteristics truncation
+    assert!(parse_str("OutFile a.exe\nSection S\n  SendMessage 0 0 0 0 /TIMEOUT=abc\nSectionEnd\n").is_err());
+    assert!(parse_str("OutFile a.exe\nSection S\n  SetBrandingImage /IMGID=99999 \"a.bmp\"\nSectionEnd\n").is_err());
+    assert!(parse_str("OutFile a.exe\nPEDllCharacteristics 0x10000 0\nSection S\nSectionEnd\n").is_err());
+    // L1: !pragma warning pop on empty stack warns
+    let pragma_res = parse_str("!pragma warning pop\nOutFile a.exe\nSection S\nSectionEnd\n").unwrap();
+    assert!(!pragma_res.warnings.is_empty());
+
+    // L4: odd-length WriteRegMultiStr must fail
+    assert!(parse_str(
+        "OutFile a.exe\nSection S\n  WriteRegMultiStr /REGEDIT5 HKLM \"Software\\X\" \"M\" 4100000000\nSectionEnd\n"
+    )
+    .is_err());
+
+    // L3: case-insensitive __COUNTER__
+    let c_res = parse_str(
+        "!define C1 \"${__counter__}\"\n!define C2 \"${__COUNTER__}\"\n!assert ${C1} = 0 \"c1\"\n!assert ${C2} = 1 \"c2\"\nOutFile a.exe\nSection S\nSectionEnd\n",
+    );
+    assert!(c_res.is_ok(), "case-insensitive __COUNTER__ failed: {c_res:?}");
+
+    // L3: quoted labels remain accepted for upstream NSIS parity (`Library.nsh` uses `"lbl_${UNIQUE}:"`)
+    assert!(parse_str("OutFile a.exe\nSection S\n  \"foo:\"\n  Nop\nSectionEnd\n").is_ok());
+
+    // L3: !macroend inside /* ... */ block comment does not terminate macro early
+    let mac_comment = r#"
+!macro WITH_COMMENT
+/*
+!macroend
+*/
+  Nop
+!macroend
+OutFile a.exe
+Section S
+  !insertmacro WITH_COMMENT
+SectionEnd
+"#;
+    assert!(parse_str(mac_comment).is_ok());
+
+    // L3: explicit /charset=utf8 rejects invalid UTF-8 bytes
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_utf8 = tmp.path().join("bad.nsh");
+    fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xC0, 0xAF]).unwrap();
+    let opts = FrontendOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+    assert!(fe
+        .compile_str_detailed(
+            "!include /charset=utf8 \"bad.nsh\"\nOutFile a.exe\nSection S\nSectionEnd\n",
+            "bad_utf8.nsi",
+            &opts,
+        )
+        .is_err());
+
+    // L3: !defineXYZ must NOT trigger ignore_escaping, while `/* c */ !define` does
+    let esc_res = parse_str(
+        "/* c */ !define ESC_TEST \"a$\\nb\"\nOutFile a.exe\nSection S\nSectionEnd\n",
+    );
+    assert!(esc_res.is_ok(), "leading comment !define failed: {esc_res:?}");
+
+    // L3: !appendmemfile overwriting symbol cleans up old memfile buffer (smoke test)
+    let mem_res = parse_str(
+        "!appendmemfile M\n!appendmemfile M \"!define X 1\"\n!appendmemfile M\n!appendmemfile \"\" M\nOutFile a.exe\nSection S\nSectionEnd\n",
+    );
+    assert!(mem_res.is_ok(), "memfile overwrite failed: {mem_res:?}");
+
+    // M5: SetCompressionLevel 15 followed by SetCompressor lzma must fail
+    assert!(parse_str(
+        "SetCompressionLevel 15\nSetCompressor lzma\nOutFile a.exe\nSection S\nSectionEnd\n"
+    )
+    .is_err());
+    // M5: SetCompressorDictSize > 128 on x86 must fail
+    assert!(parse_str(
+        "Target x86-unicode\nSetCompressor lzma\nSetCompressorDictSize 256\nOutFile a.exe\nSection S\nSectionEnd\n"
+    )
+    .is_err());
+}
+
+#[test]
+fn h4_file_recursive_directory_cycle_does_not_stack_overflow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("a.txt"), "hello").unwrap();
+    let link = sub.join("loop");
+
+    #[cfg(windows)]
+    let created = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&root)
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&root, &link).is_ok();
+
+    if !created {
+        return;
+    }
+
+    let opts = FrontendOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let fe = NsiFrontend::new().no_config(true);
+    let res = fe
+        .compile_str_detailed(
+            "OutFile cyc.exe\nSection S\n  File /r \"root\"\nSectionEnd\n",
+            "h4_cycle.nsi",
+            &opts,
+        )
+        .expect("File /r should skip cyclic directory instead of overflowing stack");
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.message.contains("cyclic directory")),
+        "expected cyclic directory warning, got: {:?}",
+        res.warnings
+    );
+}
+
+#[test]
+fn h5_safe_mode_blocks_exec_writes_escapes_and_oversized_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.nsh");
+    fs::write(&secret, "!define SECRET \"leaked\"\n").unwrap();
+    let big = tmp.path().join("big.nsh");
+    fs::write(&big, vec![b'A'; 4096]).unwrap();
+    let ok_inc = tmp.path().join("ok.nsh");
+    fs::write(&ok_inc, "!define OK_VAL \"hello\"\n").unwrap();
+
+    let fe = NsiFrontend::new().no_config(true);
+    let safe_opts = FrontendOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    }
+    .with_safe_mode(true)
+    .with_max_read_file_bytes(Some(1024));
+
+    // Execution and filesystem-mutating directives are blocked in safe_mode
+    for directive in [
+        "!system \"echo hi\"",
+        "!execute \"echo hi\"",
+        "!makensis \"foo.nsi\"",
+        "!appendfile \"out.txt\" \"x\"",
+        "!delfile /nonfatal \"missing.txt\"",
+        "!tempfile T",
+        "!packhdr \"h.tmp\" \"upx h.tmp\"",
+        "!finalize \"sign %1\"",
+        "!uninstfinalize \"sign %1\"",
+    ] {
+        let script = format!("{directive}\nOutFile s.exe\nSection S\nSectionEnd\n");
+        let err = fe
+            .compile_str_detailed(&script, "h5_blocked.nsi", &safe_opts)
+            .expect_err(&format!("{directive} must be rejected in safe_mode"));
+        assert!(
+            err.to_string().contains("safe mode"),
+            "expected safe mode error for {directive}, got: {err}"
+        );
+    }
+
+    // Outside-root reads are blocked in safe_mode
+    let inc_outside = format!(
+        "!include \"{}\"\nOutFile s.exe\nSection S\nSectionEnd\n",
+        secret.display()
+    );
+    assert!(
+        fe.compile_str_detailed(&inc_outside, "h5_escape.nsi", &safe_opts)
+            .is_err(),
+        "!include outside allowed read roots must fail in safe_mode"
+    );
+
+    // `!define /file_noerr` must NOT swallow safe_mode policy errors
+    let def_outside = format!(
+        "!define /file_noerr S \"{}\"\nOutFile s.exe\nSection S\nSectionEnd\n",
+        secret.display()
+    );
+    assert!(
+        fe.compile_str_detailed(&def_outside, "h5_def_escape.nsi", &safe_opts)
+            .is_err(),
+        "!define /file_noerr outside allowed read roots must fail in safe_mode"
+    );
+
+    // Oversized file reads are blocked by max_read_file_bytes
+    assert!(
+        fe.compile_str_detailed(
+            "!include \"big.nsh\"\nOutFile s.exe\nSection S\nSectionEnd\n",
+            "h5_big.nsi",
+            &safe_opts,
+        )
+        .is_err(),
+        "!include exceeding max_read_file_bytes must fail"
+    );
+
+    // Allowed relative include under base_dir within size cap succeeds
+    let ok_res = fe.compile_str_detailed(
+        "!include \"ok.nsh\"\nName \"${OK_VAL}\"\nOutFile s.exe\nSection S\nSectionEnd\n",
+        "h5_ok.nsi",
+        &safe_opts,
+    );
+    assert!(ok_res.is_ok(), "allowed safe_mode include should succeed: {ok_res:?}");
+    assert_eq!(ok_res.unwrap().ir.config.name, "hello");
+
+    // NsiFrontend builder also enforces safe_mode even with default FrontendOptions
+    let fe_safe = NsiFrontend::new().no_config(true).safe_mode(true);
+    assert!(fe_safe
+        .compile_str_detailed(
+            "!system \"echo hi\"\nOutFile s.exe\nSection S\nSectionEnd\n",
+            "h5_fe.nsi",
+            &FrontendOptions {
+                base_dir: Some(tmp.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .is_err());
 }

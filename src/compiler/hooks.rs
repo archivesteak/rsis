@@ -1,28 +1,40 @@
 //! External compiler build hooks: `!packhdr`, `!uninstfinalize`, and `!finalize`.
 //!
-//! Faithfully mirrors `CEXEBuild::pack_exe_header` (`ref/nsis/Source/build.cpp:2557-2591`),
-//! `CEXEBuild::run_postbuild_cmds` (`build.cpp:4196-4243`), and `sane_system`
-//! (`ref/nsis/Source/util.cpp:1220-1255`) using zero `unsafe` code.
+//! Uses zero `unsafe` code and preserves exact Windows `COMSPEC /C IF 1==1 ...` quoting semantics.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::format::overlay::OVERLAY_ALIGNMENT;
+use rsis_core::pak::OVERLAY_ALIGNMENT;
 
 use crate::compiler::error::CompileError;
 use crate::compiler::options::{FinalizeHook, PackHdrHook};
 
 static NEXT_HOOK_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
-/// RAII cleanup guard ensuring temporary hook files are always removed on exit or error.
+const HOOK_TARGET_ENV: &str = "__RSIS_HOOK_TARGET";
+
+/// RAII cleanup guard ensuring temporary hook files are always removed (or restored if they
+/// pre-existed) on exit or error.
 pub(crate) struct TempFileGuard {
     path: PathBuf,
+    restore_bytes: Option<Vec<u8>>,
 }
 
 impl TempFileGuard {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            restore_bytes: None,
+        }
+    }
+
+    pub(crate) fn with_restore(path: PathBuf, restore_bytes: Option<Vec<u8>>) -> Self {
+        Self {
+            path,
+            restore_bytes,
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -32,8 +44,109 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        match &self.restore_bytes {
+            Some(bytes) => {
+                let _ = std::fs::write(&self.path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
+}
+
+/// Expand `%1` references in a shell hook command template to reference `env_var` safely
+/// according to the active shell quoting context so spaces and shell metacharacters
+/// (`&`, `|`, `^`, `%VAR%`, `$`, `` ` ``, `\`, `"`, `'`) cannot break parsing or inject commands.
+fn expand_hook_template(template: &str, env_var: &str, is_windows: bool) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+
+    while i < bytes.len() {
+        let ch = template[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if !is_windows && ch == '\\' && !in_single && i + 1 < bytes.len() {
+            let next = template[i + 1..].chars().next().unwrap();
+            out.push(ch);
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+
+        if ch == '%' && i + 1 < bytes.len() && bytes[i + 1] == b'1' {
+            if is_windows {
+                if in_double {
+                    out.push('%');
+                    out.push_str(env_var);
+                    out.push('%');
+                } else {
+                    out.push('"');
+                    out.push('%');
+                    out.push_str(env_var);
+                    out.push('%');
+                    out.push('"');
+                }
+            } else if in_double {
+                out.push('$');
+                out.push_str(env_var);
+            } else if in_single {
+                out.push_str("'\"$");
+                out.push_str(env_var);
+                out.push_str("\"'");
+            } else {
+                out.push_str("\"$");
+                out.push_str(env_var);
+                out.push('"');
+            }
+            i += 2;
+            continue;
+        }
+
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double && !is_windows {
+            in_single = !in_single;
+        }
+        out.push(ch);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn format_target_arg(is_windows: bool) -> String {
+    if is_windows {
+        format!("\"%{HOOK_TARGET_ENV}%\"")
+    } else {
+        format!("\"${HOOK_TARGET_ENV}\"")
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let tmp_name = format!(
+        ".rsis_packhdr_tmp_{}_{}",
+        std::process::id(),
+        NEXT_HOOK_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if std::fs::rename(&tmp_path, path).is_ok() {
+        return Ok(());
+    }
+    let res = std::fs::copy(&tmp_path, path).map(|_| ());
+    let _ = std::fs::remove_file(&tmp_path);
+    res
 }
 
 /// Generate a collision-free temporary file path in the system temp directory.
@@ -45,9 +158,6 @@ pub(crate) fn make_unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
 
 /// Execute a `!packhdr` hook on the patched stub PE bytes, re-read the packed stub,
 /// delete the temporary file, and pad the resulting bytes to `OVERLAY_ALIGNMENT` (512 bytes).
-///
-/// Mirrors `CEXEBuild::pack_exe_header` (`ref/nsis/Source/build.cpp:2557-2591`) and
-/// `CEXEBuild::update_exehead` (`build.cpp:4126-4154`).
 pub(crate) fn run_pack_hdr_hook(
     pe_bytes_padded: Vec<u8>,
     hook: &PackHdrHook,
@@ -89,48 +199,67 @@ pub(crate) fn run_pack_hdr_hook(
         }
     }
 
-    std::fs::write(&pack_path, &pe_bytes_padded).map_err(|err| {
+    let restore_bytes = if explicit_temp && pack_path.exists() {
+        Some(std::fs::read(&pack_path).map_err(|err| {
+            CompileError::io(
+                format!(
+                    "backing up existing file '{}' for !packhdr",
+                    pack_path.display()
+                ),
+                err,
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let guard = TempFileGuard::with_restore(pack_path, restore_bytes);
+    write_file_atomic(guard.path(), &pe_bytes_padded).map_err(|err| {
         CompileError::io(
             format!(
                 "writing temporary stub PE '{}' for !packhdr",
-                pack_path.display()
+                guard.path().display()
             ),
             err,
         )
     })?;
-    let guard = TempFileGuard::new(pack_path);
 
-    let path_str = guard.path().to_string_lossy();
+    let is_windows = cfg!(windows);
     let expanded_cmd = if hook.command.contains("%1") {
-        hook.command.replace("%1", &path_str)
+        expand_hook_template(&hook.command, HOOK_TARGET_ENV, is_windows)
     } else if !explicit_temp {
-        format!("{} \"{path_str}\"", hook.command)
+        format!("{} {}", hook.command, format_target_arg(is_windows))
     } else {
-        // Exact upstream NSIS `!packhdr "exehead.tmp" "upx exehead.tmp"` semantics:
-        // the command already references `temp_file`.
         hook.command.clone()
     };
+    let display_cmd = hook.command.replace("%1", &guard.path().to_string_lossy());
 
-    let (exit_code, _stderr) = run_shell_command(&expanded_cmd, hook_cwd).map_err(|err| {
-        CompileError::HookFailed {
-            kind: "PackHdr",
-            command: expanded_cmd.clone(),
-            exit_code: None,
-            detail: format!("failed to launch command: {err}"),
-        }
-    })?;
+    let (exit_code, stderr) =
+        run_shell_command_with_target(&expanded_cmd, hook_cwd, Some(guard.path())).map_err(
+            |err| CompileError::HookFailed {
+                kind: "PackHdr",
+                command: display_cmd.clone(),
+                exit_code: None,
+                detail: format!("failed to launch command: {err}"),
+            },
+        )?;
 
     if exit_code != 0 {
-        // Exact `DW_PACKHDR_RETNONZERO` warning (`ref/nsis/Source/build.cpp:2578-2579`).
-        warnings.push(format!(
+        let trimmed_err = stderr.trim();
+        let mut msg = format!(
             "Packer returned {exit_code}, \"{}\" might still be unpacked",
             guard.path().display()
-        ));
+        );
+        if !trimmed_err.is_empty() {
+            msg.push_str(": ");
+            msg.push_str(trimmed_err);
+        }
+        warnings.push(msg);
     }
 
     let mut packed = std::fs::read(guard.path()).map_err(|err| CompileError::HookFailed {
         kind: "PackHdr",
-        command: expanded_cmd.clone(),
+        command: display_cmd.clone(),
         exit_code: Some(exit_code),
         detail: format!(
             "reading packed stub PE '{}' failed: {err}",
@@ -142,16 +271,17 @@ pub(crate) fn run_pack_hdr_hook(
     if packed.is_empty() {
         return Err(CompileError::HookFailed {
             kind: "PackHdr",
-            command: expanded_cmd,
+            command: display_cmd,
             exit_code: Some(exit_code),
             detail: "packed stub PE file is empty".to_string(),
         });
     }
 
-    // Align packed stub PE to 512-byte NSIS overlay boundary (`build.cpp:4144-4153`).
-    let rem = packed.len() % OVERLAY_ALIGNMENT;
+    // Align packed stub PE to 512-byte RSISPAK overlay boundary.
+    let align = OVERLAY_ALIGNMENT as usize;
+    let rem = packed.len() % align;
     if rem != 0 {
-        packed.resize(packed.len() + (OVERLAY_ALIGNMENT - rem), 0);
+        packed.resize(packed.len() + (align - rem), 0);
     }
 
     Ok(packed)
@@ -160,7 +290,7 @@ pub(crate) fn run_pack_hdr_hook(
 /// Execute an ordered list of `!finalize` or `!uninstfinalize` hooks against `target_path`.
 ///
 /// Replaces every `%1` occurrence in each command template with `target_path` and checks the
-/// child exit code against `hook.cmp_op` and `hook.cmp_val` (`ref/nsis/Source/build.cpp:4196-4243`).
+/// child exit code against `hook.cmp_op` and `hook.cmp_val`.
 pub(crate) fn run_finalize_hooks(
     kind: &'static str,
     hooks: &[FinalizeHook],
@@ -168,17 +298,20 @@ pub(crate) fn run_finalize_hooks(
     hook_cwd: Option<&Path>,
 ) -> Result<(), CompileError> {
     let target_str = target_path.to_string_lossy();
+    let is_windows = cfg!(windows);
 
     for hook in hooks {
-        let expanded_cmd = hook.command.replace("%1", &target_str);
-        let (exit_code, stderr) = run_shell_command(&expanded_cmd, hook_cwd).map_err(|err| {
-            CompileError::HookFailed {
-                kind,
-                command: expanded_cmd.clone(),
-                exit_code: None,
-                detail: format!("failed to launch command: {err}"),
-            }
-        })?;
+        let expanded_cmd = expand_hook_template(&hook.command, HOOK_TARGET_ENV, is_windows);
+        let display_cmd = hook.command.replace("%1", &target_str);
+        let (exit_code, stderr) =
+            run_shell_command_with_target(&expanded_cmd, hook_cwd, Some(target_path)).map_err(
+                |err| CompileError::HookFailed {
+                    kind,
+                    command: display_cmd.clone(),
+                    exit_code: None,
+                    detail: format!("failed to launch command: {err}"),
+                },
+            )?;
 
         if !hook.cmp_op.check(exit_code, hook.cmp_val) {
             let mut detail = format!(
@@ -193,7 +326,7 @@ pub(crate) fn run_finalize_hooks(
             }
             return Err(CompileError::HookFailed {
                 kind,
-                command: expanded_cmd,
+                command: display_cmd,
                 exit_code: Some(exit_code),
                 detail,
             });
@@ -203,12 +336,15 @@ pub(crate) fn run_finalize_hooks(
     Ok(())
 }
 
-/// Execute a shell command matching NSIS `sane_system` (`ref/nsis/Source/util.cpp:1220-1255`).
-///
-/// On Windows, uses `COMSPEC /C IF 1==1 <command>` via `CommandExt::raw_arg` so `cmd.exe`
-/// never strips surrounding quotes when both the executable and arguments are quoted.
+/// Execute a shell command on Windows via `COMSPEC /V:OFF /C IF 1==1 <command>` using `raw_arg`
+/// so `cmd.exe` never strips surrounding quotes when both executable and arguments are quoted,
+/// and delayed expansion cannot corrupt `!` in paths.
 #[cfg(windows)]
-fn run_shell_command(command: &str, cwd: Option<&Path>) -> std::io::Result<(i32, String)> {
+fn run_shell_command_with_target(
+    command: &str,
+    cwd: Option<&Path>,
+    target: Option<&Path>,
+) -> std::io::Result<(i32, String)> {
     use std::os::windows::process::CommandExt;
 
     if command.trim().is_empty() {
@@ -216,10 +352,14 @@ fn run_shell_command(command: &str, cwd: Option<&Path>) -> std::io::Result<(i32,
     }
     let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
     let mut cmd = Command::new(comspec);
+    cmd.raw_arg("/V:OFF");
     cmd.raw_arg("/C");
     cmd.raw_arg(format!("IF 1==1 {command}"));
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if let Some(t) = target {
+        cmd.env(HOOK_TARGET_ENV, t);
     }
     let output = cmd.output()?;
     let code = output.status.code().unwrap_or(-1);
@@ -229,7 +369,11 @@ fn run_shell_command(command: &str, cwd: Option<&Path>) -> std::io::Result<(i32,
 
 /// Execute a shell command via `sh -c` on non-Windows platforms.
 #[cfg(not(windows))]
-fn run_shell_command(command: &str, cwd: Option<&Path>) -> std::io::Result<(i32, String)> {
+fn run_shell_command_with_target(
+    command: &str,
+    cwd: Option<&Path>,
+    target: Option<&Path>,
+) -> std::io::Result<(i32, String)> {
     if command.trim().is_empty() {
         return Ok((1, String::new()));
     }
@@ -238,8 +382,67 @@ fn run_shell_command(command: &str, cwd: Option<&Path>) -> std::io::Result<(i32,
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    if let Some(t) = target {
+        cmd.env(HOOK_TARGET_ENV, t);
+    }
     let output = cmd.output()?;
     let code = output.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok((code, stderr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_hook_template_respects_quotes_and_uses_env_var() {
+        assert_eq!(
+            expand_hook_template("tool %1", HOOK_TARGET_ENV, true),
+            "tool \"%__RSIS_HOOK_TARGET%\""
+        );
+        assert_eq!(
+            expand_hook_template("tool \"%1\"", HOOK_TARGET_ENV, true),
+            "tool \"%__RSIS_HOOK_TARGET%\""
+        );
+        assert_eq!(
+            expand_hook_template("tool %1", HOOK_TARGET_ENV, false),
+            "tool \"$__RSIS_HOOK_TARGET\""
+        );
+        assert_eq!(
+            expand_hook_template("tool \"%1\"", HOOK_TARGET_ENV, false),
+            "tool \"$__RSIS_HOOK_TARGET\""
+        );
+        assert_eq!(
+            expand_hook_template("tool '%1'", HOOK_TARGET_ENV, false),
+            "tool ''\"$__RSIS_HOOK_TARGET\"''"
+        );
+    }
+
+    #[test]
+    fn packhdr_preserves_preexisting_file_and_reports_stderr() {
+        let path = make_unique_temp_path("rsis_packhdr_preexist", "bin");
+        let original = b"ORIGINAL_USER_DATA".to_vec();
+        std::fs::write(&path, &original).unwrap();
+        let hook = PackHdrHook {
+            temp_file: path.to_string_lossy().into_owned(),
+            #[cfg(windows)]
+            command: "cmd /c echo packer_boom 1>&2 && exit /b 3".to_string(),
+            #[cfg(not(windows))]
+            command: "echo packer_boom >&2; exit 3".to_string(),
+        };
+        let mut warnings = Vec::new();
+        let pe = vec![0x4Du8, 0x5Au8, 0, 0];
+        let _packed = run_pack_hdr_hook(pe, &hook, None, &mut warnings).expect("packhdr runs");
+        assert!(
+            warnings.iter().any(|w| w.contains("packer_boom")),
+            "expected stderr in warning, got {warnings:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("pre-existing file must still exist"),
+            original,
+            "pre-existing explicit !packhdr file must be restored, not deleted"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }

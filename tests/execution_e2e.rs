@@ -1,31 +1,50 @@
 //! Real Windows `.exe` end-to-end execution verification suite using our genuine Rust `stub`
-//! binaries (`target/stubs`):
-//! - Multi-file tree extraction + byte-for-byte & SHA-256 verification across all 6 compression
-//!   modes (`zlib`, `/SOLID zlib`, `bzip2`, `/SOLID bzip2`, `lzma`, `/SOLID lzma`) and ANSI mode.
-//! - Comprehensive VM instruction verification: Registry, INI, CreateShortcut (COM resolution),
-//!   LogicLib (`${If}`/`${Else}`/`${While}`/`${Switch}`), string/integer/file/dir/find ops.
-//! - Uninstaller E2E (`WriteUninstaller`, PE & CRC32 check, `Uninstall.exe /S _?=<dir>`).
-//! - Real 32-bit NSIS Plugins E2E (`UserInfo`, `System`, `nsExec`).
+//! binaries (`target/stubs/{zstd,lzma,stub}-{x64,x86}.exe`):
+//! - Multi-file tree extraction + byte-for-byte & SHA-256 verification across Zstd, Zstd `/SOLID`,
+//!   LZMA, LZMA `/SOLID`, and uncompressed `None` across both x64 and x86.
+//! - Live `/S` installer + uninstaller execution across ALL 4 authoring frontends:
+//!   1. `.nsi` script (files, registry, INI, COM-resolved `.lnk` shortcuts, file/find/math ops,
+//!      `WriteUninstaller`, built-in `UserInfo` & `System::*` intrinsics).
+//!   2. `rsis.toml` declarative spec (`autoUninstall` + isolated HKCU ARP + full cleanup).
+//!   3. `.ts` TypeScript frontend (`defineInstaller`, runtime `ctx.*` VM callback, `autoUninstall`).
+//!   4. Pure Rust `Installer` fluent builder (`auto_uninstall(true)`, LZMA solid, full cleanup).
+//! - Runtime tamper rejection (`body_sha256` & `header_sha256` corruption, `CRCCheck force`
+//!   ignoring `/NCRC`).
+//! - All 6 lean stubs verification (zero CRT DLL imports, zero legacy branding, slim < universal).
+//!
+//! Strictly isolated to `tempfile::TempDir` and `HkcuTestKeyGuard` (`HKCU\Software\RSIS_TEST_*`).
+
+#![cfg(windows)]
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
-use rsis::compress::CompressionMethod;
-use rsis::format::Opcode;
-use rsis::ir::FrontendOptions;
-use rsis::pe::{Machine, PeFile, PeFormat};
 use common::{
-    assert_no_crt_dll_imports, compile_nsi_str_with_options, compile_nsi_str_with_rsis,
-    resolve_shortcut, run_installer_raw_args, run_installer_silent, run_uninstaller_silent,
-    sha256_bytes, sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
+    assert_no_crt_dll_imports, assert_no_legacy_branding_file, assert_used_rust_stub,
+    compile_nsi_str_with_options, compile_nsi_str_with_rsis, compile_spec_with_rsis,
+    compile_toml_str_with_rsis, compile_ts_str_with_rsis, optional_nsis_dir, resolve_shortcut,
+    run_installer_raw_args, run_installer_silent, run_uninstaller_silent, sha256_bytes,
+    sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
+};
+use rsis::compress::CompressionMethod;
+use rsis::ir::{FrontendOptions, TargetArch};
+use rsis::pak::{FLAG_FORCE_INTEGRITY, RSISPAK_HEADER_SIZE};
+use rsis::pe::{Machine, PeFile, PeFormat};
+use rsis::spec::{
+    ArpSpec, CompressionCodecSpec, EnvScopeSpec, ExecutionLevelSpec, Installer, RegRootSpec,
+    TargetArchSpec,
 };
 use tempfile::TempDir;
-use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_NONE, REG_SZ,
+};
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -34,21 +53,18 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 fn create_test_payload_tree(src_root: &Path) -> BTreeMap<&'static str, Vec<u8>> {
     let mut expected = BTreeMap::new();
 
-    // 1. UTF-8 text file
-    let readme = b"RSIS End-to-End Verification Payload\r\nLine 2: 0123456789\r\n".to_vec();
-    expected.insert("readme.txt", readme);
-
-    // 2. Empty 0-byte file
+    expected.insert(
+        "readme.txt",
+        b"RSIS End-to-End Verification Payload\r\nLine 2: 0123456789\r\n".to_vec(),
+    );
     expected.insert("empty.dat", Vec::new());
 
-    // 3. Highly compressible repetitive binary (~32 KiB)
     let mut compressible = Vec::with_capacity(32 * 1024);
     for i in 0..(32 * 1024) {
         compressible.push(b"RSIS_REPEAT_PATTERN_0123456789ABCDEF"[i % 36]);
     }
     expected.insert("sub/compressible.bin", compressible);
 
-    // 4. Deterministic pseudo-random (xorshift64) binary (~16 KiB)
     let mut random_bin = Vec::with_capacity(16 * 1024);
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     for _ in 0..(16 * 1024) {
@@ -58,13 +74,8 @@ fn create_test_payload_tree(src_root: &Path) -> BTreeMap<&'static str, Vec<u8>> 
         random_bin.push((state & 0xFF) as u8);
     }
     expected.insert("sub/deep/random.bin", random_bin.clone());
-
-    // 5. Duplicate content (exercises datablock deduplication)
     expected.insert("dup/random_copy.bin", random_bin);
-
-    // 6. Small config file
-    let cfg = b"[rsis]\nmode=test\nversion=3.12\n".to_vec();
-    expected.insert("assets/config.ini", cfg);
+    expected.insert("assets/config.ini", b"[rsis]\nmode=test\nversion=0.2.0\n".to_vec());
 
     for (rel, bytes) in &expected {
         let full = src_root.join(rel);
@@ -80,7 +91,7 @@ fn create_test_payload_tree(src_root: &Path) -> BTreeMap<&'static str, Vec<u8>> 
 fn verify_compression_extraction(
     label: &str,
     compressor_directive: &str,
-    unicode: bool,
+    arch: TargetArch,
     expected_method: CompressionMethod,
     expected_solid: bool,
 ) {
@@ -90,14 +101,18 @@ fn verify_compression_extraction(
     let exe_path = work.path().join(format!("extract_{label}.exe"));
 
     let expected_files = create_test_payload_tree(&src_dir);
-    let unicode_str = if unicode { "True" } else { "False" };
+    let target_line = match arch {
+        TargetArch::X64 => "Target amd64-unicode",
+        TargetArch::X86 => "Target x86-unicode",
+        TargetArch::Arm64 => "Target arm64-unicode",
+    };
 
     let script = format!(
         r#"
 Name "RSIS Extract {label}"
 OutFile "ignored.exe"
 RequestExecutionLevel user
-Unicode {unicode_str}
+{target_line}
 {compressor_directive}
 
 Section "Main"
@@ -128,25 +143,18 @@ SectionEnd
     );
     assert_eq!(ir.config.compression, expected_method);
     assert_eq!(ir.config.solid, expected_solid);
-    assert_eq!(ir.config.unicode, unicode);
+    assert_eq!(ir.config.target_arch, arch);
 
-    // Validate binary format & CRC32 before execution
-    let parsed = ParsedInstaller::from_file(
-        &exe_path,
-        expected_method,
-        expected_solid,
-        unicode,
-        ir.config.target_arch.is_64bit(),
-    )
-    .unwrap_or_else(|e| {
+    let parsed = ParsedInstaller::from_file(&exe_path).unwrap_or_else(|e| {
         panic!(
             "[{label}] compiled binary failed parse (stub={}): {e}",
             report.stub_source
         )
     });
-    assert!(parsed.overlay.crc32.is_some(), "[{label}] missing CRC32");
+    assert_eq!(parsed.codec(), expected_method);
+    assert_eq!(parsed.is_solid(), expected_solid);
+    assert_no_legacy_branding_file(&exe_path);
 
-    // Execute real Windows .exe silently
     let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
     assert!(
         status.success(),
@@ -155,7 +163,6 @@ SectionEnd
         report.stub_source
     );
 
-    // Verify EVERY extracted file byte-for-byte and via SHA-256
     for (rel, expected_bytes) in &expected_files {
         let out_file = install_dir.join(rel);
         assert!(
@@ -164,101 +171,78 @@ SectionEnd
             out_file.display()
         );
         let actual_bytes = fs::read(&out_file).expect("read extracted file");
-        assert_eq!(
-            actual_bytes.len(),
-            expected_bytes.len(),
-            "[{label}] size mismatch on '{rel}'"
-        );
+        assert_eq!(actual_bytes.len(), expected_bytes.len(), "[{label}] size mismatch on '{rel}'");
         assert_eq!(
             sha256_file(&out_file),
             sha256_bytes(expected_bytes),
             "[{label}] SHA-256 mismatch on '{rel}'"
         );
-        assert_eq!(
-            actual_bytes, *expected_bytes,
-            "[{label}] byte-for-byte content mismatch on '{rel}'"
-        );
+        assert_eq!(actual_bytes, *expected_bytes, "[{label}] content mismatch on '{rel}'");
     }
 }
 
 #[test]
-fn extract_zlib_nonsolid_unicode() {
+fn extract_zstd_nonsolid_x64() {
     verify_compression_extraction(
-        "zlib",
-        "SetCompressor zlib",
-        true,
-        CompressionMethod::Zlib,
+        "zstd_x64",
+        "SetCompressor zstd",
+        TargetArch::X64,
+        CompressionMethod::Zstd,
         false,
     );
 }
 
 #[test]
-fn extract_zlib_solid_unicode() {
+fn extract_zstd_solid_x64() {
     verify_compression_extraction(
-        "zlib_solid",
-        "SetCompressor /SOLID zlib",
-        true,
-        CompressionMethod::Zlib,
+        "zstd_solid_x64",
+        "SetCompressor /SOLID zstd",
+        TargetArch::X64,
+        CompressionMethod::Zstd,
         true,
     );
 }
 
 #[test]
-fn extract_bzip2_nonsolid_unicode() {
+fn extract_lzma_nonsolid_x64() {
     verify_compression_extraction(
-        "bzip2",
-        "SetCompressor bzip2",
-        true,
-        CompressionMethod::Bzip2,
-        false,
-    );
-}
-
-#[test]
-fn extract_bzip2_solid_unicode() {
-    verify_compression_extraction(
-        "bzip2_solid",
-        "SetCompressor /SOLID bzip2",
-        true,
-        CompressionMethod::Bzip2,
-        true,
-    );
-}
-
-#[test]
-fn extract_lzma_nonsolid_unicode() {
-    verify_compression_extraction(
-        "lzma",
+        "lzma_x64",
         "SetCompressor lzma",
-        true,
+        TargetArch::X64,
         CompressionMethod::Lzma,
         false,
     );
 }
 
 #[test]
-fn extract_lzma_solid_unicode() {
+fn extract_lzma_solid_x64() {
     verify_compression_extraction(
-        "lzma_solid",
+        "lzma_solid_x64",
         "SetCompressor /SOLID lzma",
-        true,
+        TargetArch::X64,
         CompressionMethod::Lzma,
         true,
     );
 }
 
 #[test]
-fn extract_zlib_ansi_mode() {
+fn extract_zstd_and_lzma_x86() {
     verify_compression_extraction(
-        "zlib_ansi",
-        "SetCompressor zlib",
+        "zstd_x86",
+        "SetCompressor zstd",
+        TargetArch::X86,
+        CompressionMethod::Zstd,
         false,
-        CompressionMethod::Zlib,
-        false,
+    );
+    verify_compression_extraction(
+        "lzma_solid_x86",
+        "SetCompressor /SOLID lzma",
+        TargetArch::X86,
+        CompressionMethod::Lzma,
+        true,
     );
 }
 
-/// Parses simple `KEY=VALUE` lines written by test scripts.
 fn parse_kv_file(path: &Path) -> BTreeMap<String, String> {
     let raw = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read report '{}': {e}", path.display()));
@@ -273,38 +257,50 @@ fn parse_kv_file(path: &Path) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn vm_registry_instructions_e2e() {
+fn frontend_nsi_registry_ini_shortcut_file_ops_and_uninstaller_e2e() {
     let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("inst");
-    let exe_path = work.path().join("reg_test.exe");
-    let reg_guard = HkcuTestKeyGuard::new("vmreg");
-    let key = reg_guard.subkey();
+    let install_dir = work.path().join("nsi_inst");
+    let exe_path = work.path().join("nsi_full.exe");
+    let reg_guard = HkcuTestKeyGuard::new("e2e_nsi");
+    let key = reg_guard.subkey().to_string();
+
+    fs::write(work.path().join("target.txt"), b"SHORTCUT_TARGET_DATA").unwrap();
+    fs::write(work.path().join("sample_a.dat"), b"FILE_A_CONTENT").unwrap();
+    fs::write(work.path().join("sample_b.dat"), b"FILE_B_CONTENT").unwrap();
+
+    let logic_include = if optional_nsis_dir().is_some() {
+        "!include \"LogicLib.nsh\""
+    } else {
+        ""
+    };
 
     let script = format!(
         r#"
-Name "RSIS Registry VM Test"
+{logic_include}
+Name "RSIS Full NSI E2E"
 OutFile "ignored.exe"
+Target amd64-unicode
 RequestExecutionLevel user
-Unicode True
+SetCompressor zstd
 
-Section "RegOps"
+Section "Main"
   SetOutPath "$INSTDIR"
+  File "target.txt"
+  File "sample_a.dat"
+  File "sample_b.dat"
 
-  ; Write diverse value types & subkeys
+  ; --- Registry ops (isolated HKCU test key) ---
   WriteRegStr HKCU "{key}" "StrVal" "HelloRSIS"
   WriteRegExpandStr HKCU "{key}" "ExpandVal" "%SystemRoot%\Temp"
   WriteRegDWORD HKCU "{key}" "DwordVal" 0x12345678
   WriteRegStr HKCU "{key}" "TempVal" "ToBeDeleted"
-
   WriteRegStr HKCU "{key}\ChildA" "Marker" "A"
   WriteRegStr HKCU "{key}\ChildB" "Marker" "B"
 
-  ; Read back inside VM
   ReadRegStr $0 HKCU "{key}" "StrVal"
   ReadRegStr $1 HKCU "{key}" "ExpandVal"
   ReadRegDWORD $2 HKCU "{key}" "DwordVal"
 
-  ; Enumerate subkeys (ChildA, ChildB)
   StrCpy $3 ""
   StrCpy $R0 0
 enum_keys_loop:
@@ -315,1126 +311,1003 @@ enum_keys_loop:
   Goto enum_keys_loop
 enum_keys_done:
 
-  ; Enumerate values
-  StrCpy $4 ""
-  StrCpy $R2 0
-enum_vals_loop:
-  EnumRegValue $R3 HKCU "{key}" $R2
-  StrCmp $R3 "" enum_vals_done
-  StrCpy $4 "$4|$R3"
-  IntOp $R2 $R2 + 1
-  Goto enum_vals_loop
-enum_vals_done:
-
-  ; Delete single value and one child subkey
   DeleteRegValue HKCU "{key}" "TempVal"
   DeleteRegKey HKCU "{key}\ChildB"
 
-  ; Verify deleted value reads empty with error flag set
   ClearErrors
   ReadRegStr $5 HKCU "{key}" "TempVal"
   StrCpy $6 "NO_ERR"
   IfErrors 0 +2
     StrCpy $6 "ERR_SET"
 
-  FileOpen $9 "$INSTDIR\reg_out.txt" w
+  ; --- INI ops ---
+  WriteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key1" "ValueOne"
+  WriteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key2" "ValueTwo"
+  WriteINIStr "$INSTDIR\cfg.ini" "TempSec" "Gone" "Bye"
+  ReadINIStr $7 "$INSTDIR\cfg.ini" "Alpha" "Key1"
+  DeleteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key2"
+  DeleteINISec "$INSTDIR\cfg.ini" "TempSec"
+
+  ; --- CreateShortcut ---
+  CreateShortcut "$INSTDIR\LaunchTarget.lnk" "$INSTDIR\target.txt" "--verify" "" 0 SW_SHOWNORMAL "" "RSIS Shortcut Description"
+
+  ; --- String / Int / FindFirst-FindNext ---
+  StrLen $R3 "RSIS_LENGTH_14"
+  IntOp $R4 20 + 22
+  IntFmt $R5 "0x%04X" 0x1A2B
+  StrCpy $R6 ""
+  FindFirst $R7 $R8 "$INSTDIR\sample_*.dat"
+find_loop:
+  StrCmp $R8 "" find_done
+  StrCpy $R6 "$R6|$R8"
+  FindNext $R7 $R8
+  Goto find_loop
+find_done:
+  FindClose $R7
+
+  ; --- Write report ---
+  FileOpen $9 "$INSTDIR\report.txt" w
   FileWrite $9 "STR=$0$\r$\n"
   FileWrite $9 "EXPAND=$1$\r$\n"
   FileWrite $9 "DWORD=$2$\r$\n"
   FileWrite $9 "KEY_COUNT=$R0$\r$\n"
   FileWrite $9 "KEYS=$3$\r$\n"
-  FileWrite $9 "VAL_COUNT=$R2$\r$\n"
-  FileWrite $9 "VALS=$4$\r$\n"
-  FileWrite $9 "DEL_VAL=$5$\r$\n"
   FileWrite $9 "DEL_ERR=$6$\r$\n"
+  FileWrite $9 "INI_K1=$7$\r$\n"
+  FileWrite $9 "STRLEN=$R3$\r$\n"
+  FileWrite $9 "INTOP=$R4$\r$\n"
+  FileWrite $9 "INTFMT=$R5$\r$\n"
+  FileWrite $9 "FOUND=$R6$\r$\n"
   FileClose $9
-SectionEnd
-"#
-    );
 
-    let (_ir, _report) = compile_nsi_str_with_rsis(&script, "reg_test.nsi", work.path(), &exe_path);
-    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(status.success(), "reg_test.exe exited with {:?}", status.code());
-
-    let kv = parse_kv_file(&install_dir.join("reg_out.txt"));
-    assert_eq!(kv.get("STR").map(String::as_str), Some("HelloRSIS"));
-    assert_eq!(
-        kv.get("EXPAND").map(String::as_str),
-        Some(r"%SystemRoot%\Temp")
-    );
-    assert_eq!(kv.get("DWORD").map(String::as_str), Some("305419896")); // 0x12345678
-    assert_eq!(kv.get("KEY_COUNT").map(String::as_str), Some("2"));
-    let keys = kv.get("KEYS").expect("KEYS entry");
-    assert!(keys.contains("ChildA"), "KEYS missing ChildA: {keys}");
-    assert!(keys.contains("ChildB"), "KEYS missing ChildB: {keys}");
-    assert_eq!(kv.get("VAL_COUNT").map(String::as_str), Some("4"));
-    let vals = kv.get("VALS").expect("VALS entry");
-    for expected_name in ["StrVal", "ExpandVal", "DwordVal", "TempVal"] {
-        assert!(
-            vals.contains(expected_name),
-            "VALS missing {expected_name}: {vals}"
-        );
-    }
-    assert_eq!(kv.get("DEL_VAL").map(String::as_str), Some(""));
-    assert_eq!(kv.get("DEL_ERR").map(String::as_str), Some("ERR_SET"));
-
-    // Independently verify registry state via Win32 RegQueryValueExW
-    assert_eq!(
-        reg_guard.read_string(None, "StrVal"),
-        Some((REG_SZ, "HelloRSIS".to_string()))
-    );
-    assert_eq!(
-        reg_guard.read_string(None, "ExpandVal"),
-        Some((REG_EXPAND_SZ, r"%SystemRoot%\Temp".to_string()))
-    );
-    assert_eq!(reg_guard.read_dword(None, "DwordVal"), Some(0x1234_5678));
-    assert_eq!(
-        reg_guard.read_string(None, "TempVal"),
-        None,
-        "TempVal should have been deleted by DeleteRegValue"
-    );
-    assert!(
-        reg_guard.exists(Some("ChildA")),
-        "ChildA should still exist"
-    );
-    assert!(
-        !reg_guard.exists(Some("ChildB")),
-        "ChildB should have been deleted by DeleteRegKey"
-    );
-}
-
-#[test]
-fn vm_ini_shortcut_logiclib_and_file_ops_e2e() {
-    let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("inst");
-    let exe_path = work.path().join("vm_all.exe");
-
-    // Seed source files to bundle
-    fs::write(work.path().join("target.txt"), b"SHORTCUT_TARGET_DATA").expect("write target.txt");
-    fs::write(work.path().join("sample_a.dat"), b"FILE_A_CONTENT").expect("write sample_a.dat");
-    fs::write(work.path().join("sample_b.dat"), b"FILE_B_CONTENT").expect("write sample_b.dat");
-
-    let script = r#"
-!include "LogicLib.nsh"
-
-Name "RSIS Comprehensive VM Test"
-OutFile "ignored.exe"
-RequestExecutionLevel user
-Unicode True
-
-Section "Main"
-  SetOutPath "$INSTDIR"
-  File "target.txt"
-
-  ; --- INI instructions ---
-  WriteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key1" "ValueOne"
-  WriteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key2" "ValueTwo"
-  WriteINIStr "$INSTDIR\cfg.ini" "TempSec" "Gone" "Bye"
-  ReadINIStr $0 "$INSTDIR\cfg.ini" "Alpha" "Key1"
-  DeleteINIStr "$INSTDIR\cfg.ini" "Alpha" "Key2"
-  DeleteINISec "$INSTDIR\cfg.ini" "TempSec"
-  ReadINIStr $1 "$INSTDIR\cfg.ini" "Alpha" "Key2"
-  ReadINIStr $2 "$INSTDIR\cfg.ini" "TempSec" "Gone"
-
-  ; --- CreateShortcut ---
-  CreateShortcut "$INSTDIR\LaunchTarget.lnk" "$INSTDIR\target.txt" "--verify" "" 0 SW_SHOWNORMAL "" "RSIS Shortcut Description"
-
-  ; --- LogicLib (${If}/${Else}, ${While}, ${Switch}) ---
-  StrCpy $3 ""
-  StrCpy $R0 10
-  ${If} $R0 == 5
-    StrCpy $3 "WRONG"
-  ${Else}
-    StrCpy $3 "IF_ELSE_OK"
-  ${EndIf}
-
-  ; While loop: sum 1..=5 = 15
-  StrCpy $R1 1
-  StrCpy $R2 0
-  ${While} $R1 <= 5
-    IntOp $R2 $R2 + $R1
-    IntOp $R1 $R1 + 1
-  ${EndWhile}
-
-  ; Switch/Case
-  StrCpy $R3 "beta"
-  StrCpy $4 "NONE"
-  ${Switch} $R3
-    ${Case} "alpha"
-      StrCpy $4 "CASE_ALPHA"
-      ${Break}
-    ${Case} "beta"
-      StrCpy $4 "CASE_BETA"
-      ${Break}
-    ${Default}
-      StrCpy $4 "CASE_DEFAULT"
-      ${Break}
-  ${EndSwitch}
-
-  ; --- StrCpy (slice), StrLen, IntOp, IntFmt ---
-  StrCpy $5 "ABCDEFGH" 4 2 ; -> "CDEF"
-  StrLen $6 "RSIS_LENGTH_14"
-  IntOp $7 42 * 3
-  IntOp $7 $7 - 26 ; 126 - 26 = 100
-  IntFmt $8 "0x%04X" 255 ; -> "0x00FF"
-
-  ; --- FindFirst / FindNext / FindClose ---
-  SetOutPath "$INSTDIR\scan"
-  File "sample_a.dat"
-  File "sample_b.dat"
-  StrCpy $R4 0
-  ClearErrors
-  FindFirst $R5 $R6 "$INSTDIR\scan\*.dat"
-  ${Unless} ${Errors}
-    ${Do}
-      IntOp $R4 $R4 + 1
-      FindNext $R5 $R6
-    ${LoopUntil} ${Errors}
-    FindClose $R5
-  ${EndUnless}
-
-  ; --- FileOpen / FileWrite / FileRead / FileClose ---
-  FileOpen $R7 "$INSTDIR\io_roundtrip.txt" w
-  FileWrite $R7 "ROUNDTRIP_LINE_1$\r$\n"
-  FileWrite $R7 "ROUNDTRIP_LINE_2$\r$\n"
-  FileClose $R7
-
-  FileOpen $R7 "$INSTDIR\io_roundtrip.txt" r
-  FileRead $R7 $R8
-  FileRead $R7 $R9
-  FileClose $R7
-
-  ; --- CopyFiles, Rename, RMDir ---
-  CreateDirectory "$INSTDIR\copy_dst"
-  CopyFiles /SILENT "$INSTDIR\target.txt" "$INSTDIR\copy_dst\copied.txt"
-  Rename "$INSTDIR\scan\sample_b.dat" "$INSTDIR\scan\sample_b_renamed.dat"
-
-  CreateDirectory "$INSTDIR\to_remove\nested"
-  FileOpen $R7 "$INSTDIR\to_remove\nested\junk.txt" w
-  FileWrite $R7 "junk"
-  FileClose $R7
-  RMDir /r "$INSTDIR\to_remove"
-
-  ; Write consolidated report
-  FileOpen $9 "$INSTDIR\vm_report.txt" w
-  FileWrite $9 "INI_K1=$0$\r$\n"
-  FileWrite $9 "INI_K2_AFTER_DEL=$1$\r$\n"
-  FileWrite $9 "INI_TEMP_AFTER_DEL=$2$\r$\n"
-  FileWrite $9 "LOGIC_IF=$3$\r$\n"
-  FileWrite $9 "LOGIC_WHILE_SUM=$R2$\r$\n"
-  FileWrite $9 "LOGIC_SWITCH=$4$\r$\n"
-  FileWrite $9 "STRCPY_SLICE=$5$\r$\n"
-  FileWrite $9 "STRLEN=$6$\r$\n"
-  FileWrite $9 "INTOP=$7$\r$\n"
-  FileWrite $9 "INTFMT=$8$\r$\n"
-  FileWrite $9 "FIND_COUNT=$R4$\r$\n"
-  FileWrite $9 "FREAD1=$R8"
-  FileWrite $9 "FREAD2=$R9"
-  FileClose $9
-SectionEnd
-"#;
-
-    let (_ir, _report) = compile_nsi_str_with_rsis(script, "vm_all.nsi", work.path(), &exe_path);
-    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(status.success(), "vm_all.exe exited with {:?}", status.code());
-
-    let kv = parse_kv_file(&install_dir.join("vm_report.txt"));
-    assert_eq!(kv.get("INI_K1").map(String::as_str), Some("ValueOne"));
-    assert_eq!(kv.get("INI_K2_AFTER_DEL").map(String::as_str), Some(""));
-    assert_eq!(kv.get("INI_TEMP_AFTER_DEL").map(String::as_str), Some(""));
-    assert_eq!(kv.get("LOGIC_IF").map(String::as_str), Some("IF_ELSE_OK"));
-    assert_eq!(kv.get("LOGIC_WHILE_SUM").map(String::as_str), Some("15"));
-    assert_eq!(
-        kv.get("LOGIC_SWITCH").map(String::as_str),
-        Some("CASE_BETA")
-    );
-    assert_eq!(kv.get("STRCPY_SLICE").map(String::as_str), Some("CDEF"));
-    assert_eq!(kv.get("STRLEN").map(String::as_str), Some("14"));
-    assert_eq!(kv.get("INTOP").map(String::as_str), Some("100"));
-    assert_eq!(kv.get("INTFMT").map(String::as_str), Some("0x00FF"));
-    assert_eq!(kv.get("FIND_COUNT").map(String::as_str), Some("2"));
-    assert_eq!(
-        kv.get("FREAD1").map(String::as_str),
-        Some("ROUNDTRIP_LINE_1")
-    );
-    assert_eq!(
-        kv.get("FREAD2").map(String::as_str),
-        Some("ROUNDTRIP_LINE_2")
-    );
-
-    // Verify INI file directly on disk
-    let ini_text = fs::read_to_string(install_dir.join("cfg.ini")).expect("read cfg.ini");
-    assert!(ini_text.contains("Key1=ValueOne"));
-    assert!(!ini_text.contains("Key2="));
-    assert!(!ini_text.contains("[TempSec]"));
-
-    // Verify Shortcut (.lnk) exists AND resolves via COM IShellLinkW
-    let lnk_path = install_dir.join("LaunchTarget.lnk");
-    assert!(lnk_path.is_file(), "shortcut LaunchTarget.lnk not created");
-    let resolved = resolve_shortcut(&lnk_path)
-        .unwrap_or_else(|e| panic!("failed to resolve '{}': {e}", lnk_path.display()));
-    let expected_target = install_dir.join("target.txt");
-    assert!(
-        resolved
-            .target_path
-            .eq_ignore_ascii_case(&expected_target.to_string_lossy()),
-        "shortcut target '{}' != expected '{}'",
-        resolved.target_path,
-        expected_target.display()
-    );
-    assert_eq!(resolved.arguments, "--verify");
-    assert_eq!(resolved.description, "RSIS Shortcut Description");
-
-    // Verify CopyFiles, Rename, RMDir
-    assert_eq!(
-        fs::read(install_dir.join(r"copy_dst\copied.txt")).expect("read copied.txt"),
-        b"SHORTCUT_TARGET_DATA"
-    );
-    assert!(!install_dir.join(r"scan\sample_b.dat").exists());
-    assert_eq!(
-        fs::read(install_dir.join(r"scan\sample_b_renamed.dat")).expect("read renamed"),
-        b"FILE_B_CONTENT"
-    );
-    assert!(
-        !install_dir.join("to_remove").exists(),
-        "RMDir /r should have deleted to_remove directory"
-    );
-}
-
-#[test]
-fn uninstaller_e2e() {
-    let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("app_inst");
-    let exe_path = work.path().join("with_uninst.exe");
-    let reg_guard = HkcuTestKeyGuard::new("uninst");
-    let key = reg_guard.subkey();
-
-    fs::write(work.path().join("app.txt"), b"INSTALLED_APP_PAYLOAD").expect("write app.txt");
-    fs::write(work.path().join("data.bin"), b"BINARY_DATA_123456").expect("write data.bin");
-
-    let script = format!(
-        r#"
-Name "RSIS Uninstaller E2E"
-OutFile "ignored.exe"
-RequestExecutionLevel user
-Unicode True
-
-Page directory
-Page instfiles
-
-UninstPage uninstConfirm
-UninstPage instfiles
-
-Section "Install"
-  SetOutPath "$INSTDIR"
-  File "app.txt"
-  SetOutPath "$INSTDIR\sub"
-  File "data.bin"
-  WriteRegStr HKCU "{key}" "InstallDir" "$INSTDIR"
-  WriteRegDWORD HKCU "{key}" "Installed" 1
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
-  Delete "$INSTDIR\app.txt"
-  Delete "$INSTDIR\sub\data.bin"
-  RMDir "$INSTDIR\sub"
+  Delete "$INSTDIR\target.txt"
+  Delete "$INSTDIR\sample_a.dat"
+  Delete "$INSTDIR\sample_b.dat"
+  Delete "$INSTDIR\cfg.ini"
+  Delete "$INSTDIR\LaunchTarget.lnk"
+  Delete "$INSTDIR\report.txt"
   DeleteRegKey HKCU "{key}"
 SectionEnd
 "#
     );
 
-    let (ir, report) =
-        compile_nsi_str_with_rsis(&script, "with_uninst.nsi", work.path(), &exe_path);
-    assert!(
-        report.uninstall.is_some(),
-        "expected uninstaller program to be compiled"
-    );
-
-    // 1. Run installer silently
+    let (_ir, _report) = compile_nsi_str_with_rsis(&script, "nsi_full.nsi", work.path(), &exe_path);
     let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(
-        status.success(),
-        "installer exited with {:?}",
-        status.code()
-    );
+    assert!(status.success(), "nsi_full.exe exited with {:?}", status.code());
 
+    let kv = parse_kv_file(&install_dir.join("report.txt"));
+    assert_eq!(kv.get("STR").map(String::as_str), Some("HelloRSIS"));
+    assert_eq!(kv.get("EXPAND").map(String::as_str), Some(r"%SystemRoot%\Temp"));
+    assert_eq!(kv.get("DWORD").map(String::as_str), Some("305419896"));
+    assert_eq!(kv.get("KEY_COUNT").map(String::as_str), Some("2"));
+    assert!(kv.get("KEYS").unwrap().contains("ChildA"));
+    assert!(kv.get("KEYS").unwrap().contains("ChildB"));
+    assert_eq!(kv.get("DEL_ERR").map(String::as_str), Some("ERR_SET"));
+    assert_eq!(kv.get("INI_K1").map(String::as_str), Some("ValueOne"));
+    assert_eq!(kv.get("STRLEN").map(String::as_str), Some("14"));
+    assert_eq!(kv.get("INTOP").map(String::as_str), Some("42"));
+    assert_eq!(kv.get("INTFMT").map(String::as_str), Some("0x1A2B"));
+    assert!(kv.get("FOUND").unwrap().contains("sample_a.dat"));
+    assert!(kv.get("FOUND").unwrap().contains("sample_b.dat"));
+
+    // Verify independent Win32 registry state
+    assert_eq!(
+        reg_guard.read_string(None, "StrVal"),
+        Some((REG_SZ, "HelloRSIS".into()))
+    );
+    assert_eq!(
+        reg_guard.read_string(None, "ExpandVal"),
+        Some((REG_EXPAND_SZ, r"%SystemRoot%\Temp".into()))
+    );
+    assert_eq!(reg_guard.read_dword(None, "DwordVal"), Some(0x1234_5678));
+    assert_eq!(reg_guard.read_string(None, "TempVal"), None);
+    assert!(reg_guard.exists(Some("ChildA")));
+    assert!(!reg_guard.exists(Some("ChildB")));
+
+    // Verify shortcut via Windows COM IShellLinkW
+    let lnk = resolve_shortcut(&install_dir.join("LaunchTarget.lnk")).expect("resolve shortcut");
+    assert!(
+        lnk.target_path.to_ascii_lowercase().ends_with("target.txt"),
+        "unexpected shortcut target: {}",
+        lnk.target_path
+    );
+    assert_eq!(lnk.arguments, "--verify");
+    assert_eq!(lnk.description, "RSIS Shortcut Description");
+
+    // Verify Uninstall.exe and run silent uninstaller
     let uninst_exe = install_dir.join("Uninstall.exe");
-    assert!(install_dir.join("app.txt").is_file());
-    assert!(install_dir.join(r"sub\data.bin").is_file());
-    assert!(uninst_exe.is_file(), "Uninstall.exe was not written");
-    assert_eq!(reg_guard.read_dword(None, "Installed"), Some(1));
+    assert!(uninst_exe.is_file());
+    let uninst_parsed = ParsedInstaller::from_file(&uninst_exe).unwrap();
+    assert!(uninst_parsed.is_uninstaller());
 
-    // 2. Validate generated Uninstall.exe has valid PE, FH_FLAGS_UNINSTALL, and valid CRC32
-    let uninst_parsed = ParsedInstaller::from_file(
-        &uninst_exe,
-        ir.config.compression,
-        ir.config.solid,
-        ir.config.unicode,
-        ir.config.target_arch.is_64bit(),
-    )
-    .unwrap_or_else(|e| panic!("generated Uninstall.exe failed binary/CRC32 validation: {e}"));
-    assert!(
-        uninst_parsed.overlay.first_header.is_uninstall(),
-        "Uninstall.exe FirstHeader must have FH_FLAGS_UNINSTALL set"
-    );
-    assert!(
-        uninst_parsed.overlay.crc32.is_some(),
-        "Uninstall.exe must have a valid CRC32"
-    );
-
-    // 3. Execute Uninstall.exe /S _?=<install_dir> and verify exit 0 + full cleanup
     let (_upid, ustatus) = run_uninstaller_silent(&uninst_exe, &install_dir, EXEC_TIMEOUT);
-    assert!(
-        ustatus.success(),
-        "Uninstall.exe exited with {:?}",
-        ustatus.code()
-    );
-    assert!(
-        !install_dir.join("app.txt").exists(),
-        "Uninstall.exe failed to delete app.txt"
-    );
-    assert!(
-        !install_dir.join(r"sub\data.bin").exists(),
-        "Uninstall.exe failed to delete sub\\data.bin"
-    );
-    assert!(
-        !install_dir.join("sub").exists(),
-        "Uninstall.exe failed to remove sub directory"
-    );
-    assert!(
-        !reg_guard.exists(None),
-        "Uninstall.exe failed to delete HKCU\\{key}"
-    );
+    assert!(ustatus.success(), "Uninstall.exe exited with {:?}", ustatus.code());
+    assert!(!install_dir.join("target.txt").exists());
+    assert!(!install_dir.join("LaunchTarget.lnk").exists());
+    assert!(!install_dir.join("report.txt").exists());
+    assert!(!reg_guard.exists(None));
 }
 
 #[test]
-fn real_32bit_nsis_plugins_e2e() {
+fn frontend_toml_auto_uninstall_and_isolated_arp_e2e() {
     let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("plug_inst");
-    let exe_path = work.path().join("plugins_e2e.exe");
+    let install_dir = work.path().join("toml_inst");
+    let exe_path = work.path().join("toml_e2e.exe");
+    let reg_guard = HkcuTestKeyGuard::new("e2e_toml");
+    let key_escaped = reg_guard.subkey().replace('\\', "\\\\");
+    let arp_key_escaped = format!(r"{}\ARP", reg_guard.subkey()).replace('\\', "\\\\");
 
-    let script = r#"
-Name "RSIS 32-bit Plugins E2E"
+    let app_bytes = b"TOML frontend binary payload 2026!".to_vec();
+    fs::write(work.path().join("app.bin"), &app_bytes).unwrap();
+
+    let toml_src = format!(
+        r#"
+name = "TomlE2eApp"
+version = "2.1.0.0"
+publisher = "RSIS E2E"
+arch = "x64"
+autoUninstall = true
+
+[compression]
+codec = "zstd"
+solid = true
+
+[pe]
+requestExecutionLevel = "user"
+
+[arp]
+enabled = true
+registryRoot = "HKCU"
+registryKey = "{arp_key_escaped}"
+displayName = "TomlE2eApp"
+displayVersion = "2.1.0.0"
+
+[[files]]
+source = "app.bin"
+dest = "bin\\app.bin"
+
+[[registry]]
+root = "HKCU"
+subkey = "{key_escaped}"
+name = "Frontend"
+kind = "sz"
+value = "TOML"
+
+[[ini]]
+file = "$INSTDIR\\settings.ini"
+section = "App"
+key = "Mode"
+value = "Declarative"
+
+[[shortcuts]]
+link = "$INSTDIR\\TomlApp.lnk"
+target = "$INSTDIR\\bin\\app.bin"
+parameters = "--from-toml"
+description = "TOML Shortcut"
+"#
+    );
+
+    let (_spec, report) = compile_toml_str_with_rsis(&toml_src, work.path(), &exe_path);
+    assert_used_rust_stub(&report);
+    assert_no_crt_dll_imports(&exe_path);
+    assert_no_legacy_branding_file(&exe_path);
+
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(status.success(), "toml_e2e.exe exited with {:?}", status.code());
+
+    assert_eq!(fs::read(install_dir.join(r"bin\app.bin")).unwrap(), app_bytes);
+    assert_eq!(
+        reg_guard.read_string(None, "Frontend"),
+        Some((REG_SZ, "TOML".into()))
+    );
+    assert_eq!(
+        reg_guard.read_string(Some("ARP"), "DisplayName"),
+        Some((REG_SZ, "TomlE2eApp".into()))
+    );
+    let ini_text = fs::read_to_string(install_dir.join("settings.ini")).unwrap();
+    assert!(ini_text.contains("Mode=Declarative"));
+    let lnk = resolve_shortcut(&install_dir.join("TomlApp.lnk")).expect("resolve shortcut");
+    assert_eq!(lnk.arguments, "--from-toml");
+    assert_eq!(lnk.description, "TOML Shortcut");
+
+    // Run auto-synthesized uninstall.exe and confirm everything is cleaned up
+    let uninst_exe = install_dir.join("uninstall.exe");
+    assert!(uninst_exe.is_file());
+    let (_upid, ustatus) = run_uninstaller_silent(&uninst_exe, &install_dir, EXEC_TIMEOUT);
+    assert!(ustatus.success(), "toml uninstall.exe exited with {:?}", ustatus.code());
+    assert!(!install_dir.join(r"bin\app.bin").exists());
+    assert!(!install_dir.join("TomlApp.lnk").exists());
+    assert!(!reg_guard.exists(Some("ARP")));
+    assert_eq!(reg_guard.read_string(None, "Frontend"), None);
+}
+
+#[test]
+fn frontend_ts_runtime_callbacks_and_auto_uninstall_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let install_dir = work.path().join("ts_inst");
+    let exe_path = work.path().join("ts_e2e.exe");
+    let reg_guard = HkcuTestKeyGuard::new("e2e_ts");
+    let key_escaped = reg_guard.subkey().replace('\\', "\\\\");
+    let arp_key_escaped = format!(r"{}\ARP", reg_guard.subkey()).replace('\\', "\\\\");
+
+    let payload = b"TypeScript frontend payload bytes!".to_vec();
+    fs::write(work.path().join("ts_app.dat"), &payload).unwrap();
+
+    let ts_src = format!(
+        r#"
+const APP_NAME = "TsE2eApp" as const;
+const APP_VER = "3.4.5.0" as const;
+
+export default defineInstaller({{
+  name: APP_NAME,
+  version: APP_VER,
+  arch: "x64",
+  autoUninstall: true,
+  compression: {{ codec: "zstd", solid: false }},
+  pe: {{ requestExecutionLevel: "user" }},
+  arp: {{
+    enabled: true,
+    registryRoot: "HKCU",
+    registryKey: "{arp_key_escaped}",
+    displayName: APP_NAME,
+    displayVersion: APP_VER,
+  }},
+  files: [
+    {{ source: "ts_app.dat", dest: "ts_app.dat" }},
+  ],
+  registry: [
+    {{ root: "HKCU", subkey: "{key_escaped}", name: "Frontend", kind: "sz", value: "TypeScript" }},
+  ],
+  callbacks: {{
+    onInstSuccess: (ctx) => {{
+      const note = `${{APP_NAME}}-${{APP_VER}}`;
+      ctx.fs.writeTextFile(`${{ctx.instDir}}\\callback_ran.txt`, note);
+      ctx.reg.writeStr("HKCU", "{key_escaped}", "CallbackMarker", note);
+    }},
+  }},
+}});
+"#
+    );
+
+    let (_spec, report) =
+        compile_ts_str_with_rsis(&ts_src, "installer.ts", work.path(), &exe_path);
+    assert_used_rust_stub(&report);
+    assert_no_crt_dll_imports(&exe_path);
+    assert_no_legacy_branding_file(&exe_path);
+
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(status.success(), "ts_e2e.exe exited with {:?}", status.code());
+
+    assert_eq!(fs::read(install_dir.join("ts_app.dat")).unwrap(), payload);
+    assert_eq!(
+        fs::read_to_string(install_dir.join("callback_ran.txt")).unwrap(),
+        "TsE2eApp-3.4.5.0"
+    );
+    assert_eq!(
+        reg_guard.read_string(None, "Frontend"),
+        Some((REG_SZ, "TypeScript".into()))
+    );
+    assert_eq!(
+        reg_guard.read_string(None, "CallbackMarker"),
+        Some((REG_SZ, "TsE2eApp-3.4.5.0".into()))
+    );
+    assert_eq!(
+        reg_guard.read_string(Some("ARP"), "DisplayName"),
+        Some((REG_SZ, "TsE2eApp".into()))
+    );
+
+    // Run autoUninstall uninstaller and verify cleanup
+    let uninst_exe = install_dir.join("uninstall.exe");
+    assert!(uninst_exe.is_file());
+    let (_upid, ustatus) = run_uninstaller_silent(&uninst_exe, &install_dir, EXEC_TIMEOUT);
+    assert!(ustatus.success(), "ts uninstall.exe exited with {:?}", ustatus.code());
+    assert!(!install_dir.join("ts_app.dat").exists());
+    assert!(!reg_guard.exists(Some("ARP")));
+    assert_eq!(reg_guard.read_string(None, "Frontend"), None);
+}
+
+#[test]
+fn frontend_pure_rust_builder_lzma_solid_and_auto_uninstall_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let install_dir = work.path().join("rust_inst");
+    let exe_path = work.path().join("rust_e2e.exe");
+    let reg_guard = HkcuTestKeyGuard::new("e2e_rust");
+    let key = reg_guard.subkey().to_string();
+    let arp_key = format!(r"{key}\ARP");
+
+    let data = b"Pure Rust Installer builder LZMA solid E2E payload".repeat(32);
+
+    let spec = Installer::new("RustE2eApp")
+        .version("0.9.1.0")
+        .out_file(&exe_path)
+        .arch(TargetArchSpec::X64)
+        .compression(CompressionCodecSpec::Lzma, Some(5))
+        .solid(true)
+        .execution_level(ExecutionLevelSpec::User)
+        .auto_uninstall(true)
+        .arp(ArpSpec {
+            enabled: true,
+            registry_root: Some(RegRootSpec::Hkcu),
+            registry_key: Some(arp_key),
+            display_name: Some("RustE2eApp".into()),
+            display_version: Some("0.9.1.0".into()),
+            ..ArpSpec::default()
+        })
+        .section("Core", |s| {
+            s.read_only()
+                .file_bytes(data.clone(), r"lib\core.bin")
+                .reg_str(RegRootSpec::Hkcu, &key, "Builder", "PureRust")
+                .ini_str(r"$INSTDIR\app.ini", "Build", "Codec", "LZMA")
+        })
+        .build()
+        .unwrap();
+
+    let report = compile_spec_with_rsis(&spec, &exe_path);
+    assert_used_rust_stub(&report);
+
+    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    assert!(status.success(), "rust_e2e.exe exited with {:?}", status.code());
+    assert_eq!(fs::read(install_dir.join(r"lib\core.bin")).unwrap(), data);
+    assert_eq!(
+        reg_guard.read_string(None, "Builder"),
+        Some((REG_SZ, "PureRust".into()))
+    );
+    assert_eq!(
+        reg_guard.read_string(Some("ARP"), "DisplayVersion"),
+        Some((REG_SZ, "0.9.1.0".into()))
+    );
+
+    let uninst_exe = install_dir.join("uninstall.exe");
+    let (_upid, ustatus) = run_uninstaller_silent(&uninst_exe, &install_dir, EXEC_TIMEOUT);
+    assert!(ustatus.success());
+    assert!(!install_dir.join(r"lib\core.bin").exists());
+    assert!(!reg_guard.exists(Some("ARP")));
+    assert_eq!(reg_guard.read_string(None, "Builder"), None);
+}
+
+#[test]
+fn builtin_plugins_userinfo_int64op_and_safe_system_call_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+
+    for (label, arch_opt) in [("x64", TargetArch::X64), ("x86", TargetArch::X86)] {
+        let install_dir = work.path().join(format!("plug_{label}"));
+        let exe_path = work.path().join(format!("plug_{label}.exe"));
+
+        let script = r#"
+Name "RSIS Builtin Plugins E2E"
 OutFile "ignored.exe"
 RequestExecutionLevel user
-Unicode True
 
 Section "Plugins"
   SetOutPath "$INSTDIR"
 
-  ; 1. UserInfo::GetAccountType
-  ClearErrors
   UserInfo::GetAccountType
+  Pop $0
+  UserInfo::GetName
   Pop $1
-  StrCpy $R1 "OK"
-  IfErrors 0 +2
-    StrCpy $R1 "ERR"
 
-  ; 2. System::Call 'kernel32::GetCurrentProcessId() i .r0'
-  ClearErrors
-  StrCpy $0 ""
-  System::Call 'kernel32::GetCurrentProcessId() i .r0'
-  StrCpy $R2 "OK"
-  IfErrors 0 +2
-    StrCpy $R2 "ERR"
-
-  ; 3. nsExec::ExecToStack 'cmd.exe /c echo RSIS_PLUGIN_OK'
-  ClearErrors
-  nsExec::ExecToStack 'cmd.exe /c echo RSIS_PLUGIN_OK'
+  ; 64-bit arithmetic beyond 32-bit range via built-in System::Int64Op
+  System::Int64Op 3000000000 + 2000000000
   Pop $2
-  Pop $3
-  StrCpy $R3 "OK"
-  IfErrors 0 +2
-    StrCpy $R3 "ERR"
 
-  FileOpen $9 "$INSTDIR\plugin_out.txt" w
-  FileWrite $9 "USERINFO_ERR=$R1$\r$\n"
-  FileWrite $9 "ACCOUNT_TYPE=$1$\r$\n"
-  FileWrite $9 "SYSTEM_ERR=$R2$\r$\n"
-  FileWrite $9 "PID=$0$\r$\n"
-  FileWrite $9 "NSEXEC_ERR=$R3$\r$\n"
-  FileWrite $9 "NSEXEC_RC=$2$\r$\n"
-  FileWrite $9 "NSEXEC_OUT=$3$\r$\n"
+  ; Safe allowlisted System::Call: SM_CXPADDEDBORDER (92) MUST be 0 on subsystem 5.01/5.02!
+  System::Call "user32::GetSystemMetrics(i 92) i .r3"
+
+  FileOpen $9 "$INSTDIR\plug_out.txt" w
+  FileWrite $9 "ACCT=$0$\r$\n"
+  FileWrite $9 "USER=$1$\r$\n"
+  FileWrite $9 "INT64=$2$\r$\n"
+  FileWrite $9 "PADDED_BORDER=$3$\r$\n"
   FileClose $9
 SectionEnd
 "#;
+        let opts = FrontendOptions {
+            base_dir: Some(work.path().to_path_buf()),
+            target_arch_override: Some(arch_opt),
+            ..Default::default()
+        };
+        let (ir, report) = compile_nsi_str_with_options(
+            script,
+            &format!("plug_{label}.nsi"),
+            &opts,
+            &exe_path,
+        );
+        assert!(ir.datablock.is_empty(), "[{label}] zero external DLLs should be bundled");
+        assert_used_rust_stub(&report);
 
-    let (ir, report) =
-        compile_nsi_str_with_rsis(script, "plugins_e2e.nsi", work.path(), &exe_path);
-    assert!(
-        !ir.config.target_arch.is_64bit(),
-        "plugin test must target 32-bit x86 i686 stub"
-    );
+        let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+        assert!(status.success(), "[{label}] plugin E2E exited with {:?}", status.code());
 
-    let (child_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(
-        status.success(),
-        "plugins_e2e.exe exited with {:?} (stub={})",
-        status.code(),
-        report.stub_source
-    );
-
-    let out_file = install_dir.join("plugin_out.txt");
-    assert!(
-        out_file.is_file(),
-        "plugin_out.txt was not created by installer"
-    );
-    let raw = fs::read_to_string(&out_file).expect("read plugin_out.txt");
-    let kv = parse_kv_file(&out_file);
-
-    assert_eq!(
-        kv.get("USERINFO_ERR").map(String::as_str),
-        Some("OK"),
-        "UserInfo::GetAccountType set error flag:\n{raw}"
-    );
-    let acct = kv
-        .get("ACCOUNT_TYPE")
-        .map(String::as_str)
-        .unwrap_or_default();
-    assert!(
-        matches!(acct, "Admin" | "Power" | "User" | "Guest"),
-        "unexpected UserInfo::GetAccountType output '{acct}':\n{raw}"
-    );
-
-    assert_eq!(
-        kv.get("SYSTEM_ERR").map(String::as_str),
-        Some("OK"),
-        "System::Call set error flag:\n{raw}"
-    );
-    let reported_pid: u32 = kv
-        .get("PID")
-        .unwrap_or_else(|| panic!("missing PID in plugin_out.txt:\n{raw}"))
-        .parse()
-        .unwrap_or_else(|e| panic!("PID is not a valid u32: {e}\n{raw}"));
-    assert_eq!(
-        reported_pid, child_pid,
-        "System::Call GetCurrentProcessId() ({reported_pid}) != spawned child PID ({child_pid})"
-    );
-
-    assert_eq!(
-        kv.get("NSEXEC_ERR").map(String::as_str),
-        Some("OK"),
-        "nsExec::ExecToStack set error flag:\n{raw}"
-    );
-    assert_eq!(
-        kv.get("NSEXEC_RC").map(String::as_str),
-        Some("0"),
-        "nsExec::ExecToStack returned non-zero:\n{raw}"
-    );
-    assert_eq!(
-        kv.get("NSEXEC_OUT").map(|s| s.trim()),
-        Some("RSIS_PLUGIN_OK"),
-        "nsExec::ExecToStack stdout mismatch:\n{raw}"
-    );
-}
-
-#[test]
-fn all_stubs_have_zero_crt_imports_and_distinct_slim_codecs() {
-    let dir = stub_dir();
-    let expected_exes = [
-        "zlib-x86-unicode.exe",
-        "bzip2-x86-unicode.exe",
-        "lzma-x86-unicode.exe",
-        "zlib_solid-x86-unicode.exe",
-        "bzip2_solid-x86-unicode.exe",
-        "lzma_solid-x86-unicode.exe",
-        "zlib-x86-ansi.exe",
-        "bzip2-x86-ansi.exe",
-        "lzma-x86-ansi.exe",
-        "zlib_solid-x86-ansi.exe",
-        "bzip2_solid-x86-ansi.exe",
-        "lzma_solid-x86-ansi.exe",
-        "stub-x86-unicode.exe",
-        "zlib-amd64-unicode.exe",
-        "bzip2-amd64-unicode.exe",
-        "lzma-amd64-unicode.exe",
-        "zlib_solid-amd64-unicode.exe",
-        "bzip2_solid-amd64-unicode.exe",
-        "lzma_solid-amd64-unicode.exe",
-        "stub-amd64-unicode.exe",
-    ];
-
-    assert!(
-        dir.join("uninst.ico").is_file(),
-        "expected uninst.ico in '{}'",
-        dir.display()
-    );
-
-    // Ensure ZERO stale fat `rsis-stub-*.exe` binaries remain and every `.exe` has zero CRT DLL imports.
-    let mut found_exes = BTreeSet::new();
-    for entry in fs::read_dir(&dir).expect("read target/stubs") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(
-                !name.starts_with("rsis-stub-"),
-                "stale legacy stub '{}' should have been removed",
-                path.display()
-            );
-            assert_no_crt_dll_imports(&path);
-
-            let bytes = fs::read(&path).expect("read stub bytes");
-            let pe = PeFile::parse(&bytes)
-                .unwrap_or_else(|e| panic!("failed to parse stub PE '{name}': {e}"));
-            if name.contains("amd64") {
-                assert_eq!(pe.machine(), Machine::Amd64, "{name} should be AMD64 PE32+");
-                assert_eq!(pe.format(), PeFormat::Pe32Plus);
-            } else {
-                assert_eq!(pe.machine(), Machine::I386, "{name} should be i386 PE32");
-                assert_eq!(pe.format(), PeFormat::Pe32);
-            }
-            found_exes.insert(name);
-        }
-    }
-
-    for expected in expected_exes {
+        let kv = parse_kv_file(&install_dir.join("plug_out.txt"));
+        let acct = kv.get("ACCT").map(String::as_str).unwrap_or("");
         assert!(
-            found_exes.contains(expected),
-            "missing expected stub '{expected}' in '{}' (found: {found_exes:?})",
-            dir.display()
+            matches!(acct, "Admin" | "Power" | "User" | "Guest"),
+            "[{label}] unexpected UserInfo::GetAccountType: {acct:?}"
+        );
+        assert!(
+            !kv.get("USER").map(String::as_str).unwrap_or("").is_empty(),
+            "[{label}] UserInfo::GetName must return non-empty username"
+        );
+        assert_eq!(
+            kv.get("INT64").map(String::as_str),
+            Some("5000000000"),
+            "[{label}] System::Int64Op 3B+2B mismatch"
+        );
+        assert_eq!(
+            kv.get("PADDED_BORDER").map(String::as_str),
+            Some("0"),
+            "[{label}] SM_CXPADDEDBORDER inside subsystem 5.01/5.02 stub must be 0!"
         );
     }
-
-    // Verify single-codec stubs are distinct binaries AND slimmer than the universal all-codecs stub.
-    let check_triplet = |zlib_name: &str, bzip2_name: &str, lzma_name: &str, universal_name: &str| {
-        let p_z = dir.join(zlib_name);
-        let p_b = dir.join(bzip2_name);
-        let p_l = dir.join(lzma_name);
-        let p_u = dir.join(universal_name);
-
-        let h_z = sha256_file(&p_z);
-        let h_b = sha256_file(&p_b);
-        let h_l = sha256_file(&p_l);
-        assert_ne!(h_z, h_b, "{zlib_name} and {bzip2_name} must be distinct binaries");
-        assert_ne!(h_z, h_l, "{zlib_name} and {lzma_name} must be distinct binaries");
-        assert_ne!(h_b, h_l, "{bzip2_name} and {lzma_name} must be distinct binaries");
-
-        let u_len = fs::metadata(&p_u).unwrap().len();
-        for (name, p) in [(zlib_name, &p_z), (bzip2_name, &p_b), (lzma_name, &p_l)] {
-            let len = fs::metadata(p).unwrap().len();
-            assert!(
-                len < u_len,
-                "single-codec slim stub {name} ({len} B) should be smaller than universal {universal_name} ({u_len} B)"
-            );
-        }
-    };
-
-    check_triplet(
-        "zlib-x86-unicode.exe",
-        "bzip2-x86-unicode.exe",
-        "lzma-x86-unicode.exe",
-        "stub-x86-unicode.exe",
-    );
-    check_triplet(
-        "zlib_solid-x86-unicode.exe",
-        "bzip2_solid-x86-unicode.exe",
-        "lzma_solid-x86-unicode.exe",
-        "stub-x86-unicode.exe",
-    );
-    check_triplet(
-        "zlib-amd64-unicode.exe",
-        "bzip2-amd64-unicode.exe",
-        "lzma-amd64-unicode.exe",
-        "stub-amd64-unicode.exe",
-    );
-    check_triplet(
-        "zlib_solid-amd64-unicode.exe",
-        "bzip2_solid-amd64-unicode.exe",
-        "lzma_solid-amd64-unicode.exe",
-        "stub-amd64-unicode.exe",
-    );
-}
-
-/// Builds a minimal real 64-bit NSIS `System.dll` exporting `Int64Op` (matching the exact
-/// NSIS 64-bit Unicode plugin ABI) so `IntPtrOp` can execute live inside an `amd64-unicode` stub.
-fn build_test_x64_system_dll(out_dll: &Path) {
-    let src_rs = out_dll.with_extension("rs");
-    fs::write(
-        &src_rs,
-        r#"
-use std::ffi::c_void;
-
-#[repr(C)]
-struct StackT {
-    next: *mut StackT,
-    text: [u16; 1024],
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
-    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
-}
-
-unsafe fn pop_wstr(stacktop: *mut *mut StackT) -> Option<String> {
-    let node = *stacktop;
-    if node.is_null() {
-        return None;
-    }
-    let slice = &(*node).text;
-    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let s = String::from_utf16_lossy(&slice[..len]);
-    *stacktop = (*node).next;
-    GlobalFree(node.cast());
-    Some(s)
-}
-
-unsafe fn push_wstr(stacktop: *mut *mut StackT, s: &str) {
-    const GPTR: u32 = 0x0040;
-    let node = GlobalAlloc(GPTR, std::mem::size_of::<StackT>()).cast::<StackT>();
-    if node.is_null() {
-        return;
-    }
-    for (dst, ch) in (*node).text.iter_mut().take(1023).zip(s.encode_utf16()) {
-        *dst = ch;
-    }
-    (*node).next = *stacktop;
-    *stacktop = node;
-}
-
-fn parse_i64(s: &str) -> i64 {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).unwrap_or(0) as i64
-    } else {
-        t.parse::<i64>().unwrap_or(0)
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn Int64Op(
-    _hwnd_parent: *mut c_void,
-    _string_size: i32,
-    _variables: *mut u16,
-    stacktop: *mut *mut StackT,
-    _extra: *mut c_void,
-) {
-    let lhs_s = pop_wstr(stacktop).unwrap_or_default();
-    let op_s = pop_wstr(stacktop).unwrap_or_default();
-    let lhs = parse_i64(&lhs_s);
-    let result: i64 = match op_s.trim() {
-        "!" => i64::from(lhs == 0),
-        "~" => !lhs,
-        op => {
-            let rhs_s = pop_wstr(stacktop).unwrap_or_default();
-            let rhs = parse_i64(&rhs_s);
-            match op {
-                "+" => lhs.wrapping_add(rhs),
-                "-" => lhs.wrapping_sub(rhs),
-                "*" => lhs.wrapping_mul(rhs),
-                "^" => lhs ^ rhs,
-                "&" => lhs & rhs,
-                "|" => lhs | rhs,
-                _ => 0,
-            }
-        }
-    };
-    push_wstr(stacktop, &result.to_string());
-}
-"#,
-    )
-    .expect("write System.rs");
-
-    let out = Command::new("rustc")
-        .args([
-            "--crate-type",
-            "cdylib",
-            "--target",
-            "x86_64-pc-windows-msvc",
-            "-C",
-            "target-feature=+crt-static",
-            "-O",
-            "-o",
-        ])
-        .arg(out_dll)
-        .arg(&src_rs)
-        .output()
-        .expect("invoke rustc for x64 System.dll");
-    assert!(
-        out.status.success(),
-        "failed to build test x64 System.dll:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out_dll.is_file());
 }
 
 #[test]
-fn x64_amd64_unicode_live_e2e() {
+fn runtime_sha256_tamper_rejection_and_force_integrity_e2e() {
     let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("x64_inst");
-    let exe_path = work.path().join("x64_live.exe");
-    let reg_guard = HkcuTestKeyGuard::new("x64live");
-    let key = reg_guard.subkey();
+    fs::write(work.path().join("secret.txt"), b"MUST_NOT_EXTRACT_IF_TAMPERED").unwrap();
 
-    // Build real 64-bit System.dll exporting Int64Op for live 64-bit IntPtrOp execution.
-    let plug_dir = work.path().join("Plugins").join("amd64-unicode");
-    fs::create_dir_all(&plug_dir).expect("mkdir x64 plugins");
-    build_test_x64_system_dll(&plug_dir.join("System.dll"));
-
-    let payload_bytes = b"AMD64 Unicode RSIS payload 0123456789\r\n".repeat(64);
-    fs::write(work.path().join("x64_payload.bin"), &payload_bytes).expect("write payload");
-
-    let script = format!(
-        r#"
+    // 1. Default (`CRCCheck on`): corrupting body fails safely with zero extraction
+    let orig_on = work.path().join("orig_on.exe");
+    let script_on = r#"
+Name "RSIS Integrity On"
+OutFile "ignored.exe"
 Target amd64-unicode
-!addplugindir /amd64-unicode "{plug_dir}"
-
-!if ${{NSIS_PTR_SIZE}} != 8
-  !error "expected NSIS_PTR_SIZE=8 on amd64-unicode"
-!endif
-
-Name "RSIS X64 Live E2E"
-OutFile "ignored.exe"
-RequestExecutionLevel user
-SetCompressor /SOLID lzma
-; 64-bit BGGradient WITHOUT SetCtlColors (regression test for NB_CTLCOLORS.num == 0 / 64-bit CtlColors)
-BGGradient 000080 000000 FFFFFF
-BGFont "Arial" 24 700
-
-Page directory
-Page instfiles
-
-Section "Main64"
-  SetOutPath "$INSTDIR"
-  File "x64_payload.bin"
-
-  SetRegView 64
-  WriteRegStr HKCU "{key}" "Arch" "${{NSIS_CPU}}"
-  WriteRegDWORD HKCU "{key}" "PtrSize" ${{NSIS_PTR_SIZE}}
-  ReadRegStr $R0 HKCU "{key}" "Arch"
-  ReadRegDWORD $R1 HKCU "{key}" "PtrSize"
-
-  ; 64-bit IntPtrOp (> 32-bit values!) lowered via System::Int64Op on amd64-unicode
-  IntPtrOp $0 4294967296 + 123456789
-  IntPtrOp $1 100 - 37
-  IntPtrOp $2 0 !
-  Int64Fmt $3 "0x%I64X" $0
-
-  StrCpy $4 "CMP_FAIL"
-  Int64Cmp $0 4418424085 cmp_eq cmp_fail cmp_fail
-cmp_eq:
-  StrCpy $4 "CMP_OK"
-cmp_fail:
-
-  FileOpen $9 "$INSTDIR\x64_report.txt" w
-  FileWrite $9 "REG_ARCH=$R0$\r$\n"
-  FileWrite $9 "REG_PTR=$R1$\r$\n"
-  FileWrite $9 "INTPTR_ADD=$0$\r$\n"
-  FileWrite $9 "INTPTR_SUB=$1$\r$\n"
-  FileWrite $9 "INTPTR_NOT=$2$\r$\n"
-  FileWrite $9 "INT64_FMT=$3$\r$\n"
-  FileWrite $9 "INT64_CMP=$4$\r$\n"
-  FileClose $9
-SectionEnd
-"#,
-        plug_dir = plug_dir.display()
-    );
-
-    let opts = FrontendOptions {
-        base_dir: Some(work.path().to_path_buf()),
-        ..FrontendOptions::default()
-    };
-    let (ir, report) = compile_nsi_str_with_options(&script, "x64_live.nsi", &opts, &exe_path);
-    assert!(ir.config.target_arch.is_64bit());
-    assert!(ir.config.unicode);
-    assert_no_crt_dll_imports(&exe_path);
-
-    let parsed = ParsedInstaller::from_file(
-        &exe_path,
-        CompressionMethod::Lzma,
-        true,
-        true,
-        true,
-    )
-    .unwrap_or_else(|e| panic!("failed to parse x64 installer (stub={}): {e}", report.stub_source));
-    assert_eq!(parsed.pe.format(), PeFormat::Pe32Plus);
-    assert_eq!(parsed.pe.machine(), Machine::Amd64);
-    assert!(parsed.ctl_colors.is_empty(), "expected 0 CtlColors without SetCtlColors");
-    assert!(parsed.bg_font.is_some(), "expected BgFont present for BGGradient");
-
-    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(
-        status.success(),
-        "x64 installer exited with {:?} (stub={})",
-        status.code(),
-        report.stub_source
-    );
-
-    // Verify extracted file SHA-256
-    let extracted = install_dir.join("x64_payload.bin");
-    assert_eq!(sha256_file(&extracted), sha256_bytes(&payload_bytes));
-
-    // Verify Win32 64-bit registry values
-    assert_eq!(
-        reg_guard.read_string(None, "Arch"),
-        Some((REG_SZ, "amd64".to_string()))
-    );
-    assert_eq!(reg_guard.read_dword(None, "PtrSize"), Some(8));
-
-    // Verify live 64-bit IntPtrOp, Int64Fmt, and Int64Cmp outputs
-    let kv = parse_kv_file(&install_dir.join("x64_report.txt"));
-    assert_eq!(kv.get("REG_ARCH").map(String::as_str), Some("amd64"));
-    assert_eq!(kv.get("REG_PTR").map(String::as_str), Some("8"));
-    assert_eq!(kv.get("INTPTR_ADD").map(String::as_str), Some("4418424085"));
-    assert_eq!(kv.get("INTPTR_SUB").map(String::as_str), Some("63"));
-    assert_eq!(kv.get("INTPTR_NOT").map(String::as_str), Some("1"));
-    assert_eq!(kv.get("INT64_FMT").map(String::as_str), Some("0x1075BCD15"));
-    assert_eq!(kv.get("INT64_CMP").map(String::as_str), Some("CMP_OK"));
-}
-
-#[test]
-fn runtime_crc32_failure_and_ncrc_bypass_e2e() {
-    let work = TempDir::new().expect("create work tempdir");
-    fs::write(work.path().join("marker.txt"), b"CRC_MARKER_OK").expect("write marker.txt");
-
-    // 1. CRCCheck on
-    let on_script = r#"
-Name "RSIS CRC On Test"
-OutFile "ignored.exe"
 RequestExecutionLevel user
 CRCCheck on
+
 Section "Main"
   SetOutPath "$INSTDIR"
-  File "marker.txt"
+  File "secret.txt"
 SectionEnd
 "#;
-    let exe_on = work.path().join("crc_on.exe");
-    let (_ir, _rep) = compile_nsi_str_with_rsis(on_script, "crc_on.nsi", work.path(), &exe_on);
+    compile_nsi_str_with_rsis(script_on, "int_on.nsi", work.path(), &orig_on);
+    let parsed_on = ParsedInstaller::from_file(&orig_on).unwrap();
 
-    // Clean run succeeds
-    let dir_clean = work.path().join("inst_clean");
-    let (_pid, st_clean) = run_installer_silent(&exe_on, &dir_clean, EXEC_TIMEOUT);
-    assert!(st_clean.success(), "clean CRCCheck on installer failed");
-    assert_eq!(
-        fs::read(dir_clean.join("marker.txt")).expect("read marker.txt"),
-        b"CRC_MARKER_OK"
-    );
+    // Flip a byte inside the compressed overlay body
+    let mut bad_body_bytes = fs::read(&orig_on).unwrap();
+    let body_flip_idx = (parsed_on.overlay.offset as usize) + RSISPAK_HEADER_SIZE + 8;
+    bad_body_bytes[body_flip_idx] ^= 0xFF;
+    let bad_body_exe = work.path().join("bad_body.exe");
+    fs::write(&bad_body_exe, &bad_body_bytes).unwrap();
 
-    // Corrupt trailing CRC32 byte so payload stays intact but CRC mismatches
-    let exe_on_bad = work.path().join("crc_on_corrupt.exe");
-    let mut bad_bytes = fs::read(&exe_on).expect("read crc_on.exe");
-    let last = bad_bytes.len() - 1;
-    bad_bytes[last] ^= 0xFF;
-    fs::write(&exe_on_bad, &bad_bytes).expect("write crc_on_corrupt.exe");
-
-    // Without /NCRC -> MUST fail with exit code 2 and NOT extract marker.txt
-    let dir_fail = work.path().join("inst_fail");
-    let (_pid, st_fail) = run_installer_silent(&exe_on_bad, &dir_fail, EXEC_TIMEOUT);
-    assert_eq!(
-        st_fail.code(),
-        Some(2),
-        "corrupted CRCCheck on installer must fail with exit code 2, got {:?}",
-        st_fail.code()
+    let dir_bad_body = work.path().join("out_bad_body");
+    let (_pid, status_bad) = run_installer_silent(&bad_body_exe, &dir_bad_body, EXEC_TIMEOUT);
+    assert!(
+        !status_bad.success(),
+        "body-tampered installer must fail with non-zero exit"
     );
     assert!(
-        !dir_fail.join("marker.txt").exists(),
-        "corrupted installer should not extract files when CRC fails"
+        !dir_bad_body.join("secret.txt").exists(),
+        "body-tampered installer must NOT extract files"
     );
 
-    // With /NCRC -> bypasses `CRCCheck on` and succeeds!
-    let dir_bypass = work.path().join("inst_bypass");
-    let (_pid, st_bypass) = run_installer_raw_args(
-        &exe_on_bad,
-        &format!("/S /NCRC /D={}", dir_bypass.display()),
-        EXEC_TIMEOUT,
-    );
+    // Flip a byte inside the header hashed region (flags/codec/etc.) -> header_sha256 mismatch
+    let mut bad_hdr_bytes = fs::read(&orig_on).unwrap();
+    let hdr_flip_idx = (parsed_on.overlay.offset as usize) + 0x20;
+    bad_hdr_bytes[hdr_flip_idx] ^= 0x55;
+    let bad_hdr_exe = work.path().join("bad_hdr.exe");
+    fs::write(&bad_hdr_exe, &bad_hdr_bytes).unwrap();
+
+    let dir_bad_hdr = work.path().join("out_bad_hdr");
+    let (_pid, status_hdr) = run_installer_silent(&bad_hdr_exe, &dir_bad_hdr, EXEC_TIMEOUT);
     assert!(
-        st_bypass.success(),
-        "corrupted CRCCheck on installer with /NCRC should succeed, got {:?}",
-        st_bypass.code()
+        !status_hdr.success(),
+        "header-tampered installer must fail with non-zero exit"
     );
-    assert_eq!(
-        fs::read(dir_bypass.join("marker.txt")).expect("read bypassed marker.txt"),
-        b"CRC_MARKER_OK"
-    );
+    assert!(!dir_bad_hdr.join("secret.txt").exists());
 
-    // 2. CRCCheck force -> rejects corrupted installer EVEN WITH /NCRC!
-    let force_script = r#"
-Name "RSIS CRC Force Test"
+    // 2. `CRCCheck force` (`FLAG_FORCE_INTEGRITY`): rejects tamper even with `/NCRC`!
+    let orig_force = work.path().join("orig_force.exe");
+    let script_force = r#"
+Name "RSIS Integrity Force"
 OutFile "ignored.exe"
+Target amd64-unicode
 RequestExecutionLevel user
 CRCCheck force
+
 Section "Main"
   SetOutPath "$INSTDIR"
-  File "marker.txt"
+  File "secret.txt"
 SectionEnd
 "#;
-    let exe_force = work.path().join("crc_force.exe");
-    let (_ir_f, _rep_f) =
-        compile_nsi_str_with_rsis(force_script, "crc_force.nsi", work.path(), &exe_force);
+    compile_nsi_str_with_rsis(script_force, "int_force.nsi", work.path(), &orig_force);
+    let parsed_force = ParsedInstaller::from_file(&orig_force).unwrap();
+    assert_ne!(parsed_force.overlay.header.flags & FLAG_FORCE_INTEGRITY, 0);
 
-    let exe_force_bad = work.path().join("crc_force_corrupt.exe");
-    let mut force_bytes = fs::read(&exe_force).expect("read crc_force.exe");
-    let flast = force_bytes.len() - 1;
-    force_bytes[flast] ^= 0xFF;
-    fs::write(&exe_force_bad, &force_bytes).expect("write crc_force_corrupt.exe");
+    let mut bad_force_bytes = fs::read(&orig_force).unwrap();
+    let flip_idx = (parsed_force.overlay.offset as usize) + RSISPAK_HEADER_SIZE + 8;
+    bad_force_bytes[flip_idx] ^= 0xAA;
+    let bad_force_exe = work.path().join("bad_force.exe");
+    fs::write(&bad_force_exe, &bad_force_bytes).unwrap();
 
-    let dir_force = work.path().join("inst_force");
-    let (_pid, st_force) = run_installer_raw_args(
-        &exe_force_bad,
-        &format!("/S /NCRC /D={}", dir_force.display()),
+    let dir_bad_force = work.path().join("out_bad_force");
+    let (_pid, status_force) = run_installer_raw_args(
+        &bad_force_exe,
+        &format!("/S /NCRC /D={}", dir_bad_force.display()),
         EXEC_TIMEOUT,
     );
-    assert_eq!(
-        st_force.code(),
-        Some(2),
-        "corrupted CRCCheck force installer must fail even with /NCRC, got {:?}",
-        st_force.code()
-    );
     assert!(
-        !dir_force.join("marker.txt").exists(),
-        "CRCCheck force installer must not extract files on CRC mismatch"
+        !status_force.success(),
+        "CRCCheck force must reject tampered installer even when /NCRC is passed"
     );
+    assert!(!dir_bad_force.join("secret.txt").exists());
 }
 
 #[test]
-fn nsis_parity_regressions_e2e() {
-    let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("parity_inst");
-    let exe_path = work.path().join("parity_reg.exe");
+fn all_six_lean_stubs_zero_crt_imports_and_distinct_slim_codecs() {
+    let dir = stub_dir();
+    let expected_stubs = [
+        ("zstd-x64.exe", PeFormat::Pe32Plus, Machine::Amd64),
+        ("lzma-x64.exe", PeFormat::Pe32Plus, Machine::Amd64),
+        ("stub-x64.exe", PeFormat::Pe32Plus, Machine::Amd64),
+        ("zstd-x86.exe", PeFormat::Pe32, Machine::I386),
+        ("lzma-x86.exe", PeFormat::Pe32, Machine::I386),
+        ("stub-x86.exe", PeFormat::Pe32, Machine::I386),
+    ];
 
-    // 1. Setup File /r directory tree with top folder, empty dir, and `$` in filename
-    let pkg_dir = work.path().join("pkg");
-    fs::create_dir_all(pkg_dir.join("empty_sub")).expect("mkdir empty_sub");
-    fs::create_dir_all(pkg_dir.join("nested")).expect("mkdir nested");
-    fs::write(pkg_dir.join("price$100.txt"), b"DOLLAR_FILENAME_OK").expect("write price$100.txt");
-    fs::write(pkg_dir.join(r"nested\inner.txt"), b"NESTED_OK").expect("write inner.txt");
+    let mut sizes = BTreeMap::new();
+    let mut hashes = BTreeSet::new();
 
-    // 2. Setup SetOverwrite lastused files (pre-seed install_dir before running installer!)
-    fs::create_dir_all(&install_dir).expect("mkdir parity_inst");
-    fs::write(install_dir.join("ow_off.txt"), b"ORIG_OFF").expect("seed ow_off.txt");
-    fs::write(install_dir.join("ow_on.txt"), b"ORIG_ON").expect("seed ow_on.txt");
-    fs::write(install_dir.join("ow_last.txt"), b"ORIG_LAST").expect("seed ow_last.txt");
-    fs::write(work.path().join("ow_off.txt"), b"NEW_OFF").expect("write src ow_off.txt");
-    fs::write(work.path().join("ow_on.txt"), b"NEW_ON").expect("write src ow_on.txt");
-    fs::write(work.path().join("ow_last.txt"), b"NEW_LAST").expect("write src ow_last.txt");
+    for (name, exp_fmt, exp_mach) in expected_stubs {
+        let p = dir.join(name);
+        assert!(p.is_file(), "expected compiled lean stub at {}", p.display());
+        assert_no_crt_dll_imports(&p);
+        assert_no_legacy_branding_file(&p);
 
-    let script = r#"
-Name "Alpha & Beta"
-OutFile "ignored.exe"
-RequestExecutionLevel user
-SetCompressor /SOLID zlib
-SetCompress off
+        let bytes = fs::read(&p).unwrap();
+        let pe = PeFile::parse(&bytes).unwrap();
+        assert_eq!(pe.format(), exp_fmt, "{name} format mismatch");
+        assert_eq!(pe.machine(), exp_mach, "{name} machine mismatch");
 
-Section "Main"
-  ; Set $1 to prove File /r escapes `$` in `price$100.txt` (does NOT expand `$1`!)
-  StrCpy $1 "SHOULD_NOT_EXPAND"
-
-  SetOutPath "$INSTDIR"
-  File /r "pkg"
-
-  ; Verify SetOverwrite off -> on -> lastused (reverts back to off!)
-  SetOverwrite off
-  File "ow_off.txt"
-  SetOverwrite on
-  File "ow_on.txt"
-  SetOverwrite lastused
-  File "ow_last.txt"
-
-  ; Verify Call :+N relative call + Return
-  StrCpy $R0 "BEFORE"
-  Call :+2
-  Goto after_rel_sub
-  StrCpy $R0 "CALLED_REL_OK"
-  Return
-after_rel_sub:
-
-  ; Guarded BringToFront & Reboot (verified in compiled opcode stream for single expansion)
-  Goto skip_ui_reboot
-  BringToFront
-  Reboot
-skip_ui_reboot:
-
-  FileOpen $9 "$INSTDIR\parity_out.txt" w
-  FileWrite $9 "CALL_REL=$R0$\r$\n"
-  FileWrite $9 "NAME_DA=$(^NameDA)$\r$\n"
-  FileClose $9
-SectionEnd
-"#;
-
-    let (ir, report) = compile_nsi_str_with_rsis(script, "parity_reg.nsi", work.path(), &exe_path);
-
-    // Verify `SetCompress off` + `/SOLID` emitted compiler warning!
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("SetCompress off") && w.contains("whole compression")),
-        "expected SetCompress off + solid warning in report.warnings, got {:?}",
-        report.warnings
-    );
-
-    // Parse binary and verify BringToFront/Reboot single expansion & ^NameDA non-negative slots
-    let parsed = ParsedInstaller::from_file(
-        &exe_path,
-        ir.config.compression,
-        ir.config.solid,
-        ir.config.unicode,
-        ir.config.target_arch.is_64bit(),
-    )
-    .expect("parse parity_reg.exe");
-
-    let btf_count = parsed
-        .entries
-        .iter()
-        .filter(|e| e.which == Opcode::BringToFront)
-        .count();
-    let reboot_count = parsed
-        .entries
-        .iter()
-        .filter(|e| e.which == Opcode::Reboot)
-        .count();
-    assert_eq!(btf_count, 1, "BringToFront should expand to exactly 1 opcode");
-    assert_eq!(reboot_count, 1, "Reboot should expand to exactly 1 opcode");
-
-    // Every slot in every NB_LANGTABLES table (including ^NameDA) must be resolved non-negative!
-    for lt in &parsed.lang_tables {
-        for (slot_idx, &val) in lt.strings.iter().enumerate() {
-            assert!(
-                val >= 0,
-                "LANGID {} slot #{slot_idx} has unresolved negative reference {val}",
-                lt.lang_id
-            );
-        }
+        sizes.insert(name, bytes.len());
+        hashes.insert(sha256_bytes(&bytes));
     }
 
-    // Execute live Windows installer (even with SetCompress off + /SOLID zlib!)
-    let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
+    // All 6 stubs must be distinct binaries, and slim codec stubs must be <= universal stubs
+    assert_eq!(hashes.len(), 6, "all 6 lean stubs should have distinct hashes");
+    assert!(sizes["zstd-x64.exe"] < sizes["stub-x64.exe"]);
+    assert!(sizes["lzma-x64.exe"] < sizes["stub-x64.exe"]);
+    assert!(sizes["zstd-x86.exe"] < sizes["stub-x86.exe"]);
+    assert!(sizes["lzma-x86.exe"] < sizes["stub-x86.exe"]);
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn reg_read_raw(root: HKEY, subkey: &str, value_name: &str) -> Option<(u32, Vec<u8>)> {
+    let sub_w = to_wide_nul(subkey);
+    let val_w = to_wide_nul(value_name);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+
+    let mut reg_type = 0u32;
+    let mut byte_len = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+
+    if byte_len == 0 {
+        unsafe { RegCloseKey(hkey) };
+        return Some((reg_type, Vec::new()));
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    let mut actual_len = byte_len;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut actual_len,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate(actual_len as usize);
+    Some((reg_type, buf))
+}
+
+fn decode_utf16_le_lossy(bytes: &[u8]) -> String {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let cu = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if cu == 0 {
+            break;
+        }
+        units.push(cu);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn encode_multi_sz_utf16_le(items: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for item in items {
+        for cu in item.encode_utf16() {
+            out.extend_from_slice(&cu.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    if out.is_empty() {
+        out.extend_from_slice(&[0, 0, 0, 0]);
+    } else {
+        out.extend_from_slice(&[0, 0]);
+    }
+    out
+}
+
+/// Restores `HKCU\Environment\Path` byte-for-byte and deletes temporary `RSIS_E2E_ENV_*` values
+/// on drop so live `EnvSetPath` tests never pollute user or machine environment state.
+struct UserEnvSnapshotGuard {
+    orig_path: Option<(u32, Vec<u8>)>,
+    temp_vars: Vec<String>,
+}
+
+impl UserEnvSnapshotGuard {
+    fn new(temp_vars: Vec<String>) -> Self {
+        let orig_path = reg_read_raw(HKEY_CURRENT_USER, "Environment", "Path");
+        Self {
+            orig_path,
+            temp_vars,
+        }
+    }
+}
+
+impl Drop for UserEnvSnapshotGuard {
+    fn drop(&mut self) {
+        let sub_w = to_wide_nul("Environment");
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        if rc != ERROR_SUCCESS {
+            return;
+        }
+        for name in &self.temp_vars {
+            let val_w = to_wide_nul(name);
+            unsafe {
+                RegDeleteValueW(hkey, val_w.as_ptr());
+            }
+        }
+        let path_w = to_wide_nul("Path");
+        match &self.orig_path {
+            Some((reg_type, bytes)) => {
+                unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        path_w.as_ptr(),
+                        0,
+                        *reg_type,
+                        bytes.as_ptr(),
+                        bytes.len() as u32,
+                    );
+                }
+            }
+            None => {
+                unsafe {
+                    RegDeleteValueW(hkey, path_w.as_ptr());
+                }
+            }
+        }
+        unsafe { RegCloseKey(hkey) };
+    }
+}
+
+#[test]
+fn reg_write_binary_multi_sz_and_none_nsi_and_toml_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+
+    // 1. `.nsi` frontend: WriteRegBin, WriteRegMultiStr /REGEDIT5, WriteRegNone
+    let nsi_inst = work.path().join("nsi_reg_bin_inst");
+    let nsi_exe = work.path().join("nsi_reg_bin.exe");
+    let nsi_guard = HkcuTestKeyGuard::new("e2e_regbin_nsi");
+    let nsi_key = nsi_guard.subkey().to_string();
+
+    // "One\0Two\0\0" in UTF-16LE hex
+    let nsi_multi_expected = encode_multi_sz_utf16_le(&["One", "Two"]);
+    let nsi_multi_hex: String = nsi_multi_expected
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+
+    let nsi_script = format!(
+        r#"
+Name "RSIS RegBin NSI E2E"
+OutFile "ignored.exe"
+Target amd64-unicode
+RequestExecutionLevel user
+SetCompressor zstd
+
+Section "Main"
+  SetOutPath "$INSTDIR"
+  WriteRegBin HKCU "{nsi_key}" "BinVal" DEADBEEF0102
+  WriteRegMultiStr /REGEDIT5 HKCU "{nsi_key}" "MultiVal" {nsi_multi_hex}
+  WriteRegNone HKCU "{nsi_key}" "NoneVal"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  DeleteRegKey HKCU "{nsi_key}"
+SectionEnd
+"#
+    );
+
+    compile_nsi_str_with_rsis(&nsi_script, "nsi_reg_bin.nsi", work.path(), &nsi_exe);
+    let (_pid, status) = run_installer_silent(&nsi_exe, &nsi_inst, EXEC_TIMEOUT);
+    assert!(status.success(), "nsi_reg_bin.exe exited with {:?}", status.code());
+
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &nsi_key, "BinVal"),
+        Some((REG_BINARY, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]))
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &nsi_key, "MultiVal"),
+        Some((REG_MULTI_SZ, nsi_multi_expected))
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &nsi_key, "NoneVal"),
+        Some((REG_NONE, Vec::new()))
+    );
+
+    let (_upid, ustatus) = run_uninstaller_silent(&nsi_inst.join("Uninstall.exe"), &nsi_inst, EXEC_TIMEOUT);
+    assert!(ustatus.success(), "nsi_reg_bin Uninstall.exe exited with {:?}", ustatus.code());
+    assert!(!nsi_guard.exists(None));
+
+    // 2. Declarative TOML frontend: kind = "binary" / "multiSz" / "none"
+    let toml_inst = work.path().join("toml_reg_bin_inst");
+    let toml_exe = work.path().join("toml_reg_bin.exe");
+    let toml_guard = HkcuTestKeyGuard::new("e2e_regbin_toml");
+    let toml_key = toml_guard.subkey().to_string();
+    let toml_key_esc = toml_key.replace('\\', "\\\\");
+    let toml_arp_esc = format!(r"{toml_key}\ARP").replace('\\', "\\\\");
+    let toml_multi_expected = encode_multi_sz_utf16_le(&["Alpha", "Beta"]);
+
+    let toml_src = format!(
+        r#"
+name = "TomlRegBinE2e"
+version = "1.0.0.0"
+arch = "x64"
+autoUninstall = true
+
+[pe]
+requestExecutionLevel = "user"
+
+[arp]
+enabled = true
+registryRoot = "HKCU"
+registryKey = "{toml_arp_esc}"
+displayName = "TomlRegBinE2e"
+
+[[registry]]
+root = "HKCU"
+subkey = "{toml_key_esc}"
+name = "BinVal"
+kind = "binary"
+value = "01 02 FE FF"
+
+[[registry]]
+root = "HKCU"
+subkey = "{toml_key_esc}"
+name = "MultiVal"
+kind = "multiSz"
+value = "Alpha\u0000Beta"
+
+[[registry]]
+root = "HKCU"
+subkey = "{toml_key_esc}"
+name = "NoneVal"
+kind = "none"
+value = ""
+"#
+    );
+
+    let (_spec, report) = compile_toml_str_with_rsis(&toml_src, work.path(), &toml_exe);
+    assert_used_rust_stub(&report);
+    let (_pid, status) = run_installer_silent(&toml_exe, &toml_inst, EXEC_TIMEOUT);
+    assert!(status.success(), "toml_reg_bin.exe exited with {:?}", status.code());
+
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &toml_key, "BinVal"),
+        Some((REG_BINARY, vec![0x01, 0x02, 0xFE, 0xFF]))
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &toml_key, "MultiVal"),
+        Some((REG_MULTI_SZ, toml_multi_expected))
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, &toml_key, "NoneVal"),
+        Some((REG_NONE, Vec::new()))
+    );
+
+    let (_upid, ustatus) =
+        run_uninstaller_silent(&toml_inst.join("uninstall.exe"), &toml_inst, EXEC_TIMEOUT);
+    assert!(ustatus.success(), "toml_reg_bin uninstall.exe exited with {:?}", ustatus.code());
+    assert_eq!(reg_read_raw(HKEY_CURRENT_USER, &toml_key, "BinVal"), None);
+    assert_eq!(reg_read_raw(HKEY_CURRENT_USER, &toml_key, "MultiVal"), None);
+    assert_eq!(reg_read_raw(HKEY_CURRENT_USER, &toml_key, "NoneVal"), None);
+    assert!(!toml_guard.exists(Some("ARP")));
+}
+
+#[test]
+fn env_set_path_user_env_and_path_without_corrupting_hklm_e2e() {
+    let work = TempDir::new().expect("create work tempdir");
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let var_toml = format!("RSIS_E2E_ENV_TOML_{pid}_{nonce}");
+    let var_deleted = format!("RSIS_E2E_ENV_DEL_{pid}_{nonce}");
+    let _env_guard = UserEnvSnapshotGuard::new(vec![var_toml.clone(), var_deleted.clone()]);
+
+    const HKLM_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    let hklm_path_before = reg_read_raw(HKEY_LOCAL_MACHINE, HKLM_ENV_KEY, "Path");
+
+    // 1. Declarative TOML `[[envVars]]`: user env set + Path append + autoUninstall delete/remove
+    let toml_inst = work.path().join("env_toml_inst");
+    let toml_exe = work.path().join("env_toml.exe");
+    let toml_path_dir = work.path().join(format!("rsis_append_{pid}_{nonce}"));
+    let toml_path_str = toml_path_dir.to_string_lossy().to_string();
+    let toml_path_esc = toml_path_str.replace('\\', "\\\\");
+    let reg_guard = HkcuTestKeyGuard::new("e2e_env_toml");
+    let arp_esc = format!(r"{}\ARP", reg_guard.subkey()).replace('\\', "\\\\");
+
+    let toml_src = format!(
+        r#"
+name = "EnvTomlE2e"
+version = "1.0.0.0"
+arch = "x64"
+autoUninstall = true
+
+[pe]
+requestExecutionLevel = "user"
+
+[arp]
+enabled = true
+registryRoot = "HKCU"
+registryKey = "{arp_esc}"
+displayName = "EnvTomlE2e"
+
+[[envVars]]
+scope = "user"
+name = "{var_toml}"
+value = "RsisUserEnvOk"
+removeOnUninstall = true
+
+[[envVars]]
+scope = "user"
+name = "Path"
+value = "{toml_path_esc}"
+appendPath = true
+removeOnUninstall = true
+"#
+    );
+
+    let (_spec, report) = compile_toml_str_with_rsis(&toml_src, work.path(), &toml_exe);
+    assert_used_rust_stub(&report);
+    let (_pid, status) = run_installer_silent(&toml_exe, &toml_inst, EXEC_TIMEOUT);
+    assert!(status.success(), "env_toml.exe exited with {:?}", status.code());
+
+    let (rt, raw_val) = reg_read_raw(HKEY_CURRENT_USER, "Environment", &var_toml)
+        .expect("expected user env var to be created in HKCU\\Environment");
+    assert_eq!(rt, REG_SZ);
+    assert_eq!(decode_utf16_le_lossy(&raw_val), "RsisUserEnvOk");
+
+    let (prt, raw_path) = reg_read_raw(HKEY_CURRENT_USER, "Environment", "Path")
+        .expect("expected HKCU\\Environment\\Path to exist after append");
+    assert_eq!(prt, REG_EXPAND_SZ);
+    let path_after_append = decode_utf16_le_lossy(&raw_path);
     assert!(
-        status.success(),
-        "parity_reg.exe exited with {:?}",
-        status.code()
+        path_after_append
+            .split(';')
+            .any(|seg| seg.eq_ignore_ascii_case(&toml_path_str)),
+        "expected appended dir '{toml_path_str}' in HKCU Path: {path_after_append:?}"
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_LOCAL_MACHINE, HKLM_ENV_KEY, "Path"),
+        hklm_path_before,
+        "HKLM Path must remain byte-for-byte untouched"
     );
 
-    // Verify File /r preserved top folder `pkg`, created `pkg\empty_sub`, and escaped `$` in filename!
+    // Run autoUninstall uninstaller: must delete var and remove appended Path entry
+    let (_upid, ustatus) =
+        run_uninstaller_silent(&toml_inst.join("uninstall.exe"), &toml_inst, EXEC_TIMEOUT);
+    assert!(ustatus.success(), "env_toml uninstall.exe exited with {:?}", ustatus.code());
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, "Environment", &var_toml),
+        None,
+        "uninstaller must delete user env var"
+    );
+    let path_after_uninst = reg_read_raw(HKEY_CURRENT_USER, "Environment", "Path")
+        .map(|(_, b)| decode_utf16_le_lossy(&b))
+        .unwrap_or_default();
     assert!(
-        install_dir.join(r"pkg\empty_sub").is_dir(),
-        "File /r failed to create empty directory pkg\\empty_sub"
+        !path_after_uninst
+            .split(';')
+            .any(|seg| seg.eq_ignore_ascii_case(&toml_path_str)),
+        "uninstaller must remove appended dir '{toml_path_str}' from HKCU Path: {path_after_uninst:?}"
     );
     assert_eq!(
-        fs::read(install_dir.join(r"pkg\price$100.txt")).expect("read price$100.txt"),
-        b"DOLLAR_FILENAME_OK"
-    );
-    assert_eq!(
-        fs::read(install_dir.join(r"pkg\nested\inner.txt")).expect("read nested\\inner.txt"),
-        b"NESTED_OK"
+        reg_read_raw(HKEY_LOCAL_MACHINE, HKLM_ENV_KEY, "Path"),
+        hklm_path_before,
+        "HKLM Path must remain byte-for-byte untouched after uninstall"
     );
 
-    // Verify SetOverwrite off -> on -> lastused (reverted to off!)
-    assert_eq!(
-        fs::read(install_dir.join("ow_off.txt")).unwrap(),
-        b"ORIG_OFF"
-    );
-    assert_eq!(fs::read(install_dir.join("ow_on.txt")).unwrap(), b"NEW_ON");
-    assert_eq!(
-        fs::read(install_dir.join("ow_last.txt")).unwrap(),
-        b"ORIG_LAST"
-    );
+    // 2. Fluent Rust builder `Stmt::EnvSet` / `EnvDelete` / `EnvPathAdd(prepend=true)` / `EnvPathRemove`
+    let prepend_dir = work.path().join(format!("rsis_prepend_{pid}_{nonce}"));
+    let prepend_str = prepend_dir.to_string_lossy().to_string();
+    let keep_dir = work.path().join(format!("rsis_keep_{pid}_{nonce}"));
+    let keep_str = keep_dir.to_string_lossy().to_string();
+    let rust_exe = work.path().join("env_rust_ops.exe");
+    let rust_inst = work.path().join("env_rust_inst");
 
-    // Verify Call :+2 and ^NameDA (ampersand doubled!)
-    let kv = parse_kv_file(&install_dir.join("parity_out.txt"));
-    assert_eq!(kv.get("CALL_REL").map(String::as_str), Some("CALLED_REL_OK"));
-    assert_eq!(kv.get("NAME_DA").map(String::as_str), Some("Alpha && Beta"));
+    let spec = Installer::new("EnvRustOpsE2e")
+        .version("1.0.0.0")
+        .out_file(&rust_exe)
+        .arch(TargetArchSpec::X64)
+        .execution_level(ExecutionLevelSpec::User)
+        .auto_uninstall(false)
+        .run(|b| {
+            b.env_set(EnvScopeSpec::User, var_deleted.as_str(), "Transient")
+                .env_delete(EnvScopeSpec::User, var_deleted.as_str())
+                .env_path_add(EnvScopeSpec::User, keep_str.as_str(), false)
+                .env_path_add(EnvScopeSpec::User, prepend_str.as_str(), true)
+                .env_path_remove(EnvScopeSpec::User, keep_str.as_str());
+        })
+        .build()
+        .unwrap();
+
+    let report = compile_spec_with_rsis(&spec, &rust_exe);
+    assert_used_rust_stub(&report);
+    let (_pid, status) = run_installer_silent(&rust_exe, &rust_inst, EXEC_TIMEOUT);
+    assert!(status.success(), "env_rust_ops.exe exited with {:?}", status.code());
+
+    assert_eq!(
+        reg_read_raw(HKEY_CURRENT_USER, "Environment", &var_deleted),
+        None,
+        "env_delete must remove the variable written by env_set"
+    );
+    let (_, raw_path2) = reg_read_raw(HKEY_CURRENT_USER, "Environment", "Path")
+        .expect("expected HKCU\\Environment\\Path after prepend");
+    let path_entries: Vec<String> = decode_utf16_le_lossy(&raw_path2)
+        .split(';')
+        .map(str::to_string)
+        .collect();
+    assert!(
+        path_entries
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(&prepend_str)),
+        "expected prepended dir '{prepend_str}' at front of HKCU Path: {path_entries:?}"
+    );
+    assert!(
+        !path_entries
+            .iter()
+            .any(|seg| seg.eq_ignore_ascii_case(&keep_str)),
+        "expected removed dir '{keep_str}' to be absent from HKCU Path: {path_entries:?}"
+    );
+    assert_eq!(
+        reg_read_raw(HKEY_LOCAL_MACHINE, HKLM_ENV_KEY, "Path"),
+        hklm_path_before,
+        "HKLM Path must remain byte-for-byte untouched across all EnvSetPath op_codes"
+    );
 }

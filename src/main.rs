@@ -1,4 +1,4 @@
-//! `rsis` CLI binary entry point (`makensis`-compatible mode + modern `clap` subcommands).
+//! `rsis` CLI binary entry point.
 
 #![forbid(unsafe_code)]
 

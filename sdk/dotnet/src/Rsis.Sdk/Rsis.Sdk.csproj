@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+
+    <!-- NuGet package metadata (zero external dependencies) -->
+    <PackageId>Rsis.Sdk</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>archivesteak;RSIS Contributors</Authors>
+    <Description>Zero-dependency C# / .NET SDK for building Windows installers with RSIS (rsis-sdk/v1 protocol).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/archivesteak/rsis</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>rsis;installer;windows;setup;msbuild;nsis</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeBuildOutput>true</IncludeBuildOutput>
+    <RootNamespace>Rsis.Sdk</RootNamespace>
+    <AssemblyName>Rsis.Sdk</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\build\Rsis.Sdk.targets" Pack="true" PackagePath="build\Rsis.Sdk.targets" />
+    <None Include="..\..\build\Rsis.Sdk.targets" Pack="true" PackagePath="buildTransitive\Rsis.Sdk.targets" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="README.md" />
+  </ItemGroup>
+
+</Project>

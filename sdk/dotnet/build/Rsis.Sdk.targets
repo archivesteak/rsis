@@ -1,0 +1,217 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <RsisInstallerConfiguration Condition="'$(RsisInstallerConfiguration)' == ''">$(Configuration)</RsisInstallerConfiguration>
+    <RsisInstallerConfiguration Condition="'$(RsisInstallerConfiguration)' == ''">Release</RsisInstallerConfiguration>
+    <RsisBuildOnPublish Condition="'$(RsisBuildOnPublish)' == ''">false</RsisBuildOnPublish>
+    <RsisReproducible Condition="'$(RsisReproducible)' == ''">false</RsisReproducible>
+  </PropertyGroup>
+
+  <!--
+    Invoke a C# RSIS installer project directly from MSBuild without shell interpolation:
+      dotnet build -t:BuildRsisInstaller -p:RsisInstallerProject=..\Installer\Installer.csproj
+    Or automatically after publish:
+      <PropertyGroup>
+        <RsisInstallerProject>..\Installer\Installer.csproj</RsisInstallerProject>
+        <RsisBuildOnPublish>true</RsisBuildOnPublish>
+      </PropertyGroup>
+    NOTE: Inputs/Outputs are intentionally omitted so edits to installer .cs sources or
+    payload assets are never silently skipped. Projects that want incremental MSBuild
+    skipping can wrap or override with explicit Inputs covering all sources and assets.
+  -->
+  <UsingTask TaskName="_RsisRunInstallerTask"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <InstallerProject ParameterType="System.String" Required="true" />
+      <InstallerConfiguration ParameterType="System.String" Required="true" />
+      <AdditionalArgs ParameterType="System.String" />
+      <RsisBin ParameterType="System.String" />
+      <RsisStubDir ParameterType="System.String" />
+      <RsisOut ParameterType="System.String" />
+      <RsisArch ParameterType="System.String" />
+      <RsisReproducible ParameterType="System.String" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.Collections.Generic" />
+      <Using Namespace="System.Diagnostics" />
+      <Using Namespace="System.Text" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        List<string> SplitArgs(string raw)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return result;
+            var current = new StringBuilder();
+            bool inQuotes = false;
+            bool hasToken = false;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (c == '\\' && i + 1 < raw.Length && (raw[i + 1] == '"' || raw[i + 1] == '\\'))
+                {
+                    current.Append(raw[++i]);
+                    hasToken = true;
+                }
+                else if (c == '"')
+                {
+                    inQuotes = !inQuotes;
+                    hasToken = true;
+                }
+                else if (!inQuotes && char.IsWhiteSpace(c))
+                {
+                    if (hasToken)
+                    {
+                        result.Add(current.ToString());
+                        current.Clear();
+                        hasToken = false;
+                    }
+                }
+                else
+                {
+                    current.Append(c);
+                    hasToken = true;
+                }
+            }
+            if (inQuotes)
+            {
+                throw new FormatException("Unclosed quote in RsisAdditionalArgs.");
+            }
+            if (hasToken) result.Add(current.ToString());
+            return result;
+        }
+
+        // Quote a single argv token for direct CreateProcess / exec (UseShellExecute = false).
+        string QuoteArg(string arg)
+        {
+            if (arg == null) return "\"\"";
+            if (arg.Length > 0 && arg.IndexOfAny(new[] { ' ', '\t', '\n', '\v', '"' }) < 0)
+            {
+                return arg;
+            }
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < arg.Length; i++)
+            {
+                char c = arg[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes * 2);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        var args = new List<string>
+        {
+            "run",
+            "--project",
+            InstallerProject,
+            "-c",
+            InstallerConfiguration,
+            "--no-launch-profile"
+        };
+
+        List<string> extra;
+        try
+        {
+            extra = SplitArgs(AdditionalArgs);
+        }
+        catch (FormatException ex)
+        {
+            Log.LogError(ex.Message);
+            return false;
+        }
+
+        if (extra.Count > 0)
+        {
+            args.Add("--");
+            foreach (var token in extra)
+            {
+                args.Add(token);
+            }
+        }
+
+        var argBuilder = new StringBuilder();
+        for (int i = 0; i < args.Count; i++)
+        {
+            if (i > 0) argBuilder.Append(' ');
+            argBuilder.Append(QuoteArg(args[i]));
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "dotnet",
+            Arguments = argBuilder.ToString(),
+            UseShellExecute = false
+        };
+
+        if (!string.IsNullOrEmpty(RsisBin)) psi.EnvironmentVariables["RSIS_BIN"] = RsisBin;
+        if (!string.IsNullOrEmpty(RsisStubDir)) psi.EnvironmentVariables["RSIS_STUBS_DIR"] = RsisStubDir;
+        if (!string.IsNullOrEmpty(RsisOut)) psi.EnvironmentVariables["RSIS_OUT"] = RsisOut;
+        if (!string.IsNullOrEmpty(RsisArch)) psi.EnvironmentVariables["RSIS_ARCH"] = RsisArch;
+        if (string.Equals(RsisReproducible, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            psi.EnvironmentVariables["RSIS_REPRODUCIBLE"] = "true";
+        }
+
+        using (var proc = Process.Start(psi))
+        {
+            if (proc == null)
+            {
+                Log.LogError("Failed to start 'dotnet' to build RSIS installer.");
+                return false;
+            }
+            proc.WaitForExit();
+            if (proc.ExitCode != 0)
+            {
+                Log.LogError("RSIS installer build exited with code {0}.", proc.ExitCode);
+                return false;
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="BuildRsisInstaller"
+          Condition="'$(RsisInstallerProject)' != ''">
+    <Error Condition="!Exists('$(RsisInstallerProject)')"
+           Text="RsisInstallerProject '$(RsisInstallerProject)' does not exist." />
+
+    <Message Importance="high" Text="Building RSIS installer via $(RsisInstallerProject)..." />
+    <_RsisRunInstallerTask
+        InstallerProject="$(RsisInstallerProject)"
+        InstallerConfiguration="$(RsisInstallerConfiguration)"
+        AdditionalArgs="$(RsisAdditionalArgs)"
+        RsisBin="$(RsisBin)"
+        RsisStubDir="$(RsisStubDir)"
+        RsisOut="$(RsisInstallerOut)"
+        RsisArch="$(RsisArch)"
+        RsisReproducible="$(RsisReproducible)" />
+  </Target>
+
+  <Target Name="_RsisAutoBuildAfterPublish"
+          AfterTargets="Publish"
+          DependsOnTargets="BuildRsisInstaller"
+          Condition="'$(RsisInstallerProject)' != '' And '$(RsisBuildOnPublish)' == 'true'" />
+</Project>

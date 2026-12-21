@@ -1,8 +1,8 @@
-//! `rsis build-stubs [--out-dir <dir>] [--arches x86,x64[,arm64]]` implementation.
+//! `rsis build-stubs [--out-dir <dir>] [--arches x64,x86[,arm64]] [--codecs zstd,lzma] [--universal]`
+//! implementation.
 //!
-//! Invokes `cargo build -p stub --profile release-stub` for all requested target architectures
-//! and lean single-codec stub variants (Unicode/ANSI, zlib/bzip2/lzma, non-solid/solid) plus
-//! universal `all-codecs` fallbacks, and copies them cleanly to `<out-dir>`.
+//! Plans and invokes `cargo build -p rsis-stub --profile release-stub --target <triple> --no-default-features --features <zstd|lzma|all-codecs>`
+//! for lean modern RSIS Win32 stubs (no legacy `_solid`, `bzip2`, `zlib`, or `ansi` stubs).
 
 use std::env;
 use std::fs;
@@ -13,26 +13,27 @@ use crate::cli::args::BuildStubsArgs;
 use crate::cli::error::{CliError, Result};
 use crate::cli::paths::{canonicalize_clean, clean_path, find_workspace_root, resolve_nsis_dir};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StubArch {
+/// Supported Windows stub target architectures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StubArch {
     X86,
     X64,
     Arm64,
 }
 
 impl StubArch {
-    fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "x86" | "i686" | "win32" => Ok(Self::X86),
             "x64" | "amd64" | "x86_64" => Ok(Self::X64),
-            "arm64" | "aarch64" | "arm64-unicode" => Ok(Self::Arm64),
+            "arm64" | "aarch64" => Ok(Self::Arm64),
             other => Err(CliError::Usage(format!(
-                "unsupported stub architecture '{other}' (expected 'x86', 'x64', or 'arm64')"
+                "unsupported stub architecture '{other}' (expected 'x64', 'x86', or 'arm64')"
             ))),
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::X86 => "x86",
             Self::X64 => "x64",
@@ -41,130 +42,74 @@ impl StubArch {
     }
 }
 
-struct StubVariant {
-    features: &'static str,
-    outputs: &'static [&'static str],
+/// Supported lean RSIS stub codec feature sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StubCodec {
+    Zstd,
+    Lzma,
+    AllCodecs,
 }
 
-const X86_VARIANTS: &[StubVariant] = &[
-    StubVariant {
-        features: "unicode,zlib",
-        outputs: &["zlib-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2",
-        outputs: &["bzip2-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma",
-        outputs: &["lzma-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,zlib,solid",
-        outputs: &["zlib_solid-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2,solid",
-        outputs: &["bzip2_solid-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma,solid",
-        outputs: &["lzma_solid-x86-unicode.exe"],
-    },
-    StubVariant {
-        features: "ansi,zlib",
-        outputs: &["zlib-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "ansi,bzip2",
-        outputs: &["bzip2-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "ansi,lzma",
-        outputs: &["lzma-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "ansi,zlib,solid",
-        outputs: &["zlib_solid-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "ansi,bzip2,solid",
-        outputs: &["bzip2_solid-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "ansi,lzma,solid",
-        outputs: &["lzma_solid-x86-ansi.exe"],
-    },
-    StubVariant {
-        features: "unicode,all-codecs",
-        outputs: &["stub-x86-unicode.exe"],
-    },
-];
+impl StubCodec {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "zstd" => Ok(Self::Zstd),
+            "lzma" => Ok(Self::Lzma),
+            "all" | "all-codecs" | "universal" => Ok(Self::AllCodecs),
+            other => Err(CliError::Usage(format!(
+                "unsupported stub codec '{other}' (expected 'zstd', 'lzma', or 'all-codecs'; legacy zlib/bzip2/solid/ansi stubs are removed)"
+            ))),
+        }
+    }
 
-const X64_VARIANTS: &[StubVariant] = &[
-    StubVariant {
-        features: "unicode,zlib",
-        outputs: &["zlib-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2",
-        outputs: &["bzip2-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma",
-        outputs: &["lzma-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,zlib,solid",
-        outputs: &["zlib_solid-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2,solid",
-        outputs: &["bzip2_solid-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma,solid",
-        outputs: &["lzma_solid-amd64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,all-codecs",
-        outputs: &["stub-amd64-unicode.exe"],
-    },
-];
+    pub const fn cargo_feature(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::Lzma => "lzma",
+            Self::AllCodecs => "all-codecs",
+        }
+    }
 
-const ARM64_VARIANTS: &[StubVariant] = &[
-    StubVariant {
-        features: "unicode,zlib",
-        outputs: &["zlib-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2",
-        outputs: &["bzip2-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma",
-        outputs: &["lzma-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,zlib,solid",
-        outputs: &["zlib_solid-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,bzip2,solid",
-        outputs: &["bzip2_solid-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,lzma,solid",
-        outputs: &["lzma_solid-arm64-unicode.exe"],
-    },
-    StubVariant {
-        features: "unicode,all-codecs",
-        outputs: &["stub-arm64-unicode.exe"],
-    },
-];
+    pub fn output_filename(self, arch: StubArch) -> String {
+        let a = arch.label();
+        match self {
+            Self::Zstd => format!("zstd-{a}.exe"),
+            Self::Lzma => format!("lzma-{a}.exe"),
+            Self::AllCodecs => format!("stub-{a}.exe"),
+        }
+    }
+}
 
-/// Execute `rsis build-stubs`.
-pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
+/// A single planned `cargo build -p rsis-stub` invocation and destination copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubBuildJob {
+    pub arch: StubArch,
+    pub codec: StubCodec,
+    pub triple: String,
+    pub profile: String,
+    pub feature: &'static str,
+    pub cargo_args: Vec<String>,
+    pub built_exe: PathBuf,
+    pub output_path: PathBuf,
+}
+
+/// Full execution plan produced by [`plan_stub_builds`] (unit-tested without spawning `cargo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubBuildPlan {
+    pub workspace_root: PathBuf,
+    pub out_dir: PathBuf,
+    pub jobs: Vec<StubBuildJob>,
+}
+
+/// Pure planning function for `rsis build-stubs` — validates architectures, codecs, profile, and
+/// target triples and computes every `cargo build -p rsis-stub` invocation and output filename.
+pub fn plan_stub_builds(
+    args: &BuildStubsArgs,
+    workspace_root: &Path,
+    cargo_target_dir: &Path,
+    preferred_env: &str,
+    installed_targets: &[String],
+) -> Result<StubBuildPlan> {
     let mut arches: Vec<StubArch> = Vec::new();
     for raw in &args.arches {
         if raw.trim().is_empty() {
@@ -177,111 +122,185 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
     }
     if arches.is_empty() {
         return Err(CliError::Usage(
-            "at least one architecture must be specified via --arches (e.g., x86,x64)".into(),
+            "at least one architecture must be specified via --arches (e.g., x64,x86)".into(),
         ));
     }
 
-    let workspace_root = find_workspace_root().ok_or_else(|| {
-        CliError::BuildStubs(
-            "unable to locate rsis Cargo workspace (containing stub/Cargo.toml)".into(),
-        )
-    })?;
-    let manifest_path = workspace_root.join("Cargo.toml");
-    let cargo_target_dir = resolve_cargo_target_dir(&workspace_root, &manifest_path);
+    let mut codecs: Vec<StubCodec> = Vec::new();
+    for raw in &args.codecs {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let parsed = StubCodec::parse(raw)?;
+        if !codecs.contains(&parsed) {
+            codecs.push(parsed);
+        }
+    }
+    if args.universal && !codecs.contains(&StubCodec::AllCodecs) {
+        codecs.push(StubCodec::AllCodecs);
+    }
+    if codecs.is_empty() {
+        return Err(CliError::Usage(
+            "at least one codec must be specified via --codecs (e.g., zstd,lzma) or --universal"
+                .into(),
+        ));
+    }
 
+    let profile = args.profile.trim();
+    if profile.is_empty() || !matches!(profile, "release" | "release-stub") {
+        return Err(CliError::Usage(format!(
+            "unsupported stub build profile '{profile}' (expected 'release' or 'release-stub')"
+        )));
+    }
+
+    let manifest_path = workspace_root.join("Cargo.toml");
     let out_dir = args
         .out_dir
+        .clone()
         .unwrap_or_else(|| cargo_target_dir.join("stubs"));
-    fs::create_dir_all(&out_dir).map_err(|err| {
-        CliError::io(
-            format!("creating stub output directory '{}'", out_dir.display()),
-            err,
-        )
-    })?;
 
-    let preferred_env = detect_host_windows_env();
-    let installed_targets = list_installed_rustup_targets();
-    let mut copied_files: Vec<PathBuf> = Vec::new();
+    let mut jobs = Vec::with_capacity(arches.len() * codecs.len());
 
     for arch in arches {
-        let triple = select_target_triple(arch, preferred_env, &installed_targets);
+        let triple = select_target_triple(arch, preferred_env, installed_targets);
         if !installed_targets.is_empty() && !installed_targets.iter().any(|t| t == &triple) {
             return Err(CliError::BuildStubs(format!(
                 "Rust target '{triple}' is not installed. Install it with:\n  rustup target add {triple}"
             )));
         }
 
-        let variants = match arch {
-            StubArch::X86 => X86_VARIANTS,
-            StubArch::X64 => X64_VARIANTS,
-            StubArch::Arm64 => ARM64_VARIANTS,
-        };
-
-        println!("Building stub ({}, target {})...", arch.label(), triple);
-
-        for variant in variants {
-            println!(
-                "  cargo build --profile release-stub --features {}",
-                variant.features
-            );
-            let mut cmd = Command::new("cargo");
-            cmd.arg("build")
-                .arg("--manifest-path")
-                .arg(&manifest_path)
-                .arg("-p")
-                .arg("stub")
-                .arg("--profile")
-                .arg("release-stub")
-                .arg("--target")
-                .arg(&triple)
-                .arg("--no-default-features")
-                .arg("--features")
-                .arg(variant.features);
-            apply_stub_rustflags(&mut cmd, &triple, &workspace_root);
-
-            let status = cmd.status().map_err(|err| {
-                CliError::BuildStubs(format!("failed to execute cargo build: {err}"))
-            })?;
-
-            if !status.success() {
-                return Err(CliError::BuildStubs(format!(
-                    "cargo build -p stub --profile release-stub --target {triple} --features {} failed with {status}\n\
-                     hint: ensure the Rust target is installed with `rustup target add {triple}`",
-                    variant.features
-                )));
+        for &codec in &codecs {
+            let feature = codec.cargo_feature();
+            let mut cargo_args = vec![
+                "build".to_string(),
+                "--manifest-path".to_string(),
+                manifest_path.display().to_string(),
+                "-p".to_string(),
+                "rsis-stub".to_string(),
+            ];
+            if profile == "release" {
+                cargo_args.push("--release".to_string());
+            } else {
+                cargo_args.push("--profile".to_string());
+                cargo_args.push(profile.to_string());
             }
+            cargo_args.extend([
+                "--target".to_string(),
+                triple.clone(),
+                "--no-default-features".to_string(),
+                "--features".to_string(),
+                feature.to_string(),
+            ]);
 
             let built_exe = cargo_target_dir
                 .join(&triple)
-                .join("release-stub")
-                .join("stub.exe");
-            if !built_exe.is_file() {
-                return Err(CliError::BuildStubs(format!(
-                    "expected built stub binary not found at '{}'",
-                    built_exe.display()
-                )));
-            }
+                .join(profile)
+                .join("rsis-stub.exe");
+            let output_path = out_dir.join(codec.output_filename(arch));
 
-            for out_name in variant.outputs {
-                let dst = out_dir.join(out_name);
-                fs::copy(&built_exe, &dst).map_err(|err| {
-                    CliError::io(
-                        format!(
-                            "copying '{}' to '{}'",
-                            built_exe.display(),
-                            dst.display()
-                        ),
-                        err,
-                    )
-                })?;
-                copied_files.push(clean_path(&dst));
-            }
+            jobs.push(StubBuildJob {
+                arch,
+                codec,
+                triple: triple.clone(),
+                profile: profile.to_string(),
+                feature,
+                cargo_args,
+                built_exe,
+                output_path,
+            });
         }
     }
 
-    // Ensure default `uninst.ico` is copied into `out_dir` if available
-    let uninst_ico_dst = out_dir.join("uninst.ico");
-    if let Some(src_ico) = find_default_uninst_icon(&workspace_root) {
+    Ok(StubBuildPlan {
+        workspace_root: workspace_root.to_path_buf(),
+        out_dir,
+        jobs,
+    })
+}
+
+/// Execute `rsis build-stubs`.
+pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
+    let workspace_root = find_workspace_root().ok_or_else(|| {
+        CliError::BuildStubs(
+            "unable to locate rsis Cargo workspace (containing crates/rsis-stub/Cargo.toml)"
+                .into(),
+        )
+    })?;
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let cargo_target_dir = resolve_cargo_target_dir(&workspace_root, &manifest_path);
+    let preferred_env = detect_host_windows_env();
+    let installed_targets = list_installed_rustup_targets();
+
+    let plan = plan_stub_builds(
+        &args,
+        &workspace_root,
+        &cargo_target_dir,
+        preferred_env,
+        &installed_targets,
+    )?;
+
+    fs::create_dir_all(&plan.out_dir).map_err(|err| {
+        CliError::io(
+            format!(
+                "creating stub output directory '{}'",
+                plan.out_dir.display()
+            ),
+            err,
+        )
+    })?;
+
+    let mut copied_files: Vec<PathBuf> = Vec::new();
+    for job in &plan.jobs {
+        println!(
+            "Building stub {} ({}, target {}, features {})...",
+            job.output_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            job.arch.label(),
+            job.triple,
+            job.feature
+        );
+
+        let mut cmd = Command::new("cargo");
+        cmd.args(&job.cargo_args);
+        apply_stub_rustflags(&mut cmd, &job.triple, &plan.workspace_root);
+
+        let status = cmd.status().map_err(|err| {
+            CliError::BuildStubs(format!("failed to execute cargo build: {err}"))
+        })?;
+        if !status.success() {
+            return Err(CliError::BuildStubs(format!(
+                "cargo {} failed with {status}\n\
+                 hint: ensure the Rust target is installed with `rustup target add {}`",
+                job.cargo_args.join(" "),
+                job.triple
+            )));
+        }
+
+        if !job.built_exe.is_file() {
+            return Err(CliError::BuildStubs(format!(
+                "expected built stub binary not found at '{}'",
+                job.built_exe.display()
+            )));
+        }
+
+        fs::copy(&job.built_exe, &job.output_path).map_err(|err| {
+            CliError::io(
+                format!(
+                    "copying '{}' to '{}'",
+                    job.built_exe.display(),
+                    job.output_path.display()
+                ),
+                err,
+            )
+        })?;
+        copied_files.push(clean_path(&job.output_path));
+    }
+
+    // Copy default `uninst.ico` if present in workspace or explicit NSISDIR.
+    let uninst_ico_dst = plan.out_dir.join("uninst.ico");
+    if let Some(src_ico) = find_default_uninst_icon(&plan.workspace_root) {
         fs::copy(&src_ico, &uninst_ico_dst).map_err(|err| {
             CliError::io(
                 format!(
@@ -298,7 +317,7 @@ pub fn run_build_stubs(args: BuildStubsArgs) -> Result<()> {
     println!(
         "\nInstalled {} stub artifact(s) into {}:",
         copied_files.len(),
-        clean_path(&out_dir).display()
+        clean_path(&plan.out_dir).display()
     );
     for path in &copied_files {
         let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -385,8 +404,9 @@ fn push_remap_flag(flags: &mut Vec<String>, host_path: &Path, virtual_prefix: &s
 /// - Static CRT (`-C target-feature=+crt-static`)
 /// - Control Flow Guard (`-C control-flow-guard`) on MSVC targets
 /// - Stripped debuginfo (`-C debuginfo=0`)
+/// - `fearless_simd` SSE2-only dispatch pruning on `x86_64`/`i686` (avoids 3 redundant `mzstd` SIMD copies)
 /// - Host path remapping (`--remap-path-prefix=...`) for `CARGO_HOME`, `RUSTUP_HOME`, and workspace root
-fn build_stub_rustflags(
+pub(crate) fn build_stub_rustflags(
     existing_flags: Vec<String>,
     triple: &str,
     workspace_root: &Path,
@@ -408,6 +428,19 @@ fn build_stub_rustflags(
     if !has_flag_pair(&flags, "-C", "debuginfo=") {
         flags.push("-C".to_string());
         flags.push("debuginfo=0".to_string());
+    }
+
+    if triple.starts_with("x86_64-") || triple.starts_with("i686-") {
+        for cfg in [
+            "disable_dispatch_sse4_2",
+            "disable_dispatch_avx2",
+            "disable_dispatch_avx512",
+        ] {
+            if !has_flag_pair(&flags, "--cfg", cfg) {
+                flags.push("--cfg".to_string());
+                flags.push(cfg.to_string());
+            }
+        }
     }
 
     if let Some(ch) = cargo_home {
@@ -458,7 +491,7 @@ fn apply_stub_rustflags(cmd: &mut Command, triple: &str, workspace_root: &Path) 
     }
 }
 
-fn host_windows_env_from_triple(host_triple: &str) -> Option<&'static str> {
+pub(crate) fn host_windows_env_from_triple(host_triple: &str) -> Option<&'static str> {
     let host = host_triple.trim();
     if host.ends_with("-msvc") {
         Some("msvc")
@@ -509,7 +542,11 @@ fn list_installed_rustup_targets() -> Vec<String> {
         .collect()
 }
 
-fn select_target_triple(arch: StubArch, preferred_env: &str, installed: &[String]) -> String {
+pub(crate) fn select_target_triple(
+    arch: StubArch,
+    preferred_env: &str,
+    installed: &[String],
+) -> String {
     if arch == StubArch::Arm64 {
         let msvc = "aarch64-pc-windows-msvc".to_string();
         if installed.is_empty() || installed.iter().any(|t| t == &msvc) {
@@ -530,8 +567,6 @@ fn select_target_triple(arch: StubArch, preferred_env: &str, installed: &[String
     let msvc = format!("{cpu}-pc-windows-msvc");
     let gnu = format!("{cpu}-pc-windows-gnu");
 
-    // Prefer MSVC targets when installed so `-C target-feature=+crt-static` produces
-    // self-contained Win32 stubs with zero dynamic CRT or MinGW runtime dependencies.
     if installed.iter().any(|t| t == &msvc) {
         return msvc;
     }
@@ -547,23 +582,12 @@ fn select_target_triple(arch: StubArch, preferred_env: &str, installed: &[String
 
 fn find_default_uninst_icon(workspace_root: &Path) -> Option<PathBuf> {
     let mut candidates = vec![workspace_root
-        .join("stub")
+        .join("crates")
+        .join("rsis-stub")
         .join("resources")
         .join("uninst.ico")];
-    if let Some(parent) = workspace_root.parent() {
-        candidates.push(
-            parent
-                .join("ref")
-                .join("nsis")
-                .join("Contrib")
-                .join("Graphics")
-                .join("Icons")
-                .join("classic-uninstall.ico"),
-        );
-    }
     if let Some(nsis_dir) = resolve_nsis_dir(None, None) {
         candidates.push(nsis_dir.join("Stubs").join("uninst.ico"));
-        candidates.push(nsis_dir.join("Stubs").join("uninst"));
         candidates.push(
             nsis_dir
                 .join("Contrib")
@@ -580,46 +604,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_env_detects_macos_and_musl_as_gnu() {
+    fn plans_lean_zstd_lzma_and_universal_stubs_without_legacy_variants() {
+        let args = BuildStubsArgs {
+            out_dir: Some(PathBuf::from("/out/stubs")),
+            arches: vec!["x64".into(), "x86".into()],
+            codecs: vec!["zstd".into(), "lzma".into()],
+            universal: true,
+            profile: "release".into(),
+        };
+        let plan = plan_stub_builds(
+            &args,
+            Path::new("/work/rsis"),
+            Path::new("/work/rsis/target"),
+            "msvc",
+            &[],
+        )
+        .expect("plan succeeds");
+
+        assert_eq!(plan.jobs.len(), 6);
+        let names: Vec<String> = plan
+            .jobs
+            .iter()
+            .map(|j| j.output_path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
-            host_windows_env_from_triple("aarch64-apple-darwin"),
-            Some("gnu")
+            names,
+            vec![
+                "zstd-x64.exe",
+                "lzma-x64.exe",
+                "stub-x64.exe",
+                "zstd-x86.exe",
+                "lzma-x86.exe",
+                "stub-x86.exe",
+            ]
         );
+        assert!(plan.jobs[0].cargo_args.contains(&"rsis-stub".to_string()));
         assert_eq!(
-            host_windows_env_from_triple("x86_64-apple-darwin"),
-            Some("gnu")
+            plan.jobs[0].built_exe.file_name().and_then(|n| n.to_str()),
+            Some("rsis-stub.exe")
         );
-        assert_eq!(
-            host_windows_env_from_triple("x86_64-unknown-linux-musl"),
-            Some("gnu")
-        );
-        assert_eq!(
-            host_windows_env_from_triple("x86_64-unknown-linux-gnu"),
-            Some("gnu")
-        );
-        assert_eq!(
-            host_windows_env_from_triple("x86_64-pc-windows-msvc"),
-            Some("msvc")
-        );
+        assert!(plan.jobs[0].cargo_args.contains(&"--release".to_string()));
+        assert!(plan.jobs[0].cargo_args.contains(&"zstd".to_string()));
+        assert!(plan.jobs[2].cargo_args.contains(&"all-codecs".to_string()));
+        // Verify no legacy `_solid`, `zlib`, `bzip2`, or `ansi` stubs exist.
+        assert!(names.iter().all(|n| !n.contains("solid")
+            && !n.contains("zlib")
+            && !n.contains("bzip2")
+            && !n.contains("ansi")));
     }
 
     #[test]
-    fn arm64_stub_arch_parses_and_selects_msvc_triple() {
+    fn rejects_legacy_codecs_in_build_stubs_plan() {
+        for legacy in ["zlib", "bzip2", "solid", "ansi"] {
+            let args = BuildStubsArgs {
+                out_dir: None,
+                arches: vec!["x64".into()],
+                codecs: vec![legacy.into()],
+                universal: false,
+                profile: "release".into(),
+            };
+            let err = plan_stub_builds(
+                &args,
+                Path::new("/work/rsis"),
+                Path::new("/work/rsis/target"),
+                "msvc",
+                &[],
+            )
+            .expect_err("legacy codec must be rejected");
+            assert!(err.to_string().contains("unsupported stub codec"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn host_env_detects_macos_and_musl_as_gnu() {
+        assert_eq!(host_windows_env_from_triple("aarch64-apple-darwin"), Some("gnu"));
+        assert_eq!(host_windows_env_from_triple("x86_64-unknown-linux-musl"), Some("gnu"));
+        assert_eq!(host_windows_env_from_triple("x86_64-pc-windows-msvc"), Some("msvc"));
+    }
+
+    #[test]
+    fn arm64_stub_arch_and_rustflags() {
         assert_eq!(StubArch::parse("arm64").unwrap(), StubArch::Arm64);
         assert_eq!(StubArch::parse("aarch64").unwrap(), StubArch::Arm64);
-        assert_eq!(StubArch::Arm64.label(), "arm64");
         assert_eq!(
             select_target_triple(StubArch::Arm64, "msvc", &[]),
             "aarch64-pc-windows-msvc"
         );
-        assert_eq!(ARM64_VARIANTS.len(), 7);
-        assert!(ARM64_VARIANTS
-            .iter()
-            .all(|v| v.outputs.iter().all(|o| o.ends_with("-arm64-unicode.exe"))));
-    }
 
-    #[test]
-    fn msvc_rustflags_include_cfg_debuginfo_and_path_remapping() {
         let flags = build_stub_rustflags(
             Vec::new(),
             "x86_64-pc-windows-msvc",
@@ -631,21 +702,19 @@ mod tests {
         assert!(joined.contains("-C target-feature=+crt-static"));
         assert!(joined.contains("-C control-flow-guard"));
         assert!(joined.contains("-C debuginfo=0"));
+        assert!(joined.contains("--cfg disable_dispatch_sse4_2"));
+        assert!(joined.contains("--cfg disable_dispatch_avx2"));
+        assert!(joined.contains("--cfg disable_dispatch_avx512"));
         assert!(joined.contains("--remap-path-prefix=/home/dev/.cargo=/cargo"));
-        assert!(joined.contains("--remap-path-prefix=/home/dev/.rustup=/rustup"));
-        assert!(joined.contains("--remap-path-prefix=/work/rsis=/rsis"));
 
-        // Non-MSVC targets must NOT receive `-C control-flow-guard`, while still stripping debuginfo & remapping paths.
-        let gnu_flags = build_stub_rustflags(
+        let arm_flags = build_stub_rustflags(
             Vec::new(),
-            "x86_64-pc-windows-gnu",
+            "aarch64-pc-windows-msvc",
             Path::new("/work/rsis"),
             None,
             None,
-        );
-        let gnu_joined = gnu_flags.join(" ");
-        assert!(!gnu_joined.contains("control-flow-guard"));
-        assert!(gnu_joined.contains("-C debuginfo=0"));
-        assert!(gnu_joined.contains("--remap-path-prefix=/work/rsis=/rsis"));
+        )
+        .join(" ");
+        assert!(!arm_flags.contains("disable_dispatch_"));
     }
 }

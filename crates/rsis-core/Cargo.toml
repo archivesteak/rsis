@@ -1,0 +1,25 @@
+[package]
+name = "rsis-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core RSIS container format (RSISPAK v1), compression framing, typed VM ISA/manifest, and shared constants"
+
+[features]
+default = []
+codec-zstd = ["dep:mzstd", "mzstd?/decompression"]
+codec-lzma = ["dep:lzma-rust2"]
+encode = ["mzstd?/compression", "lzma-rust2?/encoder", "lzma-rust2?/optimization"]
+sha2 = ["dep:sha2"]
+serde = ["dep:serde"]
+thiserror = ["dep:thiserror"]
+update = ["sha2", "serde", "dep:serde_json"]
+
+[dependencies]
+mzstd = { workspace = true, optional = true }
+lzma-rust2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }

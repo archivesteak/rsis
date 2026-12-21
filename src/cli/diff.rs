@@ -1,31 +1,28 @@
-//! `rsis diff <left.exe> <right.exe> [--json] [--ignore-crc]` structural installer diff.
-//!
-//! Structurally compares two NSIS/RSIS executables across PE metadata & resources, overlay flags,
-//! CRC32, compression codec/solid framing, header blocks, pages, sections, `NB_ENTRIES` counts &
-//! opcodes, `NB_STRINGS`, `NB_LANGTABLES`, and datablock chunk counts/sizes.
+//! `rsis diff <left.exe> <right.exe> [--json] [--ignore-integrity]` structural diff for
+//! compiled PE + `RSISPAK` v1 installers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 
-use crate::pe::{
-    ResourceId, RT_ACCELERATOR, RT_BITMAP, RT_CURSOR, RT_DIALOG, RT_FONT, RT_FONTDIR,
-    RT_GROUP_CURSOR, RT_GROUP_ICON, RT_HTML, RT_ICON, RT_MANIFEST, RT_MENU, RT_MESSAGETABLE,
-    RT_RCDATA, RT_STRING, RT_VERSION,
-};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::args::DiffArgs;
 use crate::cli::error::{CliError, Result};
 use crate::cli::inspect::{
-    extract_all_strings, inspect_file_full, resolve_str_ref, DatablockChunkInfo,
-    DetailedInspectData, PageSummary, SectionSummary,
+    format_template, inspect_bytes_full, inspect_file_full, DetailedInspectData, PageSummary,
+    SectionSummary,
+};
+use crate::pe::{
+    ResourceId, RT_ACCELERATOR, RT_BITMAP, RT_CURSOR, RT_DIALOG, RT_FONT, RT_FONTDIR,
+    RT_GROUP_CURSOR, RT_GROUP_ICON, RT_HTML, RT_ICON, RT_MANIFEST, RT_MENU, RT_MESSAGETABLE,
+    RT_RCDATA, RT_STRING, RT_VERSION,
 };
 
-const MAX_DETAILED_ITEMS_PER_GROUP: usize = 24;
+const MAX_DETAILED_ITEMS_PER_GROUP: usize = 32;
 
-/// A single structural difference between two installers.
+/// A single structural difference between two `RSISPAK` v1 installers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffItem {
     pub category: String,
@@ -34,20 +31,20 @@ pub struct DiffItem {
     pub right: String,
 }
 
-/// Complete structural diff report between two NSIS/RSIS installer executables.
-#[derive(Debug, Serialize)]
+/// Complete structural diff report between two compiled `RSISPAK` v1 installers.
+#[derive(Debug, Clone, Serialize)]
 pub struct DiffReport {
     pub left: String,
     pub right: String,
     pub equivalent: bool,
     pub diff_count: usize,
-    pub left_file_size: usize,
-    pub right_file_size: usize,
+    pub left_file_size: u64,
+    pub right_file_size: u64,
     pub category_counts: BTreeMap<String, usize>,
     pub differences: Vec<DiffItem>,
 }
 
-/// Execute `rsis diff <left.exe> <right.exe> [--json] [--ignore-crc]`.
+/// Execute `rsis diff <left.exe> <right.exe> [--json] [--ignore-integrity]`.
 ///
 /// Exits `0` when both installers are structurally equivalent and `1` when differences exist.
 pub fn run_diff(args: DiffArgs) -> Result<ExitCode> {
@@ -58,7 +55,7 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode> {
         return Err(CliError::InputNotFound(args.right));
     }
 
-    let report = diff_files(&args.left, &args.right, args.ignore_crc)?;
+    let report = diff_files(&args.left, &args.right, args.ignore_integrity)?;
 
     if args.json {
         let json = serde_json::to_string_pretty(&report)?;
@@ -74,10 +71,23 @@ pub fn run_diff(args: DiffArgs) -> Result<ExitCode> {
     }
 }
 
-/// Structurally compare two NSIS/RSIS executables on disk.
-pub fn diff_files(left_path: &Path, right_path: &Path, ignore_crc: bool) -> Result<DiffReport> {
-    let left = inspect_file_full(left_path, ignore_crc)?;
-    let right = inspect_file_full(right_path, ignore_crc)?;
+/// Structurally compare two compiled `RSISPAK` v1 installers on disk.
+pub fn diff_files(left_path: &Path, right_path: &Path, ignore_integrity: bool) -> Result<DiffReport> {
+    let left = inspect_file_full(left_path, ignore_integrity)?;
+    let right = inspect_file_full(right_path, ignore_integrity)?;
+    Ok(compare_installers(&left, &right))
+}
+
+/// Structurally compare two in-memory `RSISPAK` v1 installers (convenient for testing).
+pub fn diff_bytes(
+    left_label: &str,
+    left_bytes: &[u8],
+    right_label: &str,
+    right_bytes: &[u8],
+    ignore_integrity: bool,
+) -> Result<DiffReport> {
+    let left = inspect_bytes_full(left_label, left_bytes, ignore_integrity)?;
+    let right = inspect_bytes_full(right_label, right_bytes, ignore_integrity)?;
     Ok(compare_installers(&left, &right))
 }
 
@@ -97,22 +107,21 @@ fn push_diff(
 }
 
 fn compare_installers(left: &DetailedInspectData, right: &DetailedInspectData) -> DiffReport {
-    let mut diffs: Vec<DiffItem> = Vec::new();
+    let mut diffs = Vec::new();
 
     compare_pe(left, right, &mut diffs);
     compare_resources(left, right, &mut diffs);
     compare_overlay(left, right, &mut diffs);
-    compare_header(left, right, &mut diffs);
-    compare_pages(&left.report.blocks.pages, &right.report.blocks.pages, &mut diffs);
+    compare_manifest(left, right, &mut diffs);
+    compare_pages(left, right, &mut diffs);
     compare_sections(
-        &left.report.blocks.sections,
-        &right.report.blocks.sections,
+        &left.report.manifest.sections,
+        &right.report.manifest.sections,
         &mut diffs,
     );
-    compare_entries(left, right, &mut diffs);
-    compare_strings(left, right, &mut diffs);
-    compare_lang_tables(left, right, &mut diffs);
-    compare_datablock(left, right, &mut diffs);
+    compare_languages(left, right, &mut diffs);
+    compare_vm(left, right, &mut diffs);
+    compare_assets(left, right, &mut diffs);
 
     let mut category_counts: BTreeMap<String, usize> = BTreeMap::new();
     for item in &diffs {
@@ -159,16 +168,6 @@ fn compare_pe(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &m
             format!("0x{:04X}", rp.dll_characteristics),
         );
     }
-    if lp.has_ndata != rp.has_ndata {
-        push_diff(
-            diffs,
-            "pe",
-            "has_ndata",
-            lp.has_ndata.to_string(),
-            rp.has_ndata.to_string(),
-        );
-    }
-
     let l_secs: Vec<&str> = lp.sections.iter().map(|s| s.name.as_str()).collect();
     let r_secs: Vec<&str> = rp.sections.iter().map(|s| s.name.as_str()).collect();
     if l_secs != r_secs {
@@ -202,10 +201,10 @@ fn format_res_type(id: &ResourceId) -> String {
 }
 
 fn sha256_short(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
+    let d = Sha256::digest(data);
     format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+        d[0], d[1], d[2], d[3], d[4], d[5]
     )
 }
 
@@ -232,28 +231,24 @@ fn compare_resources(
     let lmap = build_map(left);
     let rmap = build_map(right);
     let all_keys: BTreeSet<&String> = lmap.keys().chain(rmap.keys()).collect();
-
     let mut emitted = 0usize;
     let mut suppressed = 0usize;
 
     for key in all_keys {
-        let diff_pair = match (lmap.get(key), rmap.get(key)) {
+        let pair = match (lmap.get(key), rmap.get(key)) {
             (Some((ls, _, lh)), None) => {
                 Some((format!("{ls} B (sha256:{lh})"), "<absent>".to_string()))
             }
             (None, Some((rs, _, rh))) => {
                 Some(("<absent>".to_string(), format!("{rs} B (sha256:{rh})")))
             }
-            (Some((ls, lhash, lh)), Some((rs, rhash, rh))) if ls != rs || lhash != rhash => {
-                Some((
-                    format!("{ls} B (sha256:{lh})"),
-                    format!("{rs} B (sha256:{rh})"),
-                ))
-            }
+            (Some((ls, lhash, lh)), Some((rs, rhash, rh))) if ls != rs || lhash != rhash => Some((
+                format!("{ls} B (sha256:{lh})"),
+                format!("{rs} B (sha256:{rh})"),
+            )),
             _ => None,
         };
-
-        if let Some((lv, rv)) = diff_pair {
+        if let Some((lv, rv)) = pair {
             if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
                 push_diff(diffs, "resources", key.clone(), lv, rv);
                 emitted += 1;
@@ -262,7 +257,6 @@ fn compare_resources(
             }
         }
     }
-
     if suppressed > 0 {
         push_diff(
             diffs,
@@ -281,178 +275,299 @@ fn compare_overlay(
 ) {
     let lo = &left.report.overlay;
     let ro = &right.report.overlay;
-    let lc = &left.report.compression;
-    let rc = &right.report.compression;
 
-    if lo.first_header_flags != ro.first_header_flags {
+    if lo.version != ro.version {
+        push_diff(diffs, "overlay", "version", lo.version.to_string(), ro.version.to_string());
+    }
+    if lo.flags != ro.flags {
         push_diff(
             diffs,
             "overlay",
-            "first_header_flags",
-            format!("0x{:08X}", lo.first_header_flags),
-            format!("0x{:08X}", ro.first_header_flags),
+            "flags",
+            format!("0x{:08X} [{}]", lo.flags, lo.flag_names.join("|")),
+            format!("0x{:08X} [{}]", ro.flags, ro.flag_names.join("|")),
         );
     }
-    if lo.crc_enabled != ro.crc_enabled {
+    if lo.codec != ro.codec {
+        push_diff(diffs, "overlay", "codec", &lo.codec, &ro.codec);
+    }
+    if lo.solid != ro.solid {
+        push_diff(diffs, "overlay", "solid", lo.solid.to_string(), ro.solid.to_string());
+    }
+    if lo.body_sha256 != ro.body_sha256 {
+        push_diff(diffs, "overlay", "body_sha256", &lo.body_sha256, &ro.body_sha256);
+    }
+    if lo.header_sha256 != ro.header_sha256 {
         push_diff(
             diffs,
             "overlay",
-            "crc_enabled",
-            lo.crc_enabled.to_string(),
-            ro.crc_enabled.to_string(),
+            "header_sha256",
+            &lo.header_sha256,
+            &ro.header_sha256,
         );
     }
-    if lo.crc32 != ro.crc32 {
+    if lo.asset_count != ro.asset_count {
         push_diff(
             diffs,
             "overlay",
-            "crc32",
-            lo.crc32_hex.clone().unwrap_or_else(|| "none".to_string()),
-            ro.crc32_hex.clone().unwrap_or_else(|| "none".to_string()),
-        );
-    }
-    if lc.codec != rc.codec {
-        push_diff(diffs, "overlay", "codec", &lc.codec, &rc.codec);
-    }
-    if lc.solid != rc.solid {
-        push_diff(
-            diffs,
-            "overlay",
-            "solid",
-            lc.solid.to_string(),
-            rc.solid.to_string(),
+            "asset_count",
+            lo.asset_count.to_string(),
+            ro.asset_count.to_string(),
         );
     }
 }
 
-fn compare_header(
+fn compare_manifest(
     left: &DetailedInspectData,
     right: &DetailedInspectData,
     diffs: &mut Vec<DiffItem>,
 ) {
-    let lh = &left.report.header;
-    let rh = &right.report.header;
+    let lm = &left.manifest;
+    let rm = &right.manifest;
 
-    if lh.target != rh.target {
-        push_diff(diffs, "header", "target", &lh.target, &rh.target);
-    }
-    if lh.flags != rh.flags {
+    if lm.ui_flags != rm.ui_flags {
         push_diff(
             diffs,
-            "header",
-            "flags",
-            format!("0x{:08X} [{}]", lh.flags, lh.flag_names.join("|")),
-            format!("0x{:08X} [{}]", rh.flags, rh.flag_names.join("|")),
+            "manifest",
+            "ui_flags",
+            format!(
+                "0x{:08X} [{}]",
+                lm.ui_flags,
+                left.report.manifest.ui_flag_names.join("|")
+            ),
+            format!(
+                "0x{:08X} [{}]",
+                rm.ui_flags,
+                right.report.manifest.ui_flag_names.join("|")
+            ),
         );
     }
-    if lh.langtable_size != rh.langtable_size {
+    if lm.install_dir_default != rm.install_dir_default {
         push_diff(
             diffs,
-            "header",
-            "langtable_size",
-            lh.langtable_size.to_string(),
-            rh.langtable_size.to_string(),
-        );
-    }
-    if lh.has_bg_gradient != rh.has_bg_gradient {
-        push_diff(
-            diffs,
-            "header",
-            "has_bg_gradient",
-            lh.has_bg_gradient.to_string(),
-            rh.has_bg_gradient.to_string(),
-        );
-    }
-    if lh.install_dir != rh.install_dir {
-        push_diff(
-            diffs,
-            "header",
-            "install_dir",
-            lh.install_dir
-                .as_deref()
-                .map(|s| format!("{s:?}"))
+            "manifest",
+            "install_dir_default",
+            lm.install_dir_default
+                .as_ref()
+                .map(format_template)
                 .unwrap_or_else(|| "<none>".to_string()),
-            rh.install_dir
-                .as_deref()
-                .map(|s| format!("{s:?}"))
+            rm.install_dir_default
+                .as_ref()
+                .map(format_template)
                 .unwrap_or_else(|| "<none>".to_string()),
         );
     }
+    if lm.install_dir_auto_append != rm.install_dir_auto_append {
+        push_diff(
+            diffs,
+            "manifest",
+            "install_dir_auto_append",
+            format!("{:?}", lm.install_dir_auto_append),
+            format!("{:?}", rm.install_dir_auto_append),
+        );
+    }
+    if lm.install_dir_reg != rm.install_dir_reg {
+        push_diff(
+            diffs,
+            "manifest",
+            "install_dir_reg",
+            format!("{:?}", lm.install_dir_reg),
+            format!("{:?}", rm.install_dir_reg),
+        );
+    }
+    if lm.bg_gradient != rm.bg_gradient {
+        push_diff(
+            diffs,
+            "manifest",
+            "bg_gradient",
+            format!("{:?}", lm.bg_gradient),
+            format!("{:?}", rm.bg_gradient),
+        );
+    }
+    if lm.bg_font != rm.bg_font {
+        push_diff(
+            diffs,
+            "manifest",
+            "bg_font",
+            format!("{:?}", lm.bg_font),
+            format!("{:?}", rm.bg_font),
+        );
+    }
+    if lm.ctl_colors != rm.ctl_colors {
+        push_diff(
+            diffs,
+            "manifest",
+            "ctl_colors",
+            format!("{} record(s)", lm.ctl_colors.len()),
+            format!("{} record(s)", rm.ctl_colors.len()),
+        );
+    }
+    if lm.num_globals != rm.num_globals {
+        push_diff(
+            diffs,
+            "manifest",
+            "num_globals",
+            lm.num_globals.to_string(),
+            rm.num_globals.to_string(),
+        );
+    }
+    if lm.identity != rm.identity {
+        push_diff(
+            diffs,
+            "manifest",
+            "identity",
+            format!("{:?}", lm.identity),
+            format!("{:?}", rm.identity),
+        );
+    }
+    if lm.install_colors != rm.install_colors {
+        push_diff(
+            diffs,
+            "manifest",
+            "install_colors",
+            format!("{:?}", lm.install_colors),
+            format!("{:?}", rm.install_colors),
+        );
+    }
+    if lm.license_bg != rm.license_bg {
+        push_diff(
+            diffs,
+            "manifest",
+            "license_bg",
+            format!("{:?}", lm.license_bg),
+            format!("{:?}", rm.license_bg),
+        );
+    }
+    if lm.inst_types != rm.inst_types {
+        push_diff(
+            diffs,
+            "manifest",
+            "inst_types",
+            format!("{:?}", lm.inst_types),
+            format!("{:?}", rm.inst_types),
+        );
+    }
+    if lm.custom_inst_type_text != rm.custom_inst_type_text {
+        push_diff(
+            diffs,
+            "manifest",
+            "custom_inst_type_text",
+            format!("{:?}", lm.custom_inst_type_text),
+            format!("{:?}", rm.custom_inst_type_text),
+        );
+    }
+    if lm.mui2_meta != rm.mui2_meta {
+        push_diff(
+            diffs,
+            "manifest",
+            "mui2_meta",
+            format!("{:?}", lm.mui2_meta),
+            format!("{:?}", rm.mui2_meta),
+        );
+    }
+    if lm.uninstaller != rm.uninstaller {
+        push_diff(
+            diffs,
+            "manifest",
+            "uninstaller",
+            format!("{:?}", lm.uninstaller),
+            format!("{:?}", rm.uninstaller),
+        );
+    }
 
-    let cb_keys: BTreeSet<&String> = lh.callbacks.keys().chain(rh.callbacks.keys()).collect();
-    for key in cb_keys {
-        let lv = lh.callbacks.get(key);
-        let rv = rh.callbacks.get(key);
-        if lv != rv {
+    let lcb = &left.report.manifest.callbacks;
+    let rcb = &right.report.manifest.callbacks;
+    let keys: BTreeSet<&String> = lcb.keys().chain(rcb.keys()).collect();
+    for key in keys {
+        if lcb.get(key) != rcb.get(key) {
             push_diff(
                 diffs,
-                "header",
+                "manifest",
                 format!("callback.{key}"),
-                lv.map(|v| format!("@{v}")).unwrap_or_else(|| "<absent>".to_string()),
-                rv.map(|v| format!("@{v}")).unwrap_or_else(|| "<absent>".to_string()),
+                lcb.get(key)
+                    .map(|v| format!("fn#{v}"))
+                    .unwrap_or_else(|| "<absent>".to_string()),
+                rcb.get(key)
+                    .map(|v| format!("fn#{v}"))
+                    .unwrap_or_else(|| "<absent>".to_string()),
             );
         }
-    }
-
-    if left.report.blocks.ctl_colors != right.report.blocks.ctl_colors {
-        push_diff(
-            diffs,
-            "header",
-            "ctl_colors",
-            format!("{} record(s)", left.report.blocks.ctl_colors.len()),
-            format!("{} record(s)", right.report.blocks.ctl_colors.len()),
-        );
-    }
-
-    if left.report.blocks.bg_font != right.report.blocks.bg_font {
-        let fmt_font = |f: &Option<crate::format::BgFont>| match f {
-            Some(font) => format!(
-                "{:?} (height={}, weight={})",
-                font.face_name, font.height, font.weight
-            ),
-            None => "none".to_string(),
-        };
-        push_diff(
-            diffs,
-            "header",
-            "bg_font",
-            fmt_font(&left.report.blocks.bg_font),
-            fmt_font(&right.report.blocks.bg_font),
-        );
     }
 }
 
 fn format_page(p: &PageSummary) -> String {
     format!(
-        "{} (dlg={}, flags=0x{:X}, pre={}, show={}, leave={}, caption={:?})",
-        p.wndproc,
-        p.dlg_id,
-        p.flags,
-        p.prefunc,
-        p.showfunc,
-        p.leavefunc,
-        p.caption.as_deref().unwrap_or("")
+        "{} (dlg={}, flags=0x{:X}, pre={:?}, show={:?}, leave={:?}, ctrls={})",
+        p.kind, p.dlg_id, p.flags, p.pre_func, p.show_func, p.leave_func, p.control_count
     )
 }
 
-fn compare_pages(left: &[PageSummary], right: &[PageSummary], diffs: &mut Vec<DiffItem>) {
-    if left.len() != right.len() {
+fn compare_pages(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &mut Vec<DiffItem>) {
+    let l_sum = &left.report.manifest.pages;
+    let r_sum = &right.report.manifest.pages;
+    let l_raw = &left.manifest.pages;
+    let r_raw = &right.manifest.pages;
+    if l_sum.len() != r_sum.len() {
         push_diff(
             diffs,
             "pages",
             "count",
-            left.len().to_string(),
-            right.len().to_string(),
+            l_sum.len().to_string(),
+            r_sum.len().to_string(),
         );
     }
-    let max_len = left.len().max(right.len());
-    for i in 0..max_len {
-        match (left.get(i), right.get(i)) {
+    for i in 0..l_sum.len().max(r_sum.len()) {
+        match (l_sum.get(i), r_sum.get(i)) {
             (Some(l), Some(r)) => {
-                if (l.dlg_id, &l.wndproc, l.flags, l.prefunc, l.showfunc, l.leavefunc, &l.caption)
-                    != (r.dlg_id, &r.wndproc, r.flags, r.prefunc, r.showfunc, r.leavefunc, &r.caption)
-                {
+                if (
+                    &l.kind,
+                    l.dlg_id,
+                    l.flags,
+                    l.pre_func,
+                    l.show_func,
+                    l.leave_func,
+                    &l.caption,
+                    l.control_count,
+                ) != (
+                    &r.kind,
+                    r.dlg_id,
+                    r.flags,
+                    r.pre_func,
+                    r.show_func,
+                    r.leave_func,
+                    &r.caption,
+                    r.control_count,
+                ) {
                     push_diff(diffs, "pages", format!("page#{i}"), format_page(l), format_page(r));
+                }
+                if let (Some(lp), Some(rp)) = (l_raw.get(i), r_raw.get(i)) {
+                    if lp.parms != rp.parms {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.parms"),
+                            format!("{:?}", lp.parms),
+                            format!("{:?}", rp.parms),
+                        );
+                    }
+                    if lp.controls != rp.controls {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.controls"),
+                            format!("{:?}", lp.controls),
+                            format!("{:?}", rp.controls),
+                        );
+                    }
+                    if lp.license_body != rp.license_body {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.license_body"),
+                            format!("{:?}", lp.license_body),
+                            format!("{:?}", rp.license_body),
+                        );
+                    }
                 }
             }
             (Some(l), None) => {
@@ -468,14 +583,13 @@ fn compare_pages(left: &[PageSummary], right: &[PageSummary], diffs: &mut Vec<Di
 
 fn format_section(s: &SectionSummary) -> String {
     format!(
-        "{:?} (flags=0x{:X} [{}], inst_types=0x{:X}, code={}..+{}, size={} KiB)",
+        "{:?} (flags=0x{:X} [{}], inst_types=0x{:X}, size={} KiB, fn={:?})",
         s.name,
         s.flags,
         s.flag_names.join(","),
-        s.install_types,
-        s.code,
-        s.code_size,
-        s.size_kb
+        s.inst_types_mask,
+        s.size_kb,
+        s.func_id
     )
 }
 
@@ -489,12 +603,11 @@ fn compare_sections(left: &[SectionSummary], right: &[SectionSummary], diffs: &m
             right.len().to_string(),
         );
     }
-    let max_len = left.len().max(right.len());
-    for i in 0..max_len {
+    for i in 0..left.len().max(right.len()) {
         match (left.get(i), right.get(i)) {
             (Some(l), Some(r)) => {
-                if (&l.name, l.flags, l.install_types, l.code, l.code_size, l.size_kb)
-                    != (&r.name, r.flags, r.install_types, r.code, r.code_size, r.size_kb)
+                if (&l.name, l.flags, l.inst_types_mask, l.size_kb, l.func_id)
+                    != (&r.name, r.flags, r.inst_types_mask, r.size_kb, r.func_id)
                 {
                     push_diff(
                         diffs,
@@ -528,281 +641,81 @@ fn compare_sections(left: &[SectionSummary], right: &[SectionSummary], diffs: &m
     }
 }
 
-fn compare_entries(
+fn compare_languages(
     left: &DetailedInspectData,
     right: &DetailedInspectData,
     diffs: &mut Vec<DiffItem>,
 ) {
-    let le = &left.report.blocks.entries;
-    let re = &right.report.blocks.entries;
+    let ll = &left.manifest.languages;
+    let rl = &right.manifest.languages;
 
-    if le.count != re.count {
+    if ll.len() != rl.len() {
         push_diff(
             diffs,
-            "entries",
+            "languages",
             "count",
-            le.count.to_string(),
-            re.count.to_string(),
-        );
-    }
-    if le.has_write_uninstaller != re.has_write_uninstaller {
-        push_diff(
-            diffs,
-            "entries",
-            "has_write_uninstaller",
-            le.has_write_uninstaller.to_string(),
-            re.has_write_uninstaller.to_string(),
+            ll.len().to_string(),
+            rl.len().to_string(),
         );
     }
 
-    let op_keys: BTreeSet<&String> = le
-        .opcode_counts
-        .keys()
-        .chain(re.opcode_counts.keys())
-        .collect();
-    for op in op_keys {
-        let lc = le.opcode_counts.get(op).copied().unwrap_or(0);
-        let rc = re.opcode_counts.get(op).copied().unwrap_or(0);
-        if lc != rc {
-            push_diff(
-                diffs,
-                "entries",
-                format!("opcode_count.{op}"),
-                lc.to_string(),
-                rc.to_string(),
-            );
-        }
-    }
+    let l_by_id: BTreeMap<u16, &crate::vm::ManifestLanguage> =
+        ll.iter().map(|l| (l.lang_id, l)).collect();
+    let r_by_id: BTreeMap<u16, &crate::vm::ManifestLanguage> =
+        rl.iter().map(|l| (l.lang_id, l)).collect();
 
-    let common_len = left.parsed.entries.len().min(right.parsed.entries.len());
-    let mut emitted = 0usize;
-    let mut suppressed = 0usize;
-    for idx in 0..common_len {
-        let l = &left.parsed.entries[idx];
-        let r = &right.parsed.entries[idx];
-        if l != r {
-            if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+    let ids: BTreeSet<u16> = l_by_id.keys().chain(r_by_id.keys()).copied().collect();
+    for id in ids {
+        match (l_by_id.get(&id), r_by_id.get(&id)) {
+            (Some(l), None) => {
                 push_diff(
                     diffs,
-                    "entries",
-                    format!("entry@{idx}"),
-                    format!("{} {:?}", l.which.nsis_name(), l.offsets),
-                    format!("{} {:?}", r.which.nsis_name(), r.offsets),
-                );
-                emitted += 1;
-            } else {
-                suppressed += 1;
-            }
-        }
-    }
-    if suppressed > 0 {
-        push_diff(
-            diffs,
-            "entries",
-            "additional_entry_diffs",
-            format!("{suppressed} more instruction diff(s) omitted"),
-            String::new(),
-        );
-    }
-}
-
-fn compare_strings(
-    left: &DetailedInspectData,
-    right: &DetailedInspectData,
-    diffs: &mut Vec<DiffItem>,
-) {
-    let ls = &left.report.blocks.strings;
-    let rs = &right.report.blocks.strings;
-
-    if ls.unicode != rs.unicode {
-        push_diff(
-            diffs,
-            "strings",
-            "unicode",
-            ls.unicode.to_string(),
-            rs.unicode.to_string(),
-        );
-    }
-    if ls.bytes != rs.bytes {
-        push_diff(
-            diffs,
-            "strings",
-            "bytes",
-            ls.bytes.to_string(),
-            rs.bytes.to_string(),
-        );
-    }
-    if ls.string_count != rs.string_count {
-        push_diff(
-            diffs,
-            "strings",
-            "string_count",
-            ls.string_count.to_string(),
-            rs.string_count.to_string(),
-        );
-    }
-
-    if left.parsed.strings_raw != right.parsed.strings_raw {
-        let l_set: BTreeSet<String> = extract_all_strings(
-            &left.parsed.strings_raw,
-            &left.string_table,
-            left.parsed.lang_tables.last(),
-            ls.unicode,
-        )
-        .into_iter()
-        .collect();
-        let r_set: BTreeSet<String> = extract_all_strings(
-            &right.parsed.strings_raw,
-            &right.string_table,
-            right.parsed.lang_tables.last(),
-            rs.unicode,
-        )
-        .into_iter()
-        .collect();
-
-        let mut emitted = 0usize;
-        let mut suppressed = 0usize;
-        for removed in l_set.difference(&r_set) {
-            if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
-                push_diff(diffs, "strings", "string", format!("{removed:?}"), "<removed>");
-                emitted += 1;
-            } else {
-                suppressed += 1;
-            }
-        }
-        for added in r_set.difference(&l_set) {
-            if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
-                push_diff(diffs, "strings", "string", "<absent>", format!("{added:?}"));
-                emitted += 1;
-            } else {
-                suppressed += 1;
-            }
-        }
-        if suppressed > 0 {
-            push_diff(
-                diffs,
-                "strings",
-                "additional_string_diffs",
-                format!("{suppressed} more string diff(s) omitted"),
-                String::new(),
-            );
-        }
-    }
-}
-
-fn compare_lang_tables(
-    left: &DetailedInspectData,
-    right: &DetailedInspectData,
-    diffs: &mut Vec<DiffItem>,
-) {
-    let lts = &left.report.blocks.lang_tables;
-    let rts = &right.report.blocks.lang_tables;
-
-    if lts.len() != rts.len() {
-        push_diff(
-            diffs,
-            "lang_tables",
-            "count",
-            lts.len().to_string(),
-            rts.len().to_string(),
-        );
-    }
-
-    let l_by_id: BTreeMap<u16, (&crate::cli::inspect::LangTableSummary, &crate::format::LangTable)> =
-        lts.iter()
-            .zip(left.parsed.lang_tables.iter())
-            .map(|(sum, raw)| (sum.lang_id, (sum, raw)))
-            .collect();
-    let r_by_id: BTreeMap<u16, (&crate::cli::inspect::LangTableSummary, &crate::format::LangTable)> =
-        rts.iter()
-            .zip(right.parsed.lang_tables.iter())
-            .map(|(sum, raw)| (sum.lang_id, (sum, raw)))
-            .collect();
-
-    let all_ids: BTreeSet<u16> = l_by_id.keys().chain(r_by_id.keys()).copied().collect();
-    for lang_id in all_ids {
-        match (l_by_id.get(&lang_id), r_by_id.get(&lang_id)) {
-            (Some((ls, _)), None) => {
-                push_diff(
-                    diffs,
-                    "lang_tables",
-                    format!("LANGID {lang_id}"),
-                    format!("present (slots={}, name={:?})", ls.string_slots, ls.name.as_deref().unwrap_or("")),
+                    "languages",
+                    format!("LANGID {id}"),
+                    format!("present ({} strings)", l.strings.len()),
                     "<absent>",
                 );
             }
-            (None, Some((rs, _))) => {
+            (None, Some(r)) => {
                 push_diff(
                     diffs,
-                    "lang_tables",
-                    format!("LANGID {lang_id}"),
+                    "languages",
+                    format!("LANGID {id}"),
                     "<absent>",
-                    format!("present (slots={}, name={:?})", rs.string_slots, rs.name.as_deref().unwrap_or("")),
+                    format!("present ({} strings)", r.strings.len()),
                 );
             }
-            (Some((ls, lraw)), Some((rs, rraw))) => {
-                if ls.rtl != rs.rtl {
+            (Some(l), Some(r)) => {
+                if l.rtl != r.rtl {
                     push_diff(
                         diffs,
-                        "lang_tables",
-                        format!("LANGID {lang_id}.rtl"),
-                        ls.rtl.to_string(),
-                        rs.rtl.to_string(),
+                        "languages",
+                        format!("LANGID {id}.rtl"),
+                        l.rtl.to_string(),
+                        r.rtl.to_string(),
                     );
                 }
-                if ls.string_slots != rs.string_slots {
+                if l.strings.len() != r.strings.len() {
                     push_diff(
                         diffs,
-                        "lang_tables",
-                        format!("LANGID {lang_id}.string_slots"),
-                        ls.string_slots.to_string(),
-                        rs.string_slots.to_string(),
+                        "languages",
+                        format!("LANGID {id}.string_count"),
+                        l.strings.len().to_string(),
+                        r.strings.len().to_string(),
                     );
                 }
-                if ls.name != rs.name {
-                    push_diff(
-                        diffs,
-                        "lang_tables",
-                        format!("LANGID {lang_id}.name"),
-                        format!("{:?}", ls.name.as_deref().unwrap_or("")),
-                        format!("{:?}", rs.name.as_deref().unwrap_or("")),
-                    );
-                }
-                if ls.caption != rs.caption {
-                    push_diff(
-                        diffs,
-                        "lang_tables",
-                        format!("LANGID {lang_id}.caption"),
-                        format!("{:?}", ls.caption.as_deref().unwrap_or("")),
-                        format!("{:?}", rs.caption.as_deref().unwrap_or("")),
-                    );
-                }
-                if ls.branding != rs.branding {
-                    push_diff(
-                        diffs,
-                        "lang_tables",
-                        format!("LANGID {lang_id}.branding"),
-                        format!("{:?}", ls.branding.as_deref().unwrap_or("")),
-                        format!("{:?}", rs.branding.as_deref().unwrap_or("")),
-                    );
-                }
-
-                // Compare remaining resolved langstring slots
-                let common_slots = lraw.strings.len().min(rraw.strings.len());
-                let mut slot_emitted = 0usize;
-                for slot in 3..common_slots {
-                    let lv = resolve_str_ref(lraw.strings[slot], Some(&left.string_table), Some(lraw));
-                    let rv =
-                        resolve_str_ref(rraw.strings[slot], Some(&right.string_table), Some(rraw));
-                    if lv != rv && slot_emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+                let common = l.strings.len().min(r.strings.len());
+                let mut emitted = 0usize;
+                for idx in 0..common {
+                    if l.strings[idx] != r.strings[idx] && emitted < MAX_DETAILED_ITEMS_PER_GROUP {
                         push_diff(
                             diffs,
-                            "lang_tables",
-                            format!("LANGID {lang_id}.slot#{slot}"),
-                            format!("{:?}", lv.as_deref().unwrap_or("")),
-                            format!("{:?}", rv.as_deref().unwrap_or("")),
+                            "languages",
+                            format!("LANGID {id}.str[{idx}]"),
+                            format!("{:?}", format_template(&l.strings[idx])),
+                            format!("{:?}", format_template(&r.strings[idx])),
                         );
-                        slot_emitted += 1;
+                        emitted += 1;
                     }
                 }
             }
@@ -811,133 +724,198 @@ fn compare_lang_tables(
     }
 }
 
-fn format_chunk(c: &DatablockChunkInfo) -> String {
-    match c.stored_payload_bytes {
-        Some(stored) => format!(
-            "offset=0x{:X} ({}={} B, raw={} B)",
-            c.offset,
-            if c.compressed { "comp" } else { "stored" },
-            stored,
-            c.uncompressed_bytes
-        ),
-        None => format!("offset=0x{:X} (raw={} B)", c.offset, c.uncompressed_bytes),
-    }
-}
+fn compare_vm(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &mut Vec<DiffItem>) {
+    let lvm = &left.manifest.vm;
+    let rvm = &right.manifest.vm;
 
-fn compare_datablock(
-    left: &DetailedInspectData,
-    right: &DetailedInspectData,
-    diffs: &mut Vec<DiffItem>,
-) {
-    let ld = &left.report.datablock;
-    let rd = &right.report.datablock;
-
-    if ld.entry_count != rd.entry_count {
+    if lvm.const_pool.len() != rvm.const_pool.len() {
         push_diff(
             diffs,
-            "datablock",
-            "chunk_count",
-            ld.entry_count
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            rd.entry_count
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
+            "vm",
+            "const_pool.len",
+            lvm.const_pool.len().to_string(),
+            rvm.const_pool.len().to_string(),
         );
-    }
-    if ld.total_uncompressed_bytes != rd.total_uncompressed_bytes {
-        push_diff(
-            diffs,
-            "datablock",
-            "total_uncompressed_bytes",
-            ld.total_uncompressed_bytes
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            rd.total_uncompressed_bytes
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-        );
-    }
-
-    let max_chunks = left.datablock_chunks.len().max(right.datablock_chunks.len());
-    let mut emitted = 0usize;
-    let mut suppressed = 0usize;
-    for i in 0..max_chunks {
-        let l = left.datablock_chunks.get(i);
-        let r = right.datablock_chunks.get(i);
-        if l != r {
-            if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+    } else if lvm.const_pool != rvm.const_pool {
+        let mut emitted = 0usize;
+        for (idx, (lc, rc)) in lvm.const_pool.iter().zip(&rvm.const_pool).enumerate() {
+            if lc != rc && emitted < MAX_DETAILED_ITEMS_PER_GROUP {
                 push_diff(
                     diffs,
-                    "datablock",
-                    format!("chunk#{i}"),
-                    l.map(format_chunk).unwrap_or_else(|| "<absent>".to_string()),
-                    r.map(format_chunk).unwrap_or_else(|| "<absent>".to_string()),
+                    "vm",
+                    format!("const_pool[{idx}]"),
+                    format!("{lc:?}"),
+                    format!("{rc:?}"),
                 );
                 emitted += 1;
-            } else {
-                suppressed += 1;
             }
+        }
+    }
+    if lvm.code_targets != rvm.code_targets {
+        push_diff(
+            diffs,
+            "vm",
+            "code_targets",
+            format!("{} target(s)", lvm.code_targets.len()),
+            format!("{} target(s)", rvm.code_targets.len()),
+        );
+    }
+    if lvm.functions.len() != rvm.functions.len() {
+        push_diff(
+            diffs,
+            "vm",
+            "functions.len",
+            lvm.functions.len().to_string(),
+            rvm.functions.len().to_string(),
+        );
+    }
+
+    let mut emitted = 0usize;
+    let mut suppressed = 0usize;
+    for i in 0..lvm.functions.len().max(rvm.functions.len()) {
+        match (lvm.functions.get(i), rvm.functions.get(i)) {
+            (Some(lf), Some(rf)) if lf != rf => {
+                if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+                    push_diff(
+                        diffs,
+                        "vm",
+                        format!("fn#{i}"),
+                        format!(
+                            "{:?} (params={}, locals={}, {} instrs)",
+                            lf.name,
+                            lf.param_count,
+                            lf.local_count,
+                            lf.code.len()
+                        ),
+                        format!(
+                            "{:?} (params={}, locals={}, {} instrs)",
+                            rf.name,
+                            rf.param_count,
+                            rf.local_count,
+                            rf.code.len()
+                        ),
+                    );
+                    emitted += 1;
+                } else {
+                    suppressed += 1;
+                }
+            }
+            (Some(lf), None) => {
+                push_diff(diffs, "vm", format!("fn#{i}"), format!("{:?}", lf.name), "<absent>");
+            }
+            (None, Some(rf)) => {
+                push_diff(diffs, "vm", format!("fn#{i}"), "<absent>", format!("{:?}", rf.name));
+            }
+            _ => {}
         }
     }
     if suppressed > 0 {
         push_diff(
             diffs,
-            "datablock",
-            "additional_chunk_diffs",
-            format!("{suppressed} more chunk diff(s) omitted"),
+            "vm",
+            "additional_fn_diffs",
+            format!("{suppressed} more VM function diff(s) omitted"),
+            String::new(),
+        );
+    }
+}
+
+fn compare_assets(
+    left: &DetailedInspectData,
+    right: &DetailedInspectData,
+    diffs: &mut Vec<DiffItem>,
+) {
+    let la = &left.report.assets;
+    let ra = &right.report.assets;
+
+    if la.len() != ra.len() {
+        push_diff(
+            diffs,
+            "assets",
+            "count",
+            la.len().to_string(),
+            ra.len().to_string(),
+        );
+    }
+
+    let mut emitted = 0usize;
+    let mut suppressed = 0usize;
+    for i in 0..la.len().max(ra.len()) {
+        match (la.get(i), ra.get(i)) {
+            (Some(l), Some(r)) if l != r => {
+                if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+                    push_diff(
+                        diffs,
+                        "assets",
+                        format!("asset[{i}]"),
+                        format!(
+                            "offset=0x{:X} raw={} B stored={:?} dedup={}",
+                            l.offset, l.uncompressed_len, l.stored_len, l.deduplicated
+                        ),
+                        format!(
+                            "offset=0x{:X} raw={} B stored={:?} dedup={}",
+                            r.offset, r.uncompressed_len, r.stored_len, r.deduplicated
+                        ),
+                    );
+                    emitted += 1;
+                } else {
+                    suppressed += 1;
+                }
+            }
+            (Some(l), None) => {
+                push_diff(
+                    diffs,
+                    "assets",
+                    format!("asset[{i}]"),
+                    format!("raw={} B", l.uncompressed_len),
+                    "<absent>",
+                );
+            }
+            (None, Some(r)) => {
+                push_diff(
+                    diffs,
+                    "assets",
+                    format!("asset[{i}]"),
+                    "<absent>",
+                    format!("raw={} B", r.uncompressed_len),
+                );
+            }
+            _ => {}
+        }
+    }
+    if suppressed > 0 {
+        push_diff(
+            diffs,
+            "assets",
+            "additional_asset_diffs",
+            format!("{suppressed} more asset diff(s) omitted"),
             String::new(),
         );
     }
 }
 
 fn print_human_diff(report: &DiffReport) {
-    println!("=== RSIS Installer Diff ===");
-    println!("Left:   {} ({} bytes)", report.left, report.left_file_size);
-    println!("Right:  {} ({} bytes)", report.right, report.right_file_size);
-
+    println!(
+        "Left:  {} ({} bytes)",
+        report.left, report.left_file_size
+    );
+    println!(
+        "Right: {} ({} bytes)",
+        report.right, report.right_file_size
+    );
     if report.equivalent {
-        println!("\nResult: structurally equivalent (0 differences)");
+        println!("\nInstallers are structurally equivalent (0 differences).");
         return;
     }
 
-    println!(
-        "\nResult: {} difference(s) across {} category(s)",
-        report.diff_count,
-        report.category_counts.len()
-    );
-
-    const CATEGORY_ORDER: &[(&str, &str)] = &[
-        ("pe", "PE Metadata"),
-        ("resources", "PE Resources"),
-        ("overlay", "NSIS Overlay"),
-        ("header", "Header"),
-        ("pages", "Pages"),
-        ("sections", "Sections"),
-        ("entries", "Entries"),
-        ("strings", "Strings"),
-        ("lang_tables", "Language Tables"),
-        ("datablock", "Datablock"),
-    ];
-
-    for &(cat_key, cat_title) in CATEGORY_ORDER {
-        let items: Vec<&DiffItem> = report
-            .differences
-            .iter()
-            .filter(|d| d.category == cat_key)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        println!("\n[{cat_title}] ({})", items.len());
-        for item in items {
-            if item.right.is_empty() {
-                println!("  * {}: {}", item.field, item.left);
-            } else {
-                println!("  * {}:", item.field);
-                println!("      - {}", item.left);
-                println!("      + {}", item.right);
-            }
-        }
+    println!("\nFound {} structural difference(s):", report.diff_count);
+    for (cat, cnt) in &report.category_counts {
+        println!("  {cat}: {cnt}");
+    }
+    println!();
+    for item in &report.differences {
+        println!("[{}] {}", item.category, item.field);
+        println!("  - left:  {}", item.left);
+        println!("  + right: {}", item.right);
     }
 }

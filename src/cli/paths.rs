@@ -1,4 +1,6 @@
-//! Smart path discovery for `--stub-dir`, `--nsis-dir`, workspace roots, and safe output paths.
+//! Clean path discovery for `--stub-dir`, optional `--nsis-dir`, workspace roots, and safe output paths.
+//!
+//! Never hardcodes machine-specific legacy NSIS installation directories.
 
 use std::env;
 use std::fs;
@@ -25,23 +27,11 @@ pub fn canonicalize_clean(path: &Path) -> PathBuf {
     }
 }
 
-/// Discover `--nsis-dir` in priority order:
+/// Resolve optional NSIS include/resource root directory in priority order:
 /// 1. Explicit CLI `--nsis-dir`
 /// 2. `NSISDIR` provided via `-D`/`/D` defines (if any)
 /// 3. `RSISDIR` environment variable
 /// 4. `NSISDIR` environment variable
-/// 5. Standard Windows (`C:\Program Files (x86)\NSIS`, `C:\Program Files\NSIS`, `D:\NSIS`)
-///    and POSIX/macOS (`/usr/share/nsis`, `/usr/local/share/nsis`, `/opt/homebrew/share/nsis`)
-///    installation paths if present on disk
-const DEFAULT_NSIS_DIRS: &[&str] = &[
-    r"C:\Program Files (x86)\NSIS",
-    r"C:\Program Files\NSIS",
-    r"D:\NSIS",
-    "/usr/share/nsis",
-    "/usr/local/share/nsis",
-    "/opt/homebrew/share/nsis",
-];
-
 pub fn resolve_nsis_dir(
     explicit: Option<&Path>,
     define_nsis_dir: Option<&Path>,
@@ -62,12 +52,6 @@ pub fn resolve_nsis_dir(
     if let Some(val) = env::var_os("NSISDIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(val));
     }
-    for raw in DEFAULT_NSIS_DIRS {
-        let candidate = Path::new(raw);
-        if candidate.is_dir() {
-            return Some(candidate.to_path_buf());
-        }
-    }
     None
 }
 
@@ -75,11 +59,13 @@ pub fn resolve_nsis_dir(
 /// 1. Explicit CLI `--stub-dir`
 /// 2. `RSIS_STUBS_DIR` environment variable
 /// 3. `<exe_dir>/stubs`
-/// 4. `<workspace>/target/stubs` (walking up from `current_exe`, `current_dir`, and compile-time `CARGO_MANIFEST_DIR`)
-/// 5. `<nsis_dir>/Stubs`
+/// 4. `<workspace>/target/stubs` (walking up from `current_exe`, `current_dir`, and `CARGO_MANIFEST_DIR`)
+/// 5. Explicit/env `<nsis_dir>/Stubs` if present on disk
 pub fn resolve_stub_dir(explicit: Option<&Path>, nsis_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
+        if !dir.as_os_str().is_empty() {
+            return Some(dir.to_path_buf());
+        }
     }
     if let Some(val) = env::var_os("RSIS_STUBS_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(val));
@@ -143,7 +129,7 @@ fn find_target_stubs_dir() -> Option<PathBuf> {
     None
 }
 
-/// Locate the `rsis_repo` Cargo workspace root (directory containing `Cargo.toml` and `stub/Cargo.toml`).
+/// Locate the `rsis` Cargo workspace root (directory containing `Cargo.toml` and `crates/rsis-stub/Cargo.toml`).
 pub fn find_workspace_root() -> Option<PathBuf> {
     let mut seeds: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = env::current_dir() {
@@ -161,7 +147,11 @@ pub fn find_workspace_root() -> Option<PathBuf> {
     for seed in seeds {
         for ancestor in seed.ancestors() {
             if ancestor.join("Cargo.toml").is_file()
-                && ancestor.join("stub").join("Cargo.toml").is_file()
+                && ancestor
+                    .join("crates")
+                    .join("rsis-stub")
+                    .join("Cargo.toml")
+                    .is_file()
             {
                 return Some(clean_path(ancestor));
             }
@@ -198,18 +188,11 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     }
 }
 
-/// Returns `true` if `dir` lies inside a protected/read-only NSIS installation or reference tree
-/// (such as `D:\NSIS\Examples\`, `${NSISDIR}`, or `ref\nsis`), where relative `OutFile` outputs
-/// must never be written implicitly.
+/// Returns `true` if `dir` lies inside a protected read-only reference tree (`${NSISDIR}` or
+/// `ref/nsis`), where relative `out_file` outputs must never be written implicitly.
 pub fn is_protected_dir(dir: &Path, nsis_dir: Option<&Path>) -> bool {
     if let Some(nd) = nsis_dir {
         if path_is_within(dir, nd) {
-            return true;
-        }
-    }
-    for raw in DEFAULT_NSIS_DIRS {
-        let default_nsis = Path::new(raw);
-        if default_nsis.is_dir() && path_is_within(dir, default_nsis) {
             return true;
         }
     }
@@ -225,23 +208,29 @@ pub fn is_protected_dir(dir: &Path, nsis_dir: Option<&Path>) -> bool {
 }
 
 /// Resolve the final installer `.exe` output path:
-/// - Explicit `-o <path>` is always respected verbatim.
-/// - Absolute `ir_out_file` is respected verbatim.
-/// - Relative `ir_out_file` resolves relative to `input_file`'s parent directory when `!no_cd` AND
-///   the script directory is not a protected directory (`D:\NSIS\...`, `nsis_dir`, `ref\nsis`);
-///   otherwise it resolves relative to `cwd`.
+/// - Explicit `-o`/`--out <path>` is always respected verbatim.
+/// - Absolute `spec_out_file` is respected verbatim.
+/// - Relative `spec_out_file` resolves relative to `base_dir` (if provided) or `input_file`'s
+///   parent directory when `!no_cd` AND the directory is not protected; otherwise relative to `cwd`.
 pub fn resolve_output_path(
     explicit_out: Option<&Path>,
-    ir_out_file: &Path,
+    spec_out_file: &Path,
     input_file: Option<&Path>,
+    base_dir: Option<&Path>,
     no_cd: bool,
     nsis_dir: Option<&Path>,
 ) -> PathBuf {
     if let Some(out) = explicit_out {
         return out.to_path_buf();
     }
-    if ir_out_file.is_absolute() {
-        return ir_out_file.to_path_buf();
+    if spec_out_file.is_absolute() {
+        return spec_out_file.to_path_buf();
+    }
+
+    if let Some(bd) = base_dir {
+        if !bd.as_os_str().is_empty() && !is_protected_dir(bd, nsis_dir) {
+            return bd.join(spec_out_file);
+        }
     }
 
     if !no_cd {
@@ -251,13 +240,13 @@ pub fn resolve_output_path(
             .filter(|p| !p.as_os_str().is_empty())
         {
             if !is_protected_dir(&script_dir, nsis_dir) {
-                return script_dir.join(ir_out_file);
+                return script_dir.join(spec_out_file);
             }
         }
     }
 
     match env::current_dir() {
-        Ok(cwd) => clean_path(&cwd).join(ir_out_file),
-        Err(_) => ir_out_file.to_path_buf(),
+        Ok(cwd) => clean_path(&cwd).join(spec_out_file),
+        Err(_) => spec_out_file.to_path_buf(),
     }
 }

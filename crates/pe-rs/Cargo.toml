@@ -1,0 +1,11 @@
+[package]
+name = "pe-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust Windows PE32/PE32+ parser, resource editor, dialog template editor, and icon/bitmap/version-info/manifest patching library"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

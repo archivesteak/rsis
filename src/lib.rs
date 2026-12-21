@@ -1,24 +1,36 @@
 //! Unified RSIS installer toolchain library (`rsis`).
 //!
-//! Feature-gated modules allow both full-toolchain builds (`default = ["full", "cli"]`)
-//! and ultra-lean Win32 exehead stub builds (`default-features = false, features = ["stub-core", ...]`).
+//! Re-exports the standalone workspace libraries (`rsis-core`, `pe-rs`, `nsi-rs`) alongside
+//! the declarative TOML spec (`spec`), TypeScript/JavaScript frontend (`ts`), CPack converter
+//! (`cpack`), unified `RSISPAK` v1 + PE compiler backend (`compiler`), and CLI (`cli`).
 
 #![forbid(unsafe_code)]
 
-pub mod compress;
-pub mod format;
+pub use rsis_core::{common, compress, pak, vm};
 
 #[cfg(feature = "pe")]
-pub mod pe;
+pub use pe_rs as pe;
 
 #[cfg(feature = "lang")]
-pub mod lang;
+pub use nsi_rs::lang;
 
 #[cfg(feature = "ir")]
-pub mod ir;
+pub use nsi_rs::ir;
 
 #[cfg(feature = "nsi")]
-pub mod nsi;
+pub use nsi_rs as nsi;
+
+#[cfg(feature = "spec")]
+pub mod spec;
+
+#[cfg(feature = "spec")]
+pub mod sdk;
+
+#[cfg(feature = "ts")]
+pub mod ts;
+
+#[cfg(feature = "cpack")]
+pub mod cpack;
 
 #[cfg(feature = "compiler")]
 pub mod compiler;

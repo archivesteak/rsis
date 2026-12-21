@@ -6,3 +6,14 @@
 **/*.lib
 **/*.exp
 Cargo.lock
+
+# SDK build artifacts
+node_modules/
+sdk/dotnet/**/bin/
+sdk/dotnet/**/obj/
+sdk/kotlin/**/.gradle/
+sdk/kotlin/**/build/
+**/__pycache__/
+**/*.egg-info/
+sdk/python/dist/
+sdk/python/build/

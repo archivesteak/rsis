@@ -1,28 +1,34 @@
 //! Pure non-NSI and non-NLF verification suite:
-//! 1. Builds and executes a complete Windows installer + uninstaller 100% programmatically
-//!    using `InstallerIrBuilder` + `ProgrammaticLanguageSource` (ZERO `.nsi`, ZERO `.nlf`).
-//! 2. Round-trips an `InstallerIr` through `.ir.json` via `IrJsonFrontend`, customizes
-//!    languages via `JsonLanguageSource`, compiles with our genuine Rust `stub`,
-//!    executes `/S /D=<tempdir>`, and verifies extracted files and registry/INI state.
+//! 1. Builds and executes a complete Windows installer + auto-synthesized uninstaller 100%
+//!    programmatically using the Pure-Rust `Installer` fluent builder + inline `SpecLanguage`
+//!    (ZERO `.nsi`, ZERO `.nlf`).
+//! 2. Round-trips an `InstallerSpec` through `rsis.toml` (`to_toml_pretty` / `from_file`),
+//!    customizes languages via `JsonLanguageSource`, compiles with our genuine Rust `stub`
+//!    (`lzma-x64.exe`), executes `/S /D=<tempdir>`, and verifies files, INI, and languages.
+//! 3. Builds and executes an x86 solid Zstd installer (`zstd-x86.exe`) with `BGGradient`
+//!    purely via the Rust `Installer` builder.
+
+#![cfg(windows)]
 
 mod common;
 
 use std::fs;
 use std::time::Duration;
 
-use rsis::compiler::{compile_ir, CompileOptions};
-use rsis::compress::CompressionMethod;
-use rsis::ir::{
-    CompressMode, FrontendOptions, InstallerFrontend, InstallerIrBuilder, IrJsonFrontend,
-    OverwriteMode, PageBuilder, RegRoot, TargetArch,
-};
-use rsis::lang::{
-    JsonLanguageSource, LanguageSpec, NlfStringId, ProgrammaticLanguageSource, NSIS_DEFAULT_LANG,
-};
-use rsis::pe::{ExecutionLevel, Machine, PeFormat};
 use common::{
-    assert_no_crt_dll_imports, assert_used_rust_stub, compile_ir_with_rsis, run_installer_silent,
-    run_uninstaller_silent, sha256_bytes, sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
+    assert_no_crt_dll_imports, assert_no_legacy_branding_file, assert_used_rust_stub,
+    compile_spec_with_rsis, run_installer_silent, run_uninstaller_silent, sha256_bytes,
+    sha256_file, stub_dir, HkcuTestKeyGuard, ParsedInstaller,
+};
+use indexmap::IndexMap;
+use rsis::common::DEFAULT_LANG_ID;
+use rsis::compiler::{compile_spec, CompileOptions};
+use rsis::compress::CompressionMethod;
+use rsis::lang::{JsonLanguageSource, LanguageSpec, NlfStringId};
+use rsis::pe::{Machine, PeFormat};
+use rsis::spec::{
+    from_file, to_toml_pretty, ArpSpec, CompressModeSpec, CompressionCodecSpec, ExecutionLevelSpec,
+    Installer, RegRootSpec, SpecBgFont, SpecBgGradient, SpecLanguage, TargetArchSpec,
 };
 use tempfile::TempDir;
 use windows_sys::Win32::System::Registry::REG_SZ;
@@ -30,113 +36,96 @@ use windows_sys::Win32::System::Registry::REG_SZ;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[test]
-fn programmatic_ir_and_language_source_e2e_with_uninstaller() {
+fn pure_rust_builder_and_auto_uninstall_e2e() {
     let work = TempDir::new().expect("create work tempdir");
     let install_dir = work.path().join("prog_inst");
     let exe_path = work.path().join("programmatic_app.exe");
     let reg_guard = HkcuTestKeyGuard::new("programmatic");
     let key = reg_guard.subkey().to_string();
+    let arp_key = format!(r"{key}\ARP");
 
-    let hello_bytes = b"Pure Rust InstallerIrBuilder payload - zero .nsi, zero .nlf!\r\n".to_vec();
+    let hello_bytes = b"Pure Rust Installer builder payload - zero .nsi, zero .nlf!\r\n".to_vec();
     let binary_bytes: Vec<u8> = (0..8192u32)
         .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8)
         .collect();
 
-    // 1. Construct InstallerIr 100% programmatically (zero .nsi, zero .nlf)
-    let mut builder = InstallerIrBuilder::new("RSIS Programmatic App", &exe_path)
-        .unicode(true)
-        .compression(CompressionMethod::Zlib)
+    let mut en_strings = IndexMap::new();
+    en_strings.insert("BtnInstall".to_string(), "&Install Now".to_string());
+    let mut de_strings = IndexMap::new();
+    de_strings.insert("BtnInstall".to_string(), "&Jetzt installieren".to_string());
+    de_strings.insert("BtnCancel".to_string(), "Abbrechen".to_string());
+
+    let spec = Installer::new("RSIS Programmatic App")
+        .version("1.4.2.0")
+        .publisher("RSIS Tests")
+        .out_file(&exe_path)
+        .arch(TargetArchSpec::X64)
+        .compression(CompressionCodecSpec::Zstd, Some(6))
         .solid(false)
-        .request_execution_level(ExecutionLevel::User)
+        .execution_level(ExecutionLevelSpec::User)
         .install_dir(r"$LOCALAPPDATA\RSISProgrammaticApp")
-        .branding_text("Built with RSIS InstallerIrBuilder");
+        .branding("Built with RSIS Pure Rust Builder")
+        .language(SpecLanguage {
+            lang_id: DEFAULT_LANG_ID,
+            name: Some("English".into()),
+            font_name: None,
+            font_size: None,
+            rtl: false,
+            file: None,
+            strings: en_strings,
+        })
+        .language(SpecLanguage {
+            lang_id: 1031,
+            name: Some("German".into()),
+            font_name: None,
+            font_size: None,
+            rtl: false,
+            file: None,
+            strings: de_strings,
+        })
+        .lang_string("WelcomeBanner", DEFAULT_LANG_ID, "Hello from pure Rust")
+        .lang_string("WelcomeBanner", 1031, "Hallo aus reinem Rust")
+        .auto_uninstall(true)
+        .arp(ArpSpec {
+            enabled: true,
+            registry_root: Some(RegRootSpec::Hkcu),
+            registry_key: Some(arp_key.clone()),
+            display_name: Some("RSIS Programmatic App".into()),
+            display_version: Some("1.4.2.0".into()),
+            publisher: Some("RSIS Tests".into()),
+            ..ArpSpec::default()
+        })
+        .section("Core Files", |sec| {
+            sec.read_only()
+                .file_bytes(hello_bytes.clone(), "hello.txt")
+                .file_bytes(binary_bytes.clone(), r"nested\payload.bin")
+                .reg_str(RegRootSpec::Hkcu, &key, "Source", "PureRustBuilder")
+                .reg_str(RegRootSpec::Hkcu, &key, "Banner", "$(WelcomeBanner)")
+                .reg_dword(RegRootSpec::Hkcu, &key, "BuildNum", 77)
+        })
+        .build()
+        .expect("programmatic InstallerSpec must pass validation");
 
-    // Customize English + add German using ProgrammaticLanguageSource (zero .nlf)
-    let en_source = ProgrammaticLanguageSource::from_english(NSIS_DEFAULT_LANG)
-        .name("English")
-        .string(NlfStringId::BtnInstall, "&Install Now");
-    let de_source = ProgrammaticLanguageSource::from_english(1031)
-        .name("German")
-        .string(NlfStringId::BtnInstall, "&Jetzt installieren")
-        .string(NlfStringId::BtnCancel, "Abbrechen");
-
-    builder
-        .upsert_language_source(&en_source)
-        .expect("upsert English programmatic language");
-    builder
-        .add_language_source(&de_source)
-        .expect("add German programmatic language");
-
-    builder.define_lang_string("WelcomeBanner", NSIS_DEFAULT_LANG, "Hello from pure Rust IR");
-    builder.define_lang_string("WelcomeBanner", 1031, "Hallo aus reinem Rust IR");
-
-    let hello_asset = builder.add_asset_bytes(hello_bytes.clone());
-    let binary_asset = builder.add_asset_bytes(binary_bytes.clone());
-
-    let key_inst = key.clone();
-    builder.install(|prog| {
-        prog.page(PageBuilder::directory())
-            .page(PageBuilder::inst_files())
-            .section("Core Files", |sec| {
-                sec.read_only().body(|code| {
-                    code.set_out_path("$INSTDIR")
-                        .extract_file("hello.txt", hello_asset, OverwriteMode::On)
-                        .set_out_path(r"$INSTDIR\nested")
-                        .extract_file("payload.bin", binary_asset, OverwriteMode::On)
-                        .write_reg_str(RegRoot::Hkcu, &key_inst, "Source", "ProgrammaticIR")
-                        .write_reg_str(RegRoot::Hkcu, &key_inst, "Banner", "$(WelcomeBanner)")
-                        .write_reg_dword(RegRoot::Hkcu, &key_inst, "BuildNum", "77")
-                        .write_uninstaller(r"$INSTDIR\Uninstall.exe");
-                });
-            });
-    });
-
-    let key_uninst = key.clone();
-    builder.uninstall(|prog| {
-        prog.page(PageBuilder::uninst_confirm())
-            .page(PageBuilder::inst_files())
-            .section("Uninstall", |sec| {
-                sec.body(|code| {
-                    code.delete_file(r"$INSTDIR\hello.txt", false)
-                        .delete_file(r"$INSTDIR\nested\payload.bin", false)
-                        .rm_dir(r"$INSTDIR\nested", false, false)
-                        .delete_reg_key(RegRoot::Hkcu, &key_uninst, false, false);
-                });
-            });
-    });
-
-    let ir = builder
-        .build_validated()
-        .expect("programmatic IR must pass validation");
-
-    // Compile WITHOUT needing D:\NSIS at all (proving zero dependency on NSIS installation)
-    // using ONLY our compiled Rust stub directory!
     let opts = CompileOptions::new()
         .with_stub_dir(stub_dir())
         .with_out_path(&exe_path);
-    let report = compile_ir(&ir, &opts).expect("compile pure programmatic IR");
+    let report = compile_spec(&spec, &opts).expect("compile pure programmatic spec");
     assert_used_rust_stub(&report);
     assert_no_crt_dll_imports(&exe_path);
+    assert_no_legacy_branding_file(&exe_path);
     assert!(
         report.uninstall.is_some(),
-        "expected uninstaller to be embedded"
+        "expected autoUninstall uninstaller to be embedded"
     );
 
-    // Inspect binary structure: 2 languages in NSIS NB_LANGTABLES reverse order [1031, 1033],
-    // valid CRC32 (NSIS lang.cpp:657 writes tables in reverse registration order so Ui.c:211
-    // selects the first registered language as fallback default).
-    let parsed = ParsedInstaller::from_file(
-        &exe_path,
-        CompressionMethod::Zlib,
-        false,
-        true,
-        false,
-    )
-    .expect("parse programmatic installer binary");
-    assert!(parsed.overlay.crc32.is_some());
-    assert_eq!(parsed.lang_ids(), vec![1031, 1033]);
+    let parsed = ParsedInstaller::from_file(&exe_path).expect("parse programmatic installer");
+    assert_eq!(parsed.pe.format(), PeFormat::Pe32Plus);
+    assert_eq!(parsed.pe.machine(), Machine::Amd64);
+    assert_eq!(parsed.codec(), CompressionMethod::Zstd);
+    assert!(!parsed.is_solid());
+    assert_eq!(parsed.lang_ids(), vec![1033, 1031]);
 
-    // 2. Execute installer /S /D=<install_dir>
+    // Execute installer /S /D=<install_dir>
     let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
     assert!(
         status.success(),
@@ -144,115 +133,87 @@ fn programmatic_ir_and_language_source_e2e_with_uninstaller() {
         status.code()
     );
 
-    // 3. Verify extracted files + SHA-256 + registry values
+    // Verify extracted files + SHA-256 + registry + isolated ARP entry
     let out_hello = install_dir.join("hello.txt");
     let out_bin = install_dir.join(r"nested\payload.bin");
-    let uninst_exe = install_dir.join("Uninstall.exe");
+    let uninst_exe = install_dir.join("uninstall.exe");
 
     assert_eq!(sha256_file(&out_hello), sha256_bytes(&hello_bytes));
     assert_eq!(fs::read(&out_hello).expect("read hello.txt"), hello_bytes);
     assert_eq!(sha256_file(&out_bin), sha256_bytes(&binary_bytes));
     assert_eq!(fs::read(&out_bin).expect("read payload.bin"), binary_bytes);
-    assert!(uninst_exe.is_file(), "Uninstall.exe not generated");
+    assert!(uninst_exe.is_file(), "uninstall.exe not generated");
 
     assert_eq!(
         reg_guard.read_string(None, "Source"),
-        Some((REG_SZ, "ProgrammaticIR".to_string()))
+        Some((REG_SZ, "PureRustBuilder".to_string()))
     );
     assert_eq!(
         reg_guard.read_string(None, "Banner"),
-        Some((REG_SZ, "Hello from pure Rust IR".to_string()))
+        Some((REG_SZ, "Hello from pure Rust".to_string()))
     );
     assert_eq!(reg_guard.read_dword(None, "BuildNum"), Some(77));
+    assert_eq!(
+        reg_guard.read_string(Some("ARP"), "DisplayName"),
+        Some((REG_SZ, "RSIS Programmatic App".to_string()))
+    );
+    assert_eq!(
+        reg_guard.read_string(Some("ARP"), "DisplayVersion"),
+        Some((REG_SZ, "1.4.2.0".to_string()))
+    );
 
-    // Validate Uninstall.exe PE & CRC32
-    let uninst_parsed = ParsedInstaller::from_file(
-        &uninst_exe,
-        CompressionMethod::Zlib,
-        false,
-        true,
-        false,
-    )
-    .expect("parse programmatic Uninstall.exe");
-    assert!(uninst_parsed.overlay.first_header.is_uninstall());
-    assert!(uninst_parsed.overlay.crc32.is_some());
+    // Validate uninstall.exe RSISPAK v1 overlay
+    let uninst_parsed =
+        ParsedInstaller::from_file(&uninst_exe).expect("parse programmatic uninstall.exe");
+    assert!(uninst_parsed.is_uninstaller());
+    assert_no_legacy_branding_file(&uninst_exe);
 
-    // 4. Execute Uninstall.exe /S _?=<install_dir> and verify cleanup
+    // Execute uninstall.exe /S _?=<install_dir> and verify autoUninstall cleanup
     let (_upid, ustatus) = run_uninstaller_silent(&uninst_exe, &install_dir, EXEC_TIMEOUT);
     assert!(
         ustatus.success(),
-        "programmatic Uninstall.exe exited with {:?}",
+        "programmatic uninstall.exe exited with {:?}",
         ustatus.code()
     );
-    assert!(!out_hello.exists(), "hello.txt was not removed by uninstaller");
+    assert!(
+        !out_hello.exists(),
+        "hello.txt was not removed by autoUninstall"
+    );
     assert!(
         !out_bin.exists(),
-        "nested\\payload.bin was not removed by uninstaller"
+        "nested\\payload.bin was not removed by autoUninstall"
     );
     assert!(
         !install_dir.join("nested").exists(),
-        "nested directory was not removed by uninstaller"
+        "nested directory was not removed by autoUninstall"
     );
     assert!(
-        !reg_guard.exists(None),
-        "HKCU\\{key} was not removed by uninstaller"
+        !reg_guard.exists(Some("ARP")),
+        "isolated ARP key was not removed by autoUninstall"
+    );
+    assert_eq!(
+        reg_guard.read_string(None, "Source"),
+        None,
+        "registry value Source was not removed by autoUninstall"
     );
 }
 
 #[test]
-fn ir_json_and_json_language_source_roundtrip_e2e() {
+fn toml_spec_and_json_language_source_roundtrip_e2e() {
     let work = TempDir::new().expect("create work tempdir");
-    let ir_json_path = work.path().join("installer.ir.json");
+    let spec_toml_path = work.path().join("rsis.toml");
     let lang_json_path = work.path().join("french.lang.json");
-    let install_dir = work.path().join("json_inst");
-    let exe_path = work.path().join("from_ir_json.exe");
+    let install_dir = work.path().join("toml_inst");
+    let exe_path = work.path().join("from_toml.exe");
 
-    let doc_bytes = b"Loaded from installer.ir.json + JsonLanguageSource!\r\n".to_vec();
+    let doc_bytes = b"Loaded from rsis.toml + JsonLanguageSource (LZMA solid)!\r\n".to_vec();
     let blob_bytes: Vec<u8> = (0..4096usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    fs::write(work.path().join("doc.txt"), &doc_bytes).unwrap();
+    fs::write(work.path().join("blob.bin"), &blob_bytes).unwrap();
 
-    // 1. Construct initial IR and serialize to .ir.json via IrJsonFrontend
-    let mut builder = InstallerIrBuilder::new("RSIS JSON IR App", &exe_path)
-        .unicode(true)
-        .compression(CompressionMethod::Lzma)
-        .solid(true)
-        .request_execution_level(ExecutionLevel::User);
-
-    let doc_asset = builder.add_asset_bytes(doc_bytes.clone());
-    let blob_asset = builder.add_asset_bytes(blob_bytes.clone());
-
-    builder.install(|prog| {
-        prog.page(PageBuilder::directory())
-            .page(PageBuilder::inst_files())
-            .section("JSON Payload", |sec| {
-                sec.body(|code| {
-                    code.set_out_path("$INSTDIR")
-                        .extract_file("doc.txt", doc_asset, OverwriteMode::On)
-                        .set_out_path(r"$INSTDIR\data")
-                        .extract_file("blob.bin", blob_asset, OverwriteMode::On)
-                        .write_ini_str(r"$INSTDIR\meta.ini", "JSON", "Frontend", "IrJsonFrontend")
-                        .write_ini_str(r"$INSTDIR\meta.ini", "JSON", "Lang", "$(JsonNote)");
-                });
-            });
-    });
-
-    let original_ir = builder
-        .build_validated()
-        .expect("initial IR must validate before JSON export");
-
-    let json_frontend = IrJsonFrontend::new();
-    json_frontend
-        .save(&original_ir, &ir_json_path)
-        .expect("save installer.ir.json");
-    assert!(ir_json_path.is_file());
-
-    // 2. Reload InstallerIr purely from .ir.json
-    let mut reloaded_ir = json_frontend
-        .load(&ir_json_path, &FrontendOptions::default())
-        .expect("reload installer.ir.json via IrJsonFrontend");
-
-    // 3. Customize languages via JsonLanguageSource (write JSON to disk, reload from disk)
+    // Write a French JsonLanguageSource file on disk (zero .nlf!)
     let mut fr_spec = LanguageSpec::default_english();
-    fr_spec.lang_id = 1036; // French - France
+    fr_spec.lang_id = 1036;
     fr_spec.name = Some("French".to_string());
     fr_spec
         .strings
@@ -260,46 +221,66 @@ fn ir_json_and_json_language_source_roundtrip_e2e() {
     fr_spec
         .strings
         .insert(NlfStringId::BtnCancel, "Annuler".to_string());
-
     JsonLanguageSource::write_spec_to_path(&fr_spec, &lang_json_path)
         .expect("write french.lang.json");
-    let fr_source = JsonLanguageSource::from_path(&lang_json_path);
-    reloaded_ir
-        .languages
-        .add_source(&fr_source)
-        .expect("add JsonLanguageSource into reloaded IR");
 
-    reloaded_ir
-        .languages
-        .define_lang_string("JsonNote", NSIS_DEFAULT_LANG, "EnglishViaJson");
-    reloaded_ir
-        .languages
-        .define_lang_string("JsonNote", 1036, "FrancaisViaJson");
+    // 1. Construct initial spec via builder and serialize to rsis.toml
+    let initial_spec = Installer::new("RSIS TOML App")
+        .out_file(&exe_path)
+        .arch(TargetArchSpec::X64)
+        .compression(CompressionCodecSpec::Lzma, Some(6))
+        .solid(true)
+        .execution_level(ExecutionLevelSpec::User)
+        .auto_uninstall(false)
+        .language(SpecLanguage {
+            lang_id: DEFAULT_LANG_ID,
+            name: Some("English".into()),
+            font_name: None,
+            font_size: None,
+            rtl: false,
+            file: None,
+            strings: IndexMap::new(),
+        })
+        .language(SpecLanguage {
+            lang_id: 1036,
+            name: Some("French".into()),
+            font_name: None,
+            font_size: None,
+            rtl: false,
+            file: Some(lang_json_path.clone()),
+            strings: IndexMap::new(),
+        })
+        .lang_string("TomlNote", DEFAULT_LANG_ID, "EnglishViaToml")
+        .lang_string("TomlNote", 1036, "FrancaisViaToml")
+        .section("TOML Payload", |sec| {
+            sec.file("doc.txt", "doc.txt")
+                .file("blob.bin", r"data\blob.bin")
+                .ini_str(r"$INSTDIR\meta.ini", "TOML", "Frontend", "RsisSpecToml")
+                .ini_str(r"$INSTDIR\meta.ini", "TOML", "Lang", "$(TomlNote)")
+        })
+        .build()
+        .expect("initial spec must validate");
 
-    reloaded_ir
-        .validate()
-        .expect("reloaded + customized IR must validate");
+    let toml_text = to_toml_pretty(&initial_spec).expect("serialize InstallerSpec to TOML");
+    fs::write(&spec_toml_path, &toml_text).expect("write rsis.toml");
 
-    // 4. Compile using our genuine Rust stub (LZMA solid!)
-    let _report = compile_ir_with_rsis(&reloaded_ir, &exe_path);
+    // 2. Reload InstallerSpec purely from rsis.toml
+    let reloaded = from_file(&spec_toml_path).expect("reload rsis.toml");
+    reloaded.validate().expect("reloaded spec must validate");
 
-    let parsed = ParsedInstaller::from_file(
-        &exe_path,
-        CompressionMethod::Lzma,
-        true,
-        true,
-        false,
-    )
-    .expect("parse compiled .ir.json installer");
-    assert!(parsed.overlay.crc32.is_some());
-    // NSIS NB_LANGTABLES stores languages in reverse registration order ([1036, 1033])
-    assert_eq!(parsed.lang_ids(), vec![1036, 1033]);
+    // 3. Compile using genuine Rust stub (lzma-x64.exe solid)
+    let _report = compile_spec_with_rsis(&reloaded, &exe_path);
 
-    // 5. Execute /S /D=<install_dir> and verify extracted files + INI
+    let parsed = ParsedInstaller::from_file(&exe_path).expect("parse compiled rsis.toml installer");
+    assert_eq!(parsed.codec(), CompressionMethod::Lzma);
+    assert!(parsed.is_solid());
+    assert_eq!(parsed.lang_ids(), vec![1033, 1036]);
+
+    // 4. Execute /S /D=<install_dir> and verify extracted files + INI
     let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
     assert!(
         status.success(),
-        "ir.json installer exited with {:?}",
+        "rsis.toml installer exited with {:?}",
         status.code()
     );
 
@@ -314,72 +295,68 @@ fn ir_json_and_json_language_source_roundtrip_e2e() {
 
     let ini_text = fs::read_to_string(&out_ini).expect("read meta.ini");
     assert!(
-        ini_text.contains("Frontend=IrJsonFrontend"),
-        "meta.ini missing Frontend=IrJsonFrontend:\n{ini_text}"
+        ini_text.contains("Frontend=RsisSpecToml"),
+        "meta.ini missing Frontend=RsisSpecToml:\n{ini_text}"
     );
     assert!(
-        ini_text.contains("Lang=EnglishViaJson"),
-        "meta.ini missing Lang=EnglishViaJson:\n{ini_text}"
+        ini_text.contains("Lang=EnglishViaToml"),
+        "meta.ini missing Lang=EnglishViaToml:\n{ini_text}"
     );
 }
 
 #[test]
-fn programmatic_x64_bggradient_solid_setcompress_off_e2e() {
+fn programmatic_x86_bggradient_solid_zstd_e2e() {
     let work = TempDir::new().expect("create work tempdir");
-    let install_dir = work.path().join("x64_prog_inst");
-    let exe_path = work.path().join("prog_x64_bg.exe");
-    let payload = b"Programmatic X64 solid+SetCompress off payload".to_vec();
+    let install_dir = work.path().join("x86_prog_inst");
+    let exe_path = work.path().join("prog_x86_bg.exe");
+    let payload = b"Programmatic x86 solid Zstd + BGGradient payload".to_vec();
 
-    let mut builder = InstallerIrBuilder::new("Alpha & Beta 64", &exe_path)
-        .target_arch(TargetArch::X64)
-        .unicode(true)
-        .compression(CompressionMethod::Zlib)
+    let mut spec = Installer::new("Alpha & Beta 32")
+        .out_file(&exe_path)
+        .arch(TargetArchSpec::X86)
+        .compression(CompressionCodecSpec::Zstd, Some(5))
         .solid(true)
-        .compress_mode(CompressMode::Off)
-        .bg_gradient(0x000080, 0x000000, Some(0xFFFFFF))
-        .request_execution_level(ExecutionLevel::User);
-
-    let asset = builder.add_asset_bytes(payload.clone());
-    builder.install(|prog| {
-        prog.page(PageBuilder::inst_files()).section("Main", |sec| {
-            sec.body(|code| {
-                code.set_out_path("$INSTDIR")
-                    .extract_file("prog64.bin", asset, OverwriteMode::On);
-            });
-        });
+        .execution_level(ExecutionLevelSpec::User)
+        .auto_uninstall(false)
+        .file_bytes(payload.clone(), "prog32.bin")
+        .build_unchecked();
+    spec.compression.mode = CompressModeSpec::Auto;
+    spec.ui.bg_gradient = Some(SpecBgGradient {
+        top_rgb: 0x000080,
+        bottom_rgb: 0x000000,
+        text_rgb: Some(0xFFFFFF),
     });
+    spec.ui.bg_font = Some(SpecBgFont {
+        face_name: "Segoe UI".into(),
+        height: 40,
+        weight: 700,
+        italic: true,
+        underline: false,
+        strike_out: false,
+    });
+    spec.validate().expect("validate x86 programmatic spec");
 
-    let ir = builder.build_validated().expect("validate x64 programmatic IR");
     let opts = CompileOptions::new()
         .with_stub_dir(stub_dir())
         .with_out_path(&exe_path);
-    let report = compile_ir(&ir, &opts).expect("compile x64 programmatic IR");
+    let report = compile_spec(&spec, &opts).expect("compile x86 programmatic spec");
     assert_used_rust_stub(&report);
     assert_no_crt_dll_imports(&exe_path);
-    assert!(
-        report
-            .warnings
-            .iter()
-            .any(|w| w.contains("SetCompress off") && w.contains("whole compression")),
-        "expected solid+SetCompress off warning, got {:?}",
-        report.warnings
-    );
+    assert_no_legacy_branding_file(&exe_path);
 
-    let parsed = ParsedInstaller::from_file(&exe_path, CompressionMethod::Zlib, true, true, true)
-        .expect("parse x64 programmatic installer");
-    assert_eq!(parsed.pe.format(), PeFormat::Pe32Plus);
-    assert_eq!(parsed.pe.machine(), Machine::Amd64);
-    assert!(parsed.ctl_colors.is_empty());
-    assert!(parsed.bg_font.is_some());
-    for lt in &parsed.lang_tables {
-        assert!(
-            lt.strings.iter().all(|&off| off >= 0),
-            "expected all NB_LANGTABLES offsets >= 0 in LANGID {}",
-            lt.lang_id
-        );
-    }
+    let parsed = ParsedInstaller::from_file(&exe_path).expect("parse x86 programmatic installer");
+    assert_eq!(parsed.pe.format(), PeFormat::Pe32);
+    assert_eq!(parsed.pe.machine(), Machine::I386);
+    assert_eq!(parsed.codec(), CompressionMethod::Zstd);
+    assert!(parsed.is_solid());
+    assert!(parsed.manifest.bg_gradient.is_some());
+    assert!(parsed.manifest.bg_font.is_some());
 
     let (_pid, status) = run_installer_silent(&exe_path, &install_dir, EXEC_TIMEOUT);
-    assert!(status.success(), "prog_x64_bg.exe exited with {:?}", status.code());
-    assert_eq!(fs::read(install_dir.join("prog64.bin")).unwrap(), payload);
+    assert!(
+        status.success(),
+        "prog_x86_bg.exe exited with {:?}",
+        status.code()
+    );
+    assert_eq!(fs::read(install_dir.join("prog32.bin")).unwrap(), payload);
 }

@@ -1,0 +1,17 @@
+[package]
+name = "nsi-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone pure-Rust NSIS (.nsi/.nsh) lexer, preprocessor, parser, .nlf localization engine, and structured InstallerIr frontend"
+
+[dependencies]
+pe-rs.workspace = true
+rsis-core = { workspace = true, default-features = false, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+encoding_rs.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

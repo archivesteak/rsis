@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
-use crate::compress::CompressError;
-use crate::format::FormatError;
-use crate::ir::IrError;
-use crate::lang::LangError;
-use crate::pe::PeError;
+use rsis_core::common::ContainerError;
+use rsis_core::compress::CompressError;
+use nsi_rs::ir::IrError;
+use nsi_rs::lang::LangError;
+use pe_rs::PeError;
+use crate::spec::SpecError;
 use thiserror::Error;
 
 /// Errors produced while validating, lowering, patching, compressing, or writing an installer.
@@ -16,9 +17,13 @@ pub enum CompileError {
     #[error("IR validation failed: {0}")]
     Ir(#[from] IrError),
 
-    /// Binary NSIS format encoding/layout error.
-    #[error("NSIS format error: {0}")]
-    Format(#[from] FormatError),
+    /// Declarative spec validation or lowering failed.
+    #[error("spec error: {0}")]
+    Spec(#[from] SpecError),
+
+    /// `RSISPAK` v1 container or `RsisManifest`/`VmModule` encoding error.
+    #[error("RSISPAK container error: {0}")]
+    Container(#[from] ContainerError),
 
     /// Compression or stream framing error.
     #[error("compression error: {0}")]
@@ -28,11 +33,11 @@ pub enum CompileError {
     #[error("PE processing error: {0}")]
     Pe(#[from] PeError),
 
-    /// Language catalog or `NB_LANGTABLES` resolution error.
+    /// Language catalog or manifest language table error.
     #[error("language table error: {0}")]
     Lang(#[from] LangError),
 
-    /// Filesystem I/O error with optional path context.
+    /// Filesystem I/O error with descriptive context.
     #[error("I/O error ({context}): {source}")]
     Io {
         context: String,
@@ -41,19 +46,18 @@ pub enum CompileError {
     },
 
     /// No matching stub executable could be found.
-    #[error("stub PE not found for target '{target}' (codec '{codec}', solid={solid}); searched: {}", searched.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
+    #[error("stub PE not found for target '{target}' (codec '{codec}'); searched: {}", searched.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
     StubNotFound {
         target: String,
         codec: String,
-        solid: bool,
         searched: Vec<PathBuf>,
     },
 
-    /// A required external resource file (icon, bitmap, UI exe, license file, asset) does not exist.
+    /// A required external resource file (icon, bitmap, UI exe, license file, stub, asset) does not exist.
     #[error("missing resource file ({kind}): {}", path.display())]
     MissingResourceFile { kind: &'static str, path: PathBuf },
 
-    /// Unresolved variable, label, function, or section reference encountered during codegen.
+    /// Unresolved variable, label, function, or section reference encountered during lowering.
     #[error("unresolved {kind} '{name}' in {context}")]
     UnresolvedSymbol {
         kind: &'static str,
@@ -71,11 +75,11 @@ pub enum CompileError {
         context: String,
     },
 
-    /// Numeric/size overflow exceeding NSIS 32-bit binary format limits.
+    /// Numeric/size overflow exceeding container or VM limits.
     #[error("binary format overflow: {0}")]
     Overflow(String),
 
-    /// Unsupported or invalid resource/UI configuration discovered during PE patching or codegen.
+    /// Unsupported or invalid resource/UI/instruction configuration discovered during compilation.
     #[error("invalid build configuration: {0}")]
     InvalidConfig(String),
 

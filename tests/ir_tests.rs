@@ -1,123 +1,103 @@
 //! Comprehensive integration tests for `rsis::ir`:
-//! 1. Exhaustive 72-opcode coverage (`0..=71`) and lossless JSON roundtrip of every instruction.
-//! 2. Pure-Rust multi-page, multi-section installer + uninstaller via `InstallerIrBuilder` +
-//!    `ProgrammaticLanguageSource` (ZERO `.nsi`, ZERO `.nlf`).
+//! 1. Exhaustive `IrInstruction` variant coverage (including native `BuiltinPluginCall`)
+//!    and lossless serde roundtrip.
+//! 2. Pure-Rust multi-page, multi-section installer + uninstaller `InstallerIr` with
+//!    `ProgrammaticLanguageSource` (ZERO `.nsi`, ZERO `.nlf`) + lowering to `BuildUnit`.
 //! 3. Full positive and negative validation tests (`validate()` / `validate_all()`).
-//! 4. Full `serde_json` & disk roundtrip via `IrJsonFrontend`.
+//! 4. Config, variable table, section, datablock asset, and PE manifest spec semantics.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use rsis::compress::CompressionMethod;
-use rsis::format::exec_flags::ExecFlagId;
-use rsis::format::header::{
-    CallbackKind, CH_FLAGS_AUTO_CLOSE, CH_FLAGS_NO_ROOT_DIR, NSIS_MAX_INST_TYPES,
+use rsis::common::{
+    BgFont, CallbackKind, ExecFlagId, CH_FLAGS_AUTO_CLOSE, CH_FLAGS_NO_ROOT_DIR, CS_II_MAX,
+    LASIF_LR_LOADFROMFILE, NSIS_MAX_INST_TYPES, SF_BOLD, SF_RO, SF_SECGRP, SF_SECGRPEND,
+    SF_SELECTED,
 };
-use rsis::format::opcode::{Opcode, CS_II_MAX};
-use rsis::format::page::PageWndProc;
-use rsis::format::section::{SF_RO, SF_SECGRP, SF_SECGRPEND, SF_SELECTED};
-use rsis::format::strings::{builtin_var_index, INST_BASE_VARS_NUM};
-use rsis::format::ui::BgFont;
+use rsis::compiler::lower_nsi_ir;
+use rsis::compress::CompressionMethod;
+use rsis::ir::variable::INST_BASE_VARS_NUM;
 use rsis::ir::{
     colorref_from_nsis_rgb, colorref_rgb, is_shell_constant, AddResourceMode, BrandingImageSpec,
-    BrandingTrimMode, BuiltinVar, CallTarget, CompressMode, CrcCheckMode, CtlColorsIr,
-    DatablockAsset, DatablockRef, DatablockSource, DelRegAction, DetailsPrintMode, DirVerifyMode,
+    BrandingTrimMode, BuiltinPluginCall, BuiltinVar, CallTarget, CompressMode, CrcCheckMode,
+    CtlColorsIr, DatablockAsset, DatablockRef, DelRegAction, DetailsPrintMode, DirVerifyMode,
     DllCallMode, FileAttributes, FileOpenMode, FileSeekOrigin, FileTimestamp, FlagValue,
-    FrontendInput, FrontendKind, FrontendOptions, FunctionIr, FunctionRef, GetOsInfoOp,
-    ImageControlTarget, ImageId, ImageType, IniWriteAction, InstTypeSetMode, InstallColorsSpec,
-    InstallerConfig, InstallerFrontend, InstallerIr, InstallerIrBuilder, IntCmpWidth, IntFmtMode,
-    IntOpKind, IrError, IrInstruction, IrJsonFrontend, IrStmt, JumpTarget, LayoutUnit,
-    LicenseBgColor, LicenseData, ManifestSpec, MessageBoxFlags, MessageBoxReturn, OverwriteMode,
-    PageBuilder, PageIr, PageKind, PluginSpec, ProgramIr, PushPopOp, RegBinaryData, RegRoot,
-    RegView, RegWriteValue, ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr,
-    SectionRef, SectionSetMode, SendMessageParam, ShellVarContext, ShowDetailsMode, ShowWindowCmd,
-    ShowWindowState, SilentInstallMode, SpaceTexts, StringExpr, SupportedOsSpec, TargetArch,
-    UiDialogTarget, UserVarDecl, VarRef, VarScope, VariableTable, VersionInfoSpec, WinVerField,
+    FrontendInput, FrontendKind, FunctionIr, FunctionRef, GetOsInfoOp, ImageControlTarget, ImageId,
+    ImageType, IniWriteAction, InstProgressFlags, InstTypeSetMode, InstallColorsSpec,
+    InstallDirRegKey, InstallerConfig, InstallerIr, IntCmpWidth, IntFmtMode, IntOpKind, IntWidth,
+    IrError, IrInstruction, IrStmt, JumpTarget, LayoutUnit, LicenseBgColor, LicenseData,
+    LicenseForceSelection, ManifestSpec, MessageBoxFlags, MessageBoxReturn, OverwriteMode, PageIr,
+    PageKind, PluginSpec, ProgramIr, PushPopOp, RegBinaryData, RegRoot, RegView, RegWriteValue,
+    ResourcePatch, ResourcePatchData, ResourcePatchId, SectionIr, SectionRef, SectionSetMode,
+    SendMessageParam, ShellVarContext, ShowDetailsMode, ShowWindowCmd, ShowWindowState,
+    SilentInstallMode, SpaceTexts, StringExpr, SupportedOsSpec, TargetArch, UiDialogOverride,
+    UiDialogTarget, UninstallTextSpec, UserVarDecl, VarRef, VarScope, VariableTable,
+    VersionInfoSpec, WinVerField,
 };
 use rsis::lang::{NlfStringId, ProgrammaticLanguageSource};
 use rsis::pe::{BrandingPosition, DpiAware, ExecutionLevel, LongPathAware, SupportedOs};
+use rsis::vm::{NsDialogOp, StartMenuOp, SystemIntrinsicOp, UserInfoOp};
 
-/// Build one representative `IrInstruction` for every single one of the 72 `rsis::format::Opcode`
-/// discriminants (`0..=71`), plus `Goto` (which shares `Opcode::Nop`).
-fn all_72_opcode_instructions() -> Vec<IrInstruction> {
+/// Build one representative `IrInstruction` for every instruction family in RSIS IR,
+/// including `BuiltinPluginCall`.
+fn all_representative_instructions() -> Vec<IrInstruction> {
     vec![
-        // 0: InvalidOpcode
         IrInstruction::InvalidOpcode,
-        // 1: Ret
         IrInstruction::Ret,
-        // 2: Nop (+ Goto)
         IrInstruction::Nop,
         IrInstruction::Goto {
             target: JumpTarget::Label("done".into()),
         },
-        // 3: Abort
         IrInstruction::Abort {
             message: Some("Aborted".into()),
         },
-        // 4: Quit
         IrInstruction::Quit,
-        // 5: Call
         IrInstruction::Call {
             target: CallTarget::Function(FunctionRef::new("HelperFn")),
         },
-        // 6: UpdateText
         IrInstruction::DetailPrint {
             text: "Installing files...".into(),
             update_flag: None,
         },
-        // 7: Sleep
         IrInstruction::Sleep {
             duration_ms: 250u32.into(),
         },
-        // 8: BringToFront
         IrInstruction::BringToFront,
-        // 9: ChDetailsView
         IrInstruction::set_details_view_show(),
-        // 10: SetFileAttributes
         IrInstruction::SetFileAttributes {
             path: "$INSTDIR\\app.exe".into(),
             attributes: FileAttributes::READONLY | FileAttributes::ARCHIVE,
         },
-        // 11: CreateDir
         IrInstruction::set_out_path("$INSTDIR"),
-        // 12: IfFileExists
         IrInstruction::IfFileExists {
             path: "$INSTDIR\\app.exe".into(),
             if_exists: JumpTarget::Label("done".into()),
             if_not_exists: JumpTarget::Next,
         },
-        // 13: SetFlag
         IrInstruction::set_reg_view(RegView::View64),
-        // 14: IfFlag
         IrInstruction::if_errors(JumpTarget::Label("done".into()), JumpTarget::Next),
-        // 15: GetFlag
         IrInstruction::GetFlag {
             output: VarRef::r0(),
             flag: ExecFlagId::ErrLvl,
         },
-        // 16: Rename
         IrInstruction::Rename {
             source: "$INSTDIR\\old.bin".into(),
             dest: "$INSTDIR\\new.bin".into(),
             reboot_ok: true,
         },
-        // 17: GetFullPathName
         IrInstruction::GetFullPathName {
             output: VarRef::r1(),
             input: "$INSTDIR".into(),
             short_name: false,
         },
-        // 18: SearchPath
         IrInstruction::SearchPath {
             output: VarRef::r2(),
             filename: "notepad.exe".into(),
         },
-        // 19: GetTempFileName
         IrInstruction::GetTempFileName {
             output: VarRef::r3(),
             base_dir: "$TEMP".into(),
         },
-        // 20: ExtractFile
         IrInstruction::ExtractFile {
             output_name: "app.exe".into(),
             asset: DatablockRef(0),
@@ -129,12 +109,10 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             }),
             add_size: true,
         },
-        // 21: DeleteFile
         IrInstruction::DeleteFile {
             path: "$INSTDIR\\temp.tmp".into(),
             reboot_ok: true,
         },
-        // 22: MessageBox
         IrInstruction::MessageBox {
             flags: MessageBoxFlags::MB_YESNO | MessageBoxFlags::MB_ICONQUESTION,
             text: "Continue?".into(),
@@ -142,18 +120,15 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             on_return1: Some((MessageBoxReturn::IdYes, JumpTarget::Label("done".into()))),
             on_return2: Some((MessageBoxReturn::IdNo, JumpTarget::Return)),
         },
-        // 23: RmDir
         IrInstruction::RmDir {
             path: "$INSTDIR\\cache".into(),
             recursive: true,
             reboot_ok: false,
         },
-        // 24: StrLen
         IrInstruction::StrLen {
             output: VarRef::v0(),
             input: "$INSTDIR".into(),
         },
-        // 25: AssignVar
         IrInstruction::AssignVar {
             target: VarRef::v1(),
             value: "$INSTDIR".into(),
@@ -161,7 +136,6 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             start_offset: Some(0u32.into()),
             unsafe_write: false,
         },
-        // 26: StrCmp
         IrInstruction::StrCmp {
             lhs: "$0".into(),
             rhs: "ok".into(),
@@ -169,13 +143,11 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             if_not_equal: JumpTarget::Next,
             case_sensitive: true,
         },
-        // 27: ReadEnvStr
         IrInstruction::ReadEnvStr {
             output: VarRef::v2(),
             input: "%PATH%".into(),
             fail_if_unexpanded: true,
         },
-        // 28: IntCmp
         IrInstruction::IntCmp {
             lhs: "$0".into(),
             rhs: "42".into(),
@@ -185,23 +157,20 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             unsigned: true,
             width: IntCmpWidth::Bits32,
         },
-        // 29: IntOp
         IrInstruction::IntOp {
             output: VarRef::v3(),
             lhs: "$0".into(),
             rhs: Some("1".into()),
             op: IntOpKind::Add,
+            width: IntWidth::Bits32,
         },
-        // 30: IntFmt
         IrInstruction::IntFmt {
             output: VarRef::v4(),
             format: "0x%08X".into(),
             input: "$3".into(),
             mode: IntFmtMode::Int32,
         },
-        // 31: PushPop
         IrInstruction::PushPop(PushPopOp::Push("hello".into())),
-        // 32: FindWindow
         IrInstruction::FindWindow {
             output: VarRef::v5(),
             class: "#32770".into(),
@@ -209,7 +178,6 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             parent: None,
             after: None,
         },
-        // 33: SendMessage
         IrInstruction::SendMessage {
             output: Some(VarRef::v6()),
             hwnd: "$HWNDPARENT".into(),
@@ -218,35 +186,30 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             lparam: SendMessageParam::Str("payload".into()),
             timeout_ms: Some(5000),
         },
-        // 34: IsWindow
         IrInstruction::IsWindow {
             hwnd: "$5".into(),
             if_window: JumpTarget::Label("done".into()),
             if_not_window: JumpTarget::Next,
         },
-        // 35: GetDlgItem
         IrInstruction::GetDlgItem {
             output: VarRef::v7(),
             dialog: "$HWNDPARENT".into(),
             item_id: "1".into(),
         },
-        // 36: SetCtlColors
         IrInstruction::SetCtlColors {
             hwnd: "$7".into(),
             colors_index: 0,
         },
-        // 37: LoadAndSetImage
         IrInstruction::LoadAndSetImage {
             control: ImageControlTarget::DefaultBrandingImage,
             image_type: ImageType::Bitmap,
-            lr_flags: rsis::format::LASIF_LR_LOADFROMFILE,
+            lr_flags: LASIF_LR_LOADFROMFILE,
             image_id: ImageId::String("$PLUGINSDIR\\banner.bmp".into()),
             exe_resource: false,
             fit_width: true,
             fit_height: true,
             output: Some(VarRef::v8()),
         },
-        // 38: CreateFont
         IrInstruction::CreateFont {
             output: VarRef::v9(),
             face_name: "Segoe UI".into(),
@@ -256,14 +219,12 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             underline: false,
             strike_out: false,
         },
-        // 39: ShowWindow
         IrInstruction::ShowWindow {
             hwnd: "$7".into(),
             state: ShowWindowState::Cmd(ShowWindowCmd::Show),
             is_hide_window: false,
             enable_window: false,
         },
-        // 40: ShellExec
         IrInstruction::ShellExec {
             verb: "open".into(),
             file: "https://example.com".into(),
@@ -273,34 +234,29 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             see_mask_flags: 0,
             allow_error_ui: false,
         },
-        // 41: Execute
         IrInstruction::Execute {
             command_line: "\"$INSTDIR\\app.exe\" --register".into(),
             wait: true,
             exit_code_output: Some(VarRef::r4()),
         },
-        // 42: GetFileTime
         IrInstruction::GetFileTime {
             file: "$INSTDIR\\app.exe".into(),
             high_output: VarRef::r5(),
             low_output: VarRef::r6(),
         },
-        // 43: GetDllVersion
         IrInstruction::GetDllVersion {
             file: "$INSTDIR\\app.exe".into(),
             high_output: VarRef::r5(),
             low_output: VarRef::r6(),
             product_version: true,
         },
-        // 44: RegisterDll
         IrInstruction::RegisterDll {
-            dll_path: "$PLUGINSDIR\\System.dll".into(),
-            function: "Call".into(),
-            mode: DllCallMode::PluginCall,
+            dll_path: "$INSTDIR\\helper.dll".into(),
+            function: "DllRegisterServer".into(),
+            mode: DllCallMode::Register,
             no_unload: false,
             use_loaded_module: false,
         },
-        // 45: CreateShortcut
         IrInstruction::CreateShortcut {
             link_path: "$DESKTOP\\MyApp.lnk".into(),
             target_path: "$INSTDIR\\app.exe".into(),
@@ -312,7 +268,6 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             description: Some("Launch MyApp".into()),
             no_working_dir: false,
         },
-        // 46: CopyFiles
         IrInstruction::CopyFiles {
             source: "$EXEDIR\\extra\\*.*".into(),
             dest: "$INSTDIR\\extra".into(),
@@ -320,9 +275,7 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             files_only: true,
             size_kb: Some(128),
         },
-        // 47: Reboot
         IrInstruction::Reboot,
-        // 48: WriteIni
         IrInstruction::WriteIni {
             ini_file: "$INSTDIR\\config.ini".into(),
             action: IniWriteAction::WriteStr {
@@ -331,27 +284,23 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
                 value: "1.0".into(),
             },
         },
-        // 49: ReadIniStr
         IrInstruction::ReadIniStr {
             output: VarRef::r7(),
             ini_file: "$INSTDIR\\config.ini".into(),
             section: "General".into(),
             key: "Version".into(),
         },
-        // 50: DelReg
         IrInstruction::DelReg {
             root: RegRoot::Hkcu,
             subkey: "Software\\MyApp".into(),
             action: DelRegAction::Value("OldSetting".into()),
         },
-        // 51: WriteReg
         IrInstruction::WriteReg {
             root: RegRoot::Hklm,
             subkey: "Software\\MyApp".into(),
             value_name: "InstallDir".into(),
             value: RegWriteValue::Str("$INSTDIR".into()),
         },
-        // 52: ReadRegStr
         IrInstruction::ReadRegStr {
             output: VarRef::r8(),
             root: RegRoot::Hklm,
@@ -359,7 +308,6 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             value_name: "InstallDir".into(),
             as_dword: false,
         },
-        // 53: RegEnum
         IrInstruction::RegEnum {
             output: VarRef::r9(),
             root: RegRoot::Hklm,
@@ -367,129 +315,121 @@ fn all_72_opcode_instructions() -> Vec<IrInstruction> {
             index: "0".into(),
             enumerate_keys: true,
         },
-        // 54: FClose
         IrInstruction::FileClose {
             handle: VarRef::r0(),
         },
-        // 55: FOpen
         IrInstruction::FileOpen {
             handle_output: VarRef::r0(),
             path: "$INSTDIR\\log.txt".into(),
             mode: FileOpenMode::Write,
         },
-        // 56: FPuts
         IrInstruction::FileWrite {
             handle: VarRef::r0(),
             data: "hello\r\n".into(),
             write_byte: false,
         },
-        // 57: FGets
         IrInstruction::FileRead {
             handle: VarRef::r0(),
             output: VarRef::r1(),
             max_len: Some("256".into()),
             read_byte: false,
         },
-        // 58: FSeek
         IrInstruction::FileSeek {
             handle: VarRef::r0(),
             offset: "0".into(),
             origin: FileSeekOrigin::Set,
             position_output: Some(VarRef::r2()),
         },
-        // 59: FindClose
         IrInstruction::FindClose {
             handle: VarRef::r3(),
         },
-        // 60: FindNext
         IrInstruction::FindNext {
             handle: VarRef::r3(),
             filename_output: VarRef::r4(),
         },
-        // 61: FindFirst
         IrInstruction::FindFirst {
             handle_output: VarRef::r3(),
             filename_output: VarRef::r4(),
             filespec: "$INSTDIR\\*.dll".into(),
         },
-        // 62: WriteUninstaller
         IrInstruction::WriteUninstaller {
             path: "$INSTDIR\\Uninstall.exe".into(),
         },
-        // 63: SectionSet
         IrInstruction::SectionSet {
             section: SectionRef::Index(0),
             mode: SectionSetMode::GetFlags(VarRef::r5()),
         },
-        // 64: InstTypeSet
         IrInstruction::InstTypeSet {
             mode: InstTypeSetMode::GetCurrent {
                 output: VarRef::r6(),
             },
         },
-        // 65: GetOsInfo
         IrInstruction::GetOsInfo {
             output: VarRef::r7(),
             op: GetOsInfoOp::WinVer(WinVerField::Build),
         },
-        // 66: ReservedOpcode
         IrInstruction::ReservedOpcode {
             operands: [1, 2, 3, 4, 5, 6],
         },
-        // 67: LockWindow
         IrInstruction::LockWindow { locked: true },
-        // 68: FPutWs
         IrInstruction::FileWriteUtf16Le {
             handle: VarRef::r0(),
             data: "Unicode text".into(),
             write_word: false,
             write_bom: true,
         },
-        // 69: FGetWs
         IrInstruction::FileReadUtf16Le {
             handle: VarRef::r0(),
             output: VarRef::r1(),
             max_len: Some("128".into()),
             read_word: false,
         },
-        // 70: GetLabelAddr
         IrInstruction::GetLabelAddr {
             output: VarRef::r8(),
             target: JumpTarget::Label("done".into()),
         },
-        // 71: GetFunctionAddr
         IrInstruction::GetFunctionAddr {
             output: VarRef::r9(),
             function: FunctionRef::new("HelperFn"),
+        },
+        IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::NsDialogs(NsDialogOp::Create),
+            args: vec!["1018".into()],
+            no_unload: false,
+        },
+        IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::StartMenu(StartMenuOp::Show),
+            args: vec!["/noicon".into(), "MyApp".into()],
+            no_unload: false,
+        },
+        IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::LangDllDialog,
+            args: vec!["Installer Language".into()],
+            no_unload: false,
+        },
+        IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::UserInfo(UserInfoOp::GetAccountType),
+            args: vec![],
+            no_unload: false,
+        },
+        IrInstruction::BuiltinPluginCall {
+            plugin: BuiltinPluginCall::System(SystemIntrinsicOp::Int64Op),
+            args: vec!["40".into(), "+".into(), "2".into()],
+            no_unload: false,
         },
     ]
 }
 
 #[test]
-fn exhaustive_all_72_opcodes_covered_and_json_roundtrip() {
-    let instructions = all_72_opcode_instructions();
+fn exhaustive_ir_instructions_and_json_roundtrip() {
+    let instructions = all_representative_instructions();
+    let names: BTreeSet<&'static str> = instructions.iter().map(IrInstruction::name).collect();
 
-    // Collect every discriminant produced by IrInstruction::opcode().
-    let mut covered = BTreeSet::new();
-    for inst in &instructions {
-        let op = inst.opcode();
-        covered.insert(op.to_u32());
-    }
-
-    // Verify exact 1:1 coverage of all 72 rsis::format::Opcode discriminants (0..=71).
-    let expected: BTreeSet<u32> = (0u32..=71).collect();
-    for disc in 0u32..=71 {
-        assert!(
-            Opcode::from_u32(disc).is_some(),
-            "expected rsis::format::Opcode discriminant {disc} to exist"
-        );
-    }
-    assert!(
-        Opcode::from_u32(72).is_none(),
-        "rsis::format::Opcode has more than 72 variants; update IrInstruction!"
-    );
-    assert_eq!(covered.len(), 72);
-    assert_eq!(covered, expected);
+    // All 74 distinct IrInstruction variant names are covered.
+    assert_eq!(names.len(), 74);
+    assert!(names.contains("BuiltinPluginCall"));
+    assert!(names.contains("ExtractFile"));
+    assert!(names.contains("WriteUninstaller"));
 
     // Verify lossless serde_json roundtrip of every single instruction variant.
     let json = serde_json::to_string_pretty(&instructions).expect("serialize all instructions");
@@ -499,78 +439,94 @@ fn exhaustive_all_72_opcodes_covered_and_json_roundtrip() {
 }
 
 /// Helper building a rich multi-page, multi-section installer + uninstaller purely via
-/// `InstallerIrBuilder` + `ProgrammaticLanguageSource` (ZERO `.nsi`, ZERO `.nlf`).
-fn build_rich_pure_rust_installer() -> InstallerIr {
-    let mut builder = InstallerIrBuilder::new("Acme Studio", "dist/AcmeStudioSetup.exe")
-        .caption("Acme Studio 2.0 Setup")
-        .unicode(true)
-        .target_arch(TargetArch::X64)
-        .compression(CompressionMethod::Lzma)
-        .solid(true)
-        .compress_mode(CompressMode::Auto)
-        .compress_level(9)
-        .dict_size_mb(16)
-        .datablock_optimize(true)
-        .crc_check(CrcCheckMode::Force)
-        .silent_install(SilentInstallMode::Normal)
-        .auto_close(false)
-        .show_inst_details(ShowDetailsMode::Show)
-        .show_uninst_details(ShowDetailsMode::Hide)
-        .allow_root_dir(false)
-        .allow_skip_files(true)
-        .install_dir("$PROGRAMFILES64\\Acme Studio")
-        .install_dir_reg_key(RegRoot::Hklm64, "Software\\Acme\\Studio", "InstallDir")
-        .bg_gradient(
-            colorref_from_nsis_rgb(0x102040),
-            colorref_from_nsis_rgb(0x000000),
-            Some(colorref_rgb(255, 255, 255)),
-        )
-        .bg_font(BgFont::default())
-        .install_colors(InstallColorsSpec::Custom {
-            foreground: colorref_rgb(0, 255, 128),
-            background: colorref_rgb(16, 16, 24),
-        })
-        .license_bg(LicenseBgColor::windows())
-        .inst_progress_flags(true, true)
-        .window_icon(true)
-        .xp_style(true)
-        .set_font("Segoe UI", 9)
-        .branding_text_trimmed("Acme Corp — Powered by RSIS", BrandingTrimMode::Right)
-        .space_texts(SpaceTexts::Custom {
-            required: Some("Required: ".into()),
-            available: Some("Available: ".into()),
-        })
-        .uninstall_caption("Uninstall Acme Studio 2.0")
-        .uninstall_text(
-            "This will uninstall Acme Studio from your computer.",
-            Some("Uninstalling from:".into()),
-        )
-        .subcaption(0, ": License Agreement")
-        .uninstall_subcaption(0, ": Confirm Removal")
-        .request_execution_level(ExecutionLevel::Admin)
-        .add_branding_image(BrandingPosition::Top, 48, Some(4))
-        .change_ui(UiDialogTarget::All, "ui/modern.exe")
-        .version_info(
-            VersionInfoSpec::new("2.0.1.0")
-                .with_file_version("2.0.1.0")
-                .with_key_default("ProductName", "Acme Studio")
-                .with_key_default("FileDescription", "Acme Studio Installer")
-                .with_key_default("FileVersion", "2.0.1.0")
-                .with_key_default("LegalCopyright", "Copyright (c) 2026 Acme Corp"),
-        );
+/// direct `InstallerIr` structs + `ProgrammaticLanguageSource` (ZERO `.nsi`, ZERO `.nlf`).
+fn build_rich_pure_rust_ir() -> InstallerIr {
+    let mut ir = InstallerIr::new("Acme Studio", "dist/AcmeStudioSetup.exe");
+    ir.config.caption = Some("Acme Studio 2.0 Setup".into());
+    ir.config.unicode = true;
+    ir.config.target_arch = TargetArch::X64;
+    ir.config.compression = CompressionMethod::Lzma;
+    ir.config.solid = true;
+    ir.config.compress_mode = CompressMode::Auto;
+    ir.config.compress_level = 9;
+    ir.config.dict_size_mb = 16;
+    ir.config.datablock_optimize = true;
+    ir.config.crc_check = CrcCheckMode::Force;
+    ir.config.silent_install = SilentInstallMode::Normal;
+    ir.config.auto_close = false;
+    ir.config.show_inst_details = ShowDetailsMode::Show;
+    ir.config.show_uninst_details = ShowDetailsMode::Hide;
+    ir.config.allow_root_dir = false;
+    ir.config.allow_skip_files = true;
+    ir.config.install_dir = Some("$PROGRAMFILES64\\Acme Studio".into());
+    ir.config.install_dir_reg_key = Some(InstallDirRegKey {
+        root: RegRoot::Hklm64,
+        subkey: "Software\\Acme\\Studio".into(),
+        value_name: "InstallDir".into(),
+    });
+    ir.config.bg_gradient = Some(rsis::ir::BgGradientSpec {
+        top_color: colorref_from_nsis_rgb(0x102040),
+        bottom_color: colorref_from_nsis_rgb(0x000000),
+        text_color: Some(colorref_rgb(255, 255, 255)),
+    });
+    ir.config.bg_font = Some(BgFont::default());
+    ir.config.install_colors = Some(InstallColorsSpec::Custom {
+        foreground: colorref_rgb(0, 255, 128),
+        background: colorref_rgb(16, 16, 24),
+    });
+    ir.config.license_bg = Some(LicenseBgColor::windows());
+    ir.config.inst_progress_flags = InstProgressFlags {
+        smooth: true,
+        colored: true,
+    };
+    ir.config.window_icon = true;
+    ir.config.xp_style = true;
+    ir.config.set_font = Some(rsis::ir::FontSpec {
+        face_name: "Segoe UI".into(),
+        size: 9,
+    });
+    ir.config.branding_text = Some("Acme Corp - Powered by RSIS".into());
+    ir.config.branding_text_trim = BrandingTrimMode::Right;
+    ir.config.space_texts = Some(SpaceTexts::Custom {
+        required: Some("Required: ".into()),
+        available: Some("Available: ".into()),
+    });
+    ir.config.uninstall_caption = Some("Uninstall Acme Studio 2.0".into());
+    ir.config.uninstall_text = Some(UninstallTextSpec {
+        text: "This will uninstall Acme Studio from your computer.".into(),
+        subtext: Some("Uninstalling from:".into()),
+    });
+    ir.config.subcaptions[0] = Some(": License Agreement".into());
+    ir.config.uninstall_subcaptions[0] = Some(": Confirm Removal".into());
 
-    // Customize manifest directly as well.
-    let mut manifest = rsis::ir::ManifestSpec {
+    ir.resources.branding_images.push(BrandingImageSpec {
+        position: BrandingPosition::Top,
+        size: 48,
+        padding: Some(4),
+        unit: LayoutUnit::Pixels,
+    });
+    ir.resources.ui_dialog_overrides.push(UiDialogOverride {
+        target: UiDialogTarget::All,
+        ui_file: PathBuf::from("ui/modern.exe"),
+    });
+    ir.resources.version_info = Some(
+        VersionInfoSpec::new("2.0.1.0")
+            .with_file_version("2.0.1.0")
+            .with_key_default("ProductName", "Acme Studio")
+            .with_key_default("FileDescription", "Acme Studio Installer")
+            .with_key_default("FileVersion", "2.0.1.0")
+            .with_key_default("LegalCopyright", "Copyright (c) 2026 Acme Corp"),
+    );
+    ir.resources.manifest = ManifestSpec {
         xp_style: true,
         execution_level: ExecutionLevel::Admin,
         dpi_aware: DpiAware::PerMonitor,
         dpi_awareness: Some("PerMonitorV2".into()),
         long_path_aware: LongPathAware::True,
         supported_os: SupportedOsSpec::Explicit(vec![SupportedOs::Win10]),
+        gdi_scaling: false,
         ..Default::default()
     };
-    manifest.gdi_scaling = false;
-    builder = builder.manifest(manifest);
 
     // Add German purely via ProgrammaticLanguageSource (ZERO .nlf files!).
     let german = ProgrammaticLanguageSource::from_english(1031)
@@ -578,198 +534,324 @@ fn build_rich_pure_rust_installer() -> InstallerIr {
         .string(NlfStringId::BtnNext, "&Weiter >")
         .string(NlfStringId::BtnInstall, "&Installieren")
         .string(NlfStringId::BtnCancel, "Abbrechen");
-    builder
-        .add_language_source(&german)
+    ir.languages
+        .upsert_source(&german)
         .expect("register German programmatically");
 
-    // Multi-language LangStrings and LicenseLangStrings (ZERO .nlf files!).
-    builder
-        .define_lang_string("WelcomeLog", 1033, "Starting Acme Studio installation...")
-        .define_lang_string("WelcomeLog", 1031, "Acme Studio Installation wird gestartet...")
-        .define_license_lang_string("AppLicense", 1033, "MIT License (English)\r\nCopyright 2026 Acme.")
-        .define_license_lang_string("AppLicense", 1031, "MIT-Lizenz (Deutsch)\r\nCopyright 2026 Acme.");
-    builder = builder.license_lang_string("AppLicense");
+    ir.languages
+        .define_lang_string("WelcomeLog", 1033, "Starting Acme Studio installation...");
+    ir.languages
+        .define_lang_string("WelcomeLog", 1031, "Acme Studio Installation wird gestartet...");
+    ir.languages.define_license_lang_string(
+        "AppLicense",
+        1033,
+        "MIT License (English)\r\nCopyright 2026 Acme.",
+    );
+    ir.languages.define_license_lang_string(
+        "AppLicense",
+        1031,
+        "MIT-Lizenz (Deutsch)\r\nCopyright 2026 Acme.",
+    );
+    ir.resources.license_data = Some(LicenseData::LangString("AppLicense".into()));
 
     // Declare user variables (indices start at INST_BASE_VARS_NUM = 32).
-    let idx_log = builder
-        .declare_global_var("InstallLogPath")
+    let idx_log = ir
+        .variables
+        .declare("InstallLogPath", VarScope::Global)
         .expect("declare global var");
-    let idx_custom = builder
-        .declare_section_var("ScratchDir")
+    let idx_custom = ir
+        .variables
+        .declare("ScratchDir", VarScope::Section)
         .expect("declare section var");
     assert_eq!(idx_log, INST_BASE_VARS_NUM);
     assert_eq!(idx_custom, INST_BASE_VARS_NUM + 1);
 
     // Register in-memory datablock assets (ZERO external files needed!).
-    let exe_asset = builder.add_asset_bytes(b"MZ\x90\x00FAKE_ACME_EXE_PAYLOAD".to_vec());
-    let docs_asset = builder.add_asset_bytes(b"# Acme Studio User Guide\r\nWelcome!".to_vec());
-    let plugin_asset = builder.add_asset_bytes_reserved(b"MZ\x90\x00FAKE_PLUGIN_DLL".to_vec());
-    let reg_bin_asset = builder.add_asset_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let exe_asset = ir.add_asset(DatablockAsset::from_bytes(
+        b"MZ\x90\x00FAKE_ACME_EXE_PAYLOAD".to_vec(),
+    ));
+    let docs_asset = ir.add_asset(DatablockAsset::from_bytes(
+        b"# Acme Studio User Guide\r\nWelcome!".to_vec(),
+    ));
+    let reserved_asset = ir.add_asset(
+        DatablockAsset::from_bytes(b"RESERVED_BANNER_DATA".to_vec()).with_reserve(true),
+    );
+    let reg_bin_asset = ir.add_asset(DatablockAsset::from_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
 
-    builder.add_plugin(PluginSpec {
-        name: "AcmeHelper".into(),
+    ir.plugins.push(PluginSpec {
+        name: "nsDialogs".into(),
         dll_path: None,
         target_arch: Some(TargetArch::X64),
         unicode: Some(true),
-        datablock_asset: Some(plugin_asset),
-        functions: vec!["CheckEnv".into()],
+        datablock_asset: Some(reserved_asset),
+        functions: vec!["Create".into()],
     });
 
     // Configure installer program.
-    builder.install(|p| {
-        let banner_color = p.add_ctl_colors(CtlColorsIr::solid(
-            colorref_rgb(255, 255, 255),
-            colorref_rgb(24, 64, 128),
-        ));
+    let banner_color = ir.install.ctl_colors.len();
+    ir.install.ctl_colors.push(CtlColorsIr::solid(
+        colorref_rgb(255, 255, 255),
+        colorref_rgb(24, 64, 128),
+    ));
+    ir.install.inst_types.push("Full".into());
+    ir.install.inst_types.push("Minimal".into());
+    ir.install.custom_inst_type_text = Some("Custom Setup".into());
 
-        p.inst_type("Full")
-            .inst_type("Minimal")
-            .custom_inst_type_text("Custom Setup")
-            .page(
-                PageBuilder::license()
-                    .checkbox_accept("I accept the terms of the License Agreement")
-                    .pre_func("LicensePre"),
-            )
-            .page(PageBuilder::components())
-            .page(
-                PageBuilder::directory()
-                    .dir_var(VarRef::instdir())
-                    .dir_verify(DirVerifyMode::Auto),
-            )
-            .page(PageBuilder::inst_files())
-            .callback(CallbackKind::OnInit, |c| {
-                c.str_cpy(VarRef::user("InstallLogPath"), "$TEMP\\acme_install.log")
-                    .set_reg_view(RegView::View64)
-                    .set_shell_var_context(ShellVarContext::All)
-                    .get_win_ver(VarRef::r0(), WinVerField::Major)
-                    .int_cmp(
-                        VarRef::r0(),
-                        "10",
-                        JumpTarget::label("win_ok"),
-                        JumpTarget::label("win_old"),
-                        JumpTarget::label("win_ok"),
-                    )
-                    .label("win_old")
-                    .detail_print("Running on older Windows version")
-                    .label("win_ok")
-                    .ret();
-            })
-            .callback(CallbackKind::OnGuiInit, |c| {
-                c.get_dlg_item(VarRef::r1(), "$HWNDPARENT", "1028")
-                    .set_ctl_colors("$R1", banner_color)
-                    .ret();
-            })
-            .function("LicensePre", |c| {
-                c.detail_print("$(WelcomeLog)").ret();
-            })
-            .function("VerifyInstallDir", |c| {
-                c.if_file_exists(
-                    "$INSTDIR\\AcmeStudio.exe",
-                    JumpTarget::label("already_present"),
-                    JumpTarget::label("fresh"),
-                )
-                .label("already_present")
-                .detail_print("Upgrading existing installation...")
-                .goto_label("done")
-                .label("fresh")
-                .detail_print("Performing fresh installation...")
-                .label("done")
-                .ret();
-            })
-            .section_group("Acme Suite", true, |g| {
-                g.section("Core Application", |s| {
-                    s.id("SEC_CORE")
-                        .read_only()
-                        .bold()
-                        .inst_types(&[0, 1])
-                        .extra_size_kb(64)
-                        .body(|c| {
-                            c.call_fn("VerifyInstallDir")
-                                .set_details_print(DetailsPrintMode::Both)
-                                .set_out_path("$INSTDIR")
-                                .extract_file("AcmeStudio.exe", exe_asset, OverwriteMode::On)
-                                .write_reg_str(
-                                    RegRoot::Hklm64,
-                                    "Software\\Acme\\Studio",
-                                    "InstallDir",
-                                    "$INSTDIR",
-                                )
-                                .write_reg_dword(
-                                    RegRoot::Hklm64,
-                                    "Software\\Acme\\Studio",
-                                    "VersionMajor",
-                                    "2",
-                                )
-                                .write_reg_bin(
-                                    RegRoot::Hklm64,
-                                    "Software\\Acme\\Studio",
-                                    "Signature",
-                                    RegBinaryData::Asset(reg_bin_asset),
-                                )
-                                .create_shortcut_full(
-                                    "$SMPROGRAMS\\Acme Studio.lnk",
-                                    "$INSTDIR\\AcmeStudio.exe",
-                                    Some("--launch".into()),
-                                    Some("$INSTDIR\\AcmeStudio.exe".into()),
-                                    0,
-                                    Some(ShowWindowCmd::ShowNormal),
-                                    0,
-                                    Some("Acme Studio 2.0".into()),
-                                    false,
-                                )
-                                .section_set(
-                                    SectionRef::named("SEC_DOCS"),
-                                    SectionSetMode::GetFlags(VarRef::r2()),
-                                )
-                                .write_uninstaller("$INSTDIR\\Uninstall.exe");
-                        });
-                })
-                .section("Documentation", |s| {
-                    s.id("SEC_DOCS").optional().inst_types(&[0]).body(|c| {
-                        c.str_cpy(VarRef::user("ScratchDir"), "$INSTDIR\\docs")
-                            .set_out_path("$ScratchDir")
-                            .extract_file("README.md", docs_asset, OverwriteMode::IfNewer);
-                    });
-                });
-            });
+    let mut lic_page = PageIr::new(PageKind::License);
+    lic_page.license_force_selection = Some(LicenseForceSelection::Checkbox {
+        accept_text: Some("I accept the terms of the License Agreement".into()),
     });
+    lic_page.pre_func = Some(FunctionRef::new("LicensePre"));
+    ir.install.pages.push(lic_page);
+    ir.install.pages.push(PageIr::new(PageKind::Components));
+    let mut dir_page = PageIr::new(PageKind::Directory);
+    dir_page.dir_verify_var = Some(VarRef::instdir());
+    dir_page.dir_verify_mode = Some(DirVerifyMode::Auto);
+    ir.install.pages.push(dir_page);
+    ir.install.pages.push(PageIr::new(PageKind::InstFiles));
+
+    let mut on_init = FunctionIr::new(".onInit");
+    on_init.body = vec![
+        IrStmt::Instruction(IrInstruction::AssignVar {
+            target: VarRef::user("InstallLogPath"),
+            value: "$TEMP\\acme_install.log".into(),
+            max_len: None,
+            start_offset: None,
+            unsafe_write: false,
+        }),
+        IrStmt::Instruction(IrInstruction::set_reg_view(RegView::View64)),
+        IrStmt::Instruction(IrInstruction::set_shell_var_context(ShellVarContext::All)),
+        IrStmt::Instruction(IrInstruction::GetOsInfo {
+            output: VarRef::r0(),
+            op: GetOsInfoOp::WinVer(WinVerField::Major),
+        }),
+        IrStmt::Instruction(IrInstruction::IntCmp {
+            lhs: "$R0".into(),
+            rhs: "10".into(),
+            if_equal: JumpTarget::label("win_ok"),
+            if_less: JumpTarget::label("win_old"),
+            if_greater: JumpTarget::label("win_ok"),
+            unsigned: false,
+            width: IntWidth::Bits32,
+        }),
+        IrStmt::Label("win_old".into()),
+        IrStmt::Instruction(IrInstruction::DetailPrint {
+            text: "Running on older Windows version".into(),
+            update_flag: None,
+        }),
+        IrStmt::Label("win_ok".into()),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.functions.insert(".onInit".into(), on_init);
+
+    let mut on_gui_init = FunctionIr::new(".onGUIInit");
+    on_gui_init.body = vec![
+        IrStmt::Instruction(IrInstruction::GetDlgItem {
+            output: VarRef::r1(),
+            dialog: "$HWNDPARENT".into(),
+            item_id: "1028".into(),
+        }),
+        IrStmt::Instruction(IrInstruction::SetCtlColors {
+            hwnd: "$R1".into(),
+            colors_index: banner_color,
+        }),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.functions.insert(".onGUIInit".into(), on_gui_init);
+
+    let mut lic_pre = FunctionIr::new("LicensePre");
+    lic_pre.body = vec![
+        IrStmt::Instruction(IrInstruction::DetailPrint {
+            text: "$(WelcomeLog)".into(),
+            update_flag: None,
+        }),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.functions.insert("LicensePre".into(), lic_pre);
+
+    let mut verify_fn = FunctionIr::new("VerifyInstallDir");
+    verify_fn.body = vec![
+        IrStmt::Instruction(IrInstruction::IfFileExists {
+            path: "$INSTDIR\\AcmeStudio.exe".into(),
+            if_exists: JumpTarget::label("already_present"),
+            if_not_exists: JumpTarget::label("fresh"),
+        }),
+        IrStmt::Label("already_present".into()),
+        IrStmt::Instruction(IrInstruction::DetailPrint {
+            text: "Upgrading existing installation...".into(),
+            update_flag: None,
+        }),
+        IrStmt::Instruction(IrInstruction::Goto {
+            target: JumpTarget::label("done"),
+        }),
+        IrStmt::Label("fresh".into()),
+        IrStmt::Instruction(IrInstruction::DetailPrint {
+            text: "Performing fresh installation...".into(),
+            update_flag: None,
+        }),
+        IrStmt::Label("done".into()),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install
+        .functions
+        .insert("VerifyInstallDir".into(), verify_fn);
+
+    ir.install
+        .sections
+        .push(SectionIr::group_start("Acme Suite", true));
+
+    let mut core_sec = SectionIr::read_only("Core Application");
+    core_sec.id = Some("SEC_CORE".into());
+    core_sec.flags |= SF_BOLD;
+    core_sec.inst_types_mask = 0b11;
+    core_sec.extra_size_kb = 64;
+    core_sec.body = vec![
+        IrStmt::Instruction(IrInstruction::Call {
+            target: CallTarget::Function(FunctionRef::new("VerifyInstallDir")),
+        }),
+        IrStmt::Instruction(IrInstruction::set_details_print(DetailsPrintMode::Both)),
+        IrStmt::Instruction(IrInstruction::set_out_path("$INSTDIR")),
+        IrStmt::Instruction(IrInstruction::ExtractFile {
+            output_name: "AcmeStudio.exe".into(),
+            asset: exe_asset,
+            overwrite: OverwriteMode::On,
+            allow_skip_files: true,
+            timestamp: None,
+            add_size: true,
+        }),
+        IrStmt::Instruction(IrInstruction::WriteReg {
+            root: RegRoot::Hklm64,
+            subkey: "Software\\Acme\\Studio".into(),
+            value_name: "InstallDir".into(),
+            value: RegWriteValue::Str("$INSTDIR".into()),
+        }),
+        IrStmt::Instruction(IrInstruction::WriteReg {
+            root: RegRoot::Hklm64,
+            subkey: "Software\\Acme\\Studio".into(),
+            value_name: "VersionMajor".into(),
+            value: RegWriteValue::Dword("2".into()),
+        }),
+        IrStmt::Instruction(IrInstruction::WriteReg {
+            root: RegRoot::Hklm64,
+            subkey: "Software\\Acme\\Studio".into(),
+            value_name: "Signature".into(),
+            value: RegWriteValue::Binary(RegBinaryData::Asset(reg_bin_asset)),
+        }),
+        IrStmt::Instruction(IrInstruction::CreateShortcut {
+            link_path: "$SMPROGRAMS\\Acme Studio.lnk".into(),
+            target_path: "$INSTDIR\\AcmeStudio.exe".into(),
+            parameters: Some("--launch".into()),
+            icon_file: Some("$INSTDIR\\AcmeStudio.exe".into()),
+            icon_index: 0,
+            show_cmd: Some(ShowWindowCmd::ShowNormal),
+            hotkey: 0,
+            description: Some("Acme Studio 2.0".into()),
+            no_working_dir: false,
+        }),
+        IrStmt::Instruction(IrInstruction::SectionSet {
+            section: SectionRef::named("SEC_DOCS"),
+            mode: SectionSetMode::GetFlags(VarRef::r2()),
+        }),
+        IrStmt::Instruction(IrInstruction::WriteUninstaller {
+            path: "$INSTDIR\\Uninstall.exe".into(),
+        }),
+    ];
+    ir.install.sections.push(core_sec);
+
+    let mut docs_sec = SectionIr::optional("Documentation");
+    docs_sec.id = Some("SEC_DOCS".into());
+    docs_sec.inst_types_mask = 0b01;
+    docs_sec.body = vec![
+        IrStmt::Instruction(IrInstruction::AssignVar {
+            target: VarRef::user("ScratchDir"),
+            value: "$INSTDIR\\docs".into(),
+            max_len: None,
+            start_offset: None,
+            unsafe_write: false,
+        }),
+        IrStmt::Instruction(IrInstruction::set_out_path("$ScratchDir")),
+        IrStmt::Instruction(IrInstruction::ExtractFile {
+            output_name: "README.md".into(),
+            asset: docs_asset,
+            overwrite: OverwriteMode::IfNewer,
+            allow_skip_files: true,
+            timestamp: None,
+            add_size: true,
+        }),
+    ];
+    ir.install.sections.push(docs_sec);
+    ir.install.sections.push(SectionIr::group_end());
 
     // Configure uninstaller program.
-    builder.uninstall(|p| {
-        p.page(PageBuilder::uninst_confirm())
-            .page(PageBuilder::inst_files())
-            .callback(CallbackKind::OnInit, |c| {
-                c.message_box(
-                    MessageBoxFlags::MB_YESNO | MessageBoxFlags::MB_ICONQUESTION,
-                    "Remove Acme Studio?",
-                    Some((MessageBoxReturn::IdYes, JumpTarget::label("proceed"))),
-                    None,
-                )
-                .abort(Some("Uninstall cancelled by user."))
-                .label("proceed")
-                .ret();
-            })
-            .section("Uninstall", |s| {
-                s.id("UNSEC_MAIN").body(|c| {
-                    c.delete_file("$SMPROGRAMS\\Acme Studio.lnk", false)
-                        .delete_file("$INSTDIR\\AcmeStudio.exe", false)
-                        .delete_file("$INSTDIR\\docs\\README.md", false)
-                        .rm_dir("$INSTDIR\\docs", false, false)
-                        .delete_file("$INSTDIR\\Uninstall.exe", false)
-                        .rm_dir("$INSTDIR", false, false)
-                        .delete_reg_key(RegRoot::Hklm64, "Software\\Acme\\Studio", false, false);
-                });
-            });
-    });
+    let mut uninst = ProgramIr::new();
+    uninst.pages.push(PageIr::new(PageKind::UninstConfirm));
+    uninst.pages.push(PageIr::new(PageKind::InstFiles));
+    let mut un_init = FunctionIr::new("un.onInit");
+    un_init.body = vec![
+        IrStmt::Instruction(IrInstruction::MessageBox {
+            flags: MessageBoxFlags::MB_YESNO | MessageBoxFlags::MB_ICONQUESTION,
+            text: "Remove Acme Studio?".into(),
+            silent_default: None,
+            on_return1: Some((MessageBoxReturn::IdYes, JumpTarget::label("proceed"))),
+            on_return2: None,
+        }),
+        IrStmt::Instruction(IrInstruction::Abort {
+            message: Some("Uninstall cancelled by user.".into()),
+        }),
+        IrStmt::Label("proceed".into()),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    uninst.functions.insert("un.onInit".into(), un_init);
 
-    builder
-        .build_validated()
-        .expect("pure-Rust installer IR should validate cleanly")
+    let mut un_sec = SectionIr::new("Uninstall");
+    un_sec.id = Some("UNSEC_MAIN".into());
+    un_sec.body = vec![
+        IrStmt::Instruction(IrInstruction::DeleteFile {
+            path: "$SMPROGRAMS\\Acme Studio.lnk".into(),
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::DeleteFile {
+            path: "$INSTDIR\\AcmeStudio.exe".into(),
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::DeleteFile {
+            path: "$INSTDIR\\docs\\README.md".into(),
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::RmDir {
+            path: "$INSTDIR\\docs".into(),
+            recursive: false,
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::DeleteFile {
+            path: "$INSTDIR\\Uninstall.exe".into(),
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::RmDir {
+            path: "$INSTDIR".into(),
+            recursive: false,
+            reboot_ok: false,
+        }),
+        IrStmt::Instruction(IrInstruction::DelReg {
+            root: RegRoot::Hklm64,
+            subkey: "Software\\Acme\\Studio".into(),
+            action: DelRegAction::Key {
+                only_if_no_subkeys: false,
+                only_if_no_values: false,
+            },
+        }),
+    ];
+    uninst.sections.push(un_sec);
+    ir.uninstall = Some(uninst);
+
+    ir.validate()
+        .expect("pure-Rust installer IR should validate cleanly");
+    ir
 }
 
 #[test]
-fn pure_rust_builder_installer_and_uninstaller() {
-    let ir = build_rich_pure_rust_installer();
+fn pure_rust_ir_installer_uninstaller_and_build_unit_lowering() {
+    let ir = build_rich_pure_rust_ir();
 
     // Config & header flag checks
     assert_eq!(ir.config.name, "Acme Studio");
@@ -810,9 +892,15 @@ fn pure_rust_builder_installer_and_uninstaller() {
     assert_eq!(ir.install.sections.len(), 4); // GroupStart, Core, Docs, GroupEnd
     assert!(ir.install.sections[0].is_group_start());
     assert!(ir.install.sections[3].is_group_end());
-    assert_eq!(ir.install.sections[1].flags & (SF_SELECTED | SF_RO), SF_SELECTED | SF_RO);
+    assert_eq!(
+        ir.install.sections[1].flags & (SF_SELECTED | SF_RO),
+        SF_SELECTED | SF_RO
+    );
     assert!(ir.install.get_callback(CallbackKind::OnInit, false).is_some());
-    assert!(ir.install.get_callback(CallbackKind::OnGuiInit, false).is_some());
+    assert!(ir
+        .install
+        .get_callback(CallbackKind::OnGuiInit, false)
+        .is_some());
 
     // Uninstall program layout
     let uninst = ir.uninstall.as_ref().expect("uninstaller present");
@@ -848,55 +936,46 @@ fn pure_rust_builder_installer_and_uninstaller() {
         vi_builder.find_key(1033, "ProductName"),
         Some("Acme Studio")
     );
-}
 
-#[test]
-fn ir_json_frontend_roundtrip_memory_and_disk() {
-    let original = build_rich_pure_rust_installer();
-    let frontend = IrJsonFrontend::new();
+    // Lossless JSON serde roundtrip of entire InstallerIr
+    let json = serde_json::to_string_pretty(&ir).expect("serialize InstallerIr");
+    let decoded: InstallerIr = serde_json::from_str(&json).expect("deserialize InstallerIr");
+    assert_eq!(decoded, ir);
 
-    assert_eq!(frontend.kind(), FrontendKind::IrJson);
+    // Lower InstallerIr -> BuildUnit -> RsisManifest + VmModule cleanly.
+    // Lowering appends a trailing `PageKind::Completed` page after `InstFiles`.
+    let unit = lower_nsi_ir(&ir).expect("lower_nsi_ir should succeed");
+    assert_eq!(unit.config.name, "Acme Studio");
+    assert_eq!(unit.install_manifest.pages.len(), 5);
     assert_eq!(
-        FrontendKind::from_path(&PathBuf::from("installer.ir.json")),
-        Some(FrontendKind::IrJson)
+        unit.install_manifest.pages.last().map(|p| p.kind),
+        Some(PageKind::Completed)
     );
+    assert_eq!(unit.install_manifest.sections.len(), 4);
+    assert_eq!(unit.install_manifest.languages.len(), 2);
+    assert!(!unit.install_manifest.vm.functions.is_empty());
+    let uninst_manifest = unit
+        .uninstall_manifest
+        .as_ref()
+        .expect("lowered uninstaller manifest");
+    assert_eq!(uninst_manifest.pages.len(), 3);
+    assert_eq!(
+        uninst_manifest.pages.last().map(|p| p.kind),
+        Some(PageKind::Completed)
+    );
+    assert!(!uninst_manifest.vm.functions.is_empty());
+
+    // FrontendKind only recognizes .nsi at the IR layer
     assert_eq!(
         FrontendKind::from_path(&PathBuf::from("installer.nsi")),
         Some(FrontendKind::Nsi)
     );
-
-    // In-memory JSON roundtrip (including UTF-8 BOM stripping)
-    let json = IrJsonFrontend::to_json_pretty(&original).expect("serialize IR to pretty JSON");
-    let with_bom = format!("\u{FEFF}{json}");
-    let loaded_mem = frontend
-        .load_str(&with_bom, "mem.ir.json", &FrontendOptions::default())
-        .expect("load IR from JSON string");
-    assert_eq!(loaded_mem, original);
-
-    // Disk save + load via tempfile
-    let tmp = tempfile::tempdir().expect("create temp dir");
-    let ir_path = tmp.path().join("acme.ir.json");
-    frontend.save(&original, &ir_path).expect("save IR to disk");
-
-    let input = FrontendInput::file(&ir_path);
-    assert_eq!(input.kind(), Some(FrontendKind::IrJson));
-
-    let loaded_disk = frontend
-        .load_default(&ir_path)
-        .expect("load IR from disk");
-    let mut expected_disk = original.clone();
-    expected_disk.resources.ui_dialog_overrides[0].ui_file = tmp.path().join("ui/modern.exe");
-    assert_eq!(loaded_disk, expected_disk);
-
-    // Test out_file_override option
-    let opts = FrontendOptions {
-        out_file_override: Some(PathBuf::from("custom_out.exe")),
-        ..Default::default()
-    };
-    let overridden = frontend
-        .load(&ir_path, &opts)
-        .expect("load with out_file_override");
-    assert_eq!(overridden.config.out_file, PathBuf::from("custom_out.exe"));
+    assert_eq!(
+        FrontendKind::from_path(&PathBuf::from("installer.json")),
+        None
+    );
+    let prog_input = FrontendInput::programmatic(ir);
+    assert_eq!(prog_input.kind(), Some(FrontendKind::Programmatic));
 }
 
 #[test]
@@ -983,9 +1062,9 @@ fn validation_catches_invalid_ir_errors() {
 
     // 8. Undefined page callback function
     let mut ir = InstallerIr::new("Test", "out.exe");
-    ir.install
-        .pages
-        .push(PageBuilder::license().pre_func("NoSuchFn").build());
+    let mut bad_page = PageIr::new(PageKind::License);
+    bad_page.pre_func = Some(FunctionRef::new("NoSuchFn"));
+    ir.install.pages.push(bad_page);
     assert!(matches!(
         ir.validate(),
         Err(IrError::InvalidFunction { ref function, .. }) if function == "NoSuchFn"
@@ -1036,52 +1115,7 @@ fn validation_catches_invalid_ir_errors() {
         Err(IrError::InvalidSection { ref section, .. }) if section == "NO_SUCH_SEC"
     ));
 
-    // 12. Unicode-only opcode in ANSI installer
-    let mut ir = InstallerIr::new("Test", "out.exe");
-    ir.config.unicode = false;
-    let mut sec = SectionIr::new("Main");
-    sec.body
-        .push(IrStmt::Instruction(IrInstruction::FileWriteUtf16Le {
-            handle: VarRef::r0(),
-            data: "hi".into(),
-            write_word: false,
-            write_bom: false,
-        }));
-    ir.install.sections.push(sec);
-    assert!(matches!(
-        ir.validate(),
-        Err(IrError::UnicodeOnlyOpcodeInAnsi {
-            opcode: "EW_FPUTWS",
-            ..
-        })
-    ));
-
-    // 13. 64-bit Int64Fmt on x86 target
-    let mut ir = InstallerIr::new("Test", "out.exe");
-    ir.config.target_arch = TargetArch::X86;
-    let mut sec = SectionIr::new("Main");
-    sec.body.push(IrStmt::Instruction(IrInstruction::IntFmt {
-        output: VarRef::r0(),
-        format: "%I64d".into(),
-        input: "123".into(),
-        mode: IntFmtMode::Int64,
-    }));
-    ir.install.sections.push(sec);
-    assert!(matches!(
-        ir.validate(),
-        Err(IrError::Require64BitTarget { .. })
-    ));
-
-    // 14. ANSI on X64 target
-    let mut ir = InstallerIr::new("Test", "out.exe");
-    ir.config.target_arch = TargetArch::X64;
-    ir.config.unicode = false;
-    assert!(matches!(
-        ir.validate(),
-        Err(IrError::AnsiNotSupportedOnArch)
-    ));
-
-    // 15. WriteUninstaller without uninstall program
+    // 12. WriteUninstaller without uninstall program
     let mut ir = InstallerIr::new("Test", "out.exe");
     let mut sec = SectionIr::new("Main");
     sec.body
@@ -1094,9 +1128,9 @@ fn validation_catches_invalid_ir_errors() {
         Err(IrError::MissingUninstallerProgram { .. })
     ));
 
-    // 16. WriteUninstaller inside uninstaller program
+    // 13. WriteUninstaller inside uninstaller program
     let mut ir = InstallerIr::new("Test", "out.exe");
-    let mut uninst = rsis::ir::ProgramIr::new();
+    let mut uninst = ProgramIr::new();
     let mut usec = SectionIr::new("Uninstall");
     usec.body
         .push(IrStmt::Instruction(IrInstruction::WriteUninstaller {
@@ -1109,7 +1143,7 @@ fn validation_catches_invalid_ir_errors() {
         Err(IrError::WriteUninstallerInUninstaller { .. })
     ));
 
-    // 17. Shortcut icon index overflow (> CS_II_MAX = 4095)
+    // 14. Shortcut icon index overflow (> CS_II_MAX = 4095)
     let mut ir = InstallerIr::new("Test", "out.exe");
     let mut sec = SectionIr::new("Main");
     sec.body
@@ -1130,7 +1164,7 @@ fn validation_catches_invalid_ir_errors() {
         Err(IrError::InvalidShortcutIconIndex { .. })
     ));
 
-    // 18. Undefined LicenseLangString
+    // 15. Undefined LicenseLangString
     let mut ir = InstallerIr::new("Test", "out.exe");
     ir.resources.license_data = Some(LicenseData::LangString("MissingLicense".into()));
     assert!(matches!(
@@ -1138,7 +1172,28 @@ fn validation_catches_invalid_ir_errors() {
         Err(IrError::InvalidLicenseLangString { ref name }) if name == "MissingLicense"
     ));
 
-    // 19. Empty out_file + multiple errors via validate_all()
+    // 16. Codec-specific compression level bounds (Zstd 0..=22, LZMA 0..=9)
+    let mut zstd_ir = InstallerIr::new("Zstd", "out.exe");
+    zstd_ir.config.compression = CompressionMethod::Zstd;
+    zstd_ir.config.compress_level = 22;
+    assert!(zstd_ir.validate().is_ok());
+    zstd_ir.config.compress_level = 23;
+    assert!(matches!(
+        zstd_ir.validate(),
+        Err(IrError::InvalidCompressionLevel(23))
+    ));
+
+    let mut lzma_ir = InstallerIr::new("Lzma", "out.exe");
+    lzma_ir.config.compression = CompressionMethod::Lzma;
+    lzma_ir.config.compress_level = 9;
+    assert!(lzma_ir.validate().is_ok());
+    lzma_ir.config.compress_level = 10;
+    assert!(matches!(
+        lzma_ir.validate(),
+        Err(IrError::InvalidCompressionLevel(10))
+    ));
+
+    // 17. Empty out_file + multiple errors via validate_all()
     let mut ir = InstallerIr::new("Test", "");
     ir.config.compress_level = 99;
     let all_errs = ir.validate_all();
@@ -1150,7 +1205,7 @@ fn validation_catches_invalid_ir_errors() {
 
 #[test]
 fn builtin_variables_and_global_labels_validation() {
-    // Verify all 32 BuiltinVars match rsis::format indices 0..32
+    // Verify all 32 BuiltinVars match indices 0..32
     assert_eq!(BuiltinVar::ALL.len(), INST_BASE_VARS_NUM as usize);
     for (idx, var) in BuiltinVar::ALL.iter().enumerate() {
         assert_eq!(var.index(), idx as u16);
@@ -1163,46 +1218,56 @@ fn builtin_variables_and_global_labels_validation() {
     }
 
     // Verify user variable collision with built-in is rejected
-    let mut builder = InstallerIrBuilder::new("Test", "out.exe");
+    let mut ir = InstallerIr::new("Test", "out.exe");
     assert!(matches!(
-        builder.declare_var("INSTDIR", VarScope::Global),
+        ir.variables.declare("INSTDIR", VarScope::Global),
         Err(IrError::InvalidVariableDecl { .. })
     ));
 
     // Verify cross-function global label (starting with `.`) validates cleanly!
-    builder.install(|p| {
-        p.section("Main", |s| {
-            s.body(|c| {
-                c.goto_label(".shared_exit").ret();
-            });
-        })
-        .function("Cleanup", |c| {
-            c.label(".shared_exit")
-                .detail_print("Reached global label")
-                .ret();
-        });
-    });
-    let ir = builder
-        .build_validated()
+    let mut main_sec = SectionIr::new("Main");
+    main_sec.body = vec![
+        IrStmt::Instruction(IrInstruction::Goto {
+            target: JumpTarget::label(".shared_exit"),
+        }),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.sections.push(main_sec);
+
+    let mut cleanup = FunctionIr::new("Cleanup");
+    cleanup.body = vec![
+        IrStmt::Label(".shared_exit".into()),
+        IrStmt::Instruction(IrInstruction::DetailPrint {
+            text: "Reached global label".into(),
+            update_flag: None,
+        }),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.functions.insert("Cleanup".into(), cleanup);
+
+    ir.validate()
         .expect("global label jump across section/function should validate");
     assert_eq!(ir.install.sections.len(), 1);
 }
 
 #[test]
-fn helper_encodings_match_nsis_semantics() {
+fn helper_encodings_match_expected_semantics() {
     // RegRoot raw encodings
-    assert_eq!(RegRoot::Hkcr.to_nsis_raw(), 0x8000_0000);
-    assert_eq!(RegRoot::Hkcu.to_nsis_raw(), 0x8000_0001);
-    assert_eq!(RegRoot::Hklm.to_nsis_raw(), 0x8000_0002);
-    assert_eq!(RegRoot::Hklm32.to_nsis_raw(), 0xC000_0002);
-    assert_eq!(RegRoot::Hklm64.to_nsis_raw(), 0xA000_0002);
-    assert_eq!(RegRoot::ShCtx.to_nsis_raw(), 0x0000_0000);
-    assert_eq!(RegRoot::parse_nsis("HKEY_LOCAL_MACHINE"), Some(RegRoot::Hklm));
+    assert_eq!(RegRoot::Hkcr.to_raw_with_view(), 0x8000_0000);
+    assert_eq!(RegRoot::Hkcu.to_raw_with_view(), 0x8000_0001);
+    assert_eq!(RegRoot::Hklm.to_raw_with_view(), 0x8000_0002);
+    assert_eq!(RegRoot::Hklm32.to_raw_with_view(), 0xC000_0002);
+    assert_eq!(RegRoot::Hklm64.to_raw_with_view(), 0xA000_0002);
+    assert_eq!(RegRoot::ShCtx.to_raw_with_view(), 0x0000_0000);
+    assert_eq!(
+        RegRoot::parse_nsis("HKEY_LOCAL_MACHINE"),
+        Some(RegRoot::Hklm)
+    );
     assert_eq!(RegRoot::parse_nsis("SHCTX64"), Some(RegRoot::ShCtx64));
 
     // FlagValue & ExecFlagId convenience constructors
     let set_rv = IrInstruction::set_reg_view(RegView::View64);
-    assert_eq!(set_rv.opcode(), Opcode::SetFlag);
+    assert_eq!(set_rv.name(), "SetFlag");
     assert_eq!(
         set_rv,
         IrInstruction::SetFlag {
@@ -1220,7 +1285,7 @@ fn helper_encodings_match_nsis_semantics() {
 }
 
 #[test]
-fn config_and_section_semantic_fixes() {
+fn config_and_section_semantic_invariants() {
     // 1. compress_options(): solid == true preserves codec even when compress_mode == Off
     let mut cfg = InstallerConfig {
         compression: CompressionMethod::Lzma,
@@ -1264,26 +1329,13 @@ fn config_and_section_semantic_fixes() {
     assert_eq!(hidden.name, "");
     assert_eq!(hidden.flags, SF_SELECTED);
     assert_eq!(hidden.inst_types_mask, u32::MAX);
-
-    // ProgramBuilder::hidden_section() matches SectionIr::hidden()
-    let mut b = InstallerIrBuilder::new("HiddenTest", "out.exe");
-    b.install(|p| {
-        p.hidden_section(|s| {
-            s.body(|c| {
-                c.nop();
-            });
-        });
-    });
-    let ir = b.build_validated().expect("hidden section validates");
-    assert_eq!(ir.install.sections[0].inst_types_mask, u32::MAX);
-    assert_eq!(ir.install.sections[0].flags, SF_SELECTED);
 }
 
 #[test]
 fn ir_expressiveness_additions_and_serde_defaults() {
     // 1. ExtractFile::add_size defaults to true when omitted and roundtrips false
     let extract_no_size = IrInstruction::ExtractFile {
-        output_name: "$PLUGINSDIR\\System.dll".into(),
+        output_name: "$TEMP\\helper.dat".into(),
         asset: DatablockRef(0),
         overwrite: OverwriteMode::On,
         allow_skip_files: false,
@@ -1340,23 +1392,28 @@ fn ir_expressiveness_additions_and_serde_defaults() {
     ));
 
     // 3. CallTarget::Relative(i32) validates cleanly and roundtrips
-    let mut b = InstallerIrBuilder::new("RelCall", "out.exe");
-    b.install(|p| {
-        p.section("Main", |s| {
-            s.body(|c| {
-                c.call_relative(2).nop().call_relative(-1).ret();
-            });
-        });
-    });
-    let ir = b.build_validated().expect("relative calls validate");
+    let mut ir = InstallerIr::new("RelCall", "out.exe");
+    let mut sec = SectionIr::new("Main");
+    sec.body = vec![
+        IrStmt::Instruction(IrInstruction::Call {
+            target: CallTarget::relative(2),
+        }),
+        IrStmt::Instruction(IrInstruction::Nop),
+        IrStmt::Instruction(IrInstruction::Call {
+            target: CallTarget::relative(-1),
+        }),
+        IrStmt::Instruction(IrInstruction::Ret),
+    ];
+    ir.install.sections.push(sec);
+    ir.validate().expect("relative calls validate");
     assert_eq!(
         ir.install.sections[0].body[0],
         IrStmt::Instruction(IrInstruction::Call {
             target: CallTarget::Relative(2),
         })
     );
-    let json = IrJsonFrontend::to_json_pretty(&ir).unwrap();
-    let reloaded = IrJsonFrontend::from_json(&json).unwrap();
+    let json = serde_json::to_string_pretty(&ir).unwrap();
+    let reloaded: InstallerIr = serde_json::from_str(&json).unwrap();
     assert_eq!(reloaded, ir);
 
     // 4. LayoutUnit + BrandingImageSpec::unit
@@ -1410,127 +1467,6 @@ fn ir_expressiveness_additions_and_serde_defaults() {
 }
 
 #[test]
-fn ir_json_frontend_resolves_relative_paths_and_arch_override() {
-    let tmp = tempfile::tempdir().expect("temp dir");
-    let project_dir = tmp.path().join("project");
-    let override_base = tmp.path().join("custom_base");
-    let abs_dir = tmp.path().join("absolute_assets");
-    std::fs::create_dir_all(&project_dir).unwrap();
-    let abs_icon = abs_dir.join("abs.ico");
-
-    let mut b = InstallerIrBuilder::new("PathResolve", "dist/out.exe")
-        .unicode(false)
-        .target_arch(TargetArch::X86)
-        .icon("assets/app.ico")
-        .uninstall_icon(&abs_icon)
-        .check_bitmap("assets/checks.bmp")
-        .ui_file("ui/default.exe")
-        .change_ui(UiDialogTarget::DialogId(105), "ui/inst.exe")
-        .license_file("docs/LICENSE.txt")
-        .extra_icon(200, "assets/extra.ico", None)
-        .resource_patch(ResourcePatch::Add {
-            res_type: ResourcePatchId::Id(10),
-            res_name: ResourcePatchId::Name("DATA".into()),
-            lang_id: 1033,
-            data: ResourcePatchData::File(PathBuf::from("res/blob.bin")),
-            mode: AddResourceMode::FailIfExists,
-        });
-    let rel_asset = b.add_asset_path("payload/app.exe");
-    let abs_asset_path = abs_dir.join("shared.dll");
-    let _abs_asset = b.add_asset_path(&abs_asset_path);
-    b.add_plugin(PluginSpec {
-        name: "MyPlugin".into(),
-        dll_path: Some(PathBuf::from("plugins/MyPlugin.dll")),
-        target_arch: None,
-        unicode: None,
-        datablock_asset: None,
-        functions: vec![],
-    });
-    b.install(|p| {
-        p.page(PageBuilder::license().license_data(LicenseData::File(PathBuf::from(
-            "docs/page_license.rtf",
-        ))))
-        .section("Main", |s| {
-            s.body(|c| {
-                c.extract_file("app.exe", rel_asset, OverwriteMode::On);
-            });
-        });
-    });
-
-    let ir = b.build_validated().expect("initial IR valid");
-    let ir_path = project_dir.join("installer.ir.json");
-    let frontend = IrJsonFrontend::new();
-    frontend.save(&ir, &ir_path).unwrap();
-
-    // 1. Default load resolves relative paths against `.ir.json` parent dir, leaving absolute paths and out_file intact
-    let loaded = frontend.load_default(&ir_path).unwrap();
-    assert_eq!(loaded.config.out_file, PathBuf::from("dist/out.exe"));
-    assert_eq!(
-        loaded.datablock[0].source,
-        DatablockSource::FilePath(project_dir.join("payload/app.exe"))
-    );
-    assert_eq!(
-        loaded.datablock[1].source,
-        DatablockSource::FilePath(abs_asset_path.clone())
-    );
-    assert_eq!(loaded.resources.icon, Some(project_dir.join("assets/app.ico")));
-    assert_eq!(loaded.resources.uninstall_icon, Some(abs_icon.clone()));
-    assert_eq!(
-        loaded.resources.check_bitmap,
-        Some(project_dir.join("assets/checks.bmp"))
-    );
-    assert_eq!(
-        loaded.resources.ui_file,
-        Some(project_dir.join("ui/default.exe"))
-    );
-    assert_eq!(
-        loaded.resources.ui_dialog_overrides[0].ui_file,
-        project_dir.join("ui/inst.exe")
-    );
-    assert_eq!(
-        loaded.resources.license_data,
-        Some(LicenseData::File(project_dir.join("docs/LICENSE.txt")))
-    );
-    assert_eq!(
-        loaded.resources.extra_icons[0].path,
-        project_dir.join("assets/extra.ico")
-    );
-    assert!(matches!(
-        &loaded.resources.resource_patches[0],
-        ResourcePatch::Add {
-            data: ResourcePatchData::File(p),
-            ..
-        } if *p == project_dir.join("res/blob.bin")
-    ));
-    assert_eq!(
-        loaded.install.pages[0].license_data,
-        Some(LicenseData::File(project_dir.join("docs/page_license.rtf")))
-    );
-    assert_eq!(
-        loaded.plugins[0].dll_path,
-        Some(project_dir.join("plugins/MyPlugin.dll"))
-    );
-
-    // 2. Explicit `options.base_dir` overrides `.ir.json` parent dir, and `target_arch_override: X64` promotes to Unicode X64
-    let opts = FrontendOptions {
-        base_dir: Some(override_base.clone()),
-        target_arch_override: Some(TargetArch::X64),
-        ..Default::default()
-    };
-    let loaded_custom = frontend.load(&ir_path, &opts).unwrap();
-    assert_eq!(loaded_custom.config.target_arch, TargetArch::X64);
-    assert!(loaded_custom.config.unicode);
-    assert_eq!(
-        loaded_custom.resources.icon,
-        Some(override_base.join("assets/app.ico"))
-    );
-    assert_eq!(
-        loaded_custom.datablock[0].source,
-        DatablockSource::FilePath(override_base.join("payload/app.exe"))
-    );
-}
-
-#[test]
 fn strict_validation_readonly_vars_and_instruction_rules() {
     let make_with_inst = |inst: IrInstruction| {
         let mut ir = InstallerIr::new("Test", "out.exe");
@@ -1551,7 +1487,6 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
             start_offset: None,
             unsafe_write: false,
         },
-        // Even if encoded as VarRef::User("TEMP"), it resolves to BuiltinVar::Temp and is rejected!
         IrInstruction::AssignVar {
             target: VarRef::User("TEMP".into()),
             value: "x".into(),
@@ -1568,6 +1503,7 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
             lhs: "1".into(),
             rhs: Some("2".into()),
             op: IntOpKind::Add,
+            width: IntWidth::Bits32,
         },
         IrInstruction::IntFmt {
             output: VarRef::exe_file(),
@@ -1592,11 +1528,6 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
             output: VarRef::temp(),
             input: "PATH".into(),
             fail_if_unexpanded: true,
-        },
-        IrInstruction::ReadEnvStr {
-            output: VarRef::temp(),
-            input: "%PATH%".into(),
-            fail_if_unexpanded: false,
         },
         IrInstruction::PushPop(PushPopOp::Pop(VarRef::temp())),
         IrInstruction::PushPop(PushPopOp::ExchVar(VarRef::plugins_dir())),
@@ -1708,7 +1639,7 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
     });
     assert!(unsafe_ok.validate().is_ok());
 
-    // Read-only built-in used as READ operand (e.g. FileClose, Goto $var, Call $var) IS permitted!
+    // Read-only built-in used as READ operand IS permitted!
     assert!(make_with_inst(IrInstruction::FileClose {
         handle: VarRef::temp(),
     })
@@ -1734,10 +1665,9 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
     ));
 
     let mut bad_page_dir = InstallerIr::new("Test", "out.exe");
-    bad_page_dir
-        .install
-        .pages
-        .push(PageBuilder::directory().dir_var(VarRef::plugins_dir()).build());
+    let mut dir_page = PageIr::new(PageKind::Directory);
+    dir_page.dir_verify_var = Some(VarRef::plugins_dir());
+    bad_page_dir.install.pages.push(dir_page);
     assert!(matches!(
         bad_page_dir.validate(),
         Err(IrError::ReadOnlyVariable { .. })
@@ -1749,11 +1679,12 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
         lhs: "1".into(),
         rhs: None,
         op: IntOpKind::Add,
+        width: IntWidth::Bits32,
     });
     assert!(matches!(
         bad_intop.validate(),
         Err(IrError::InvalidInstruction {
-            opcode: "EW_INTOP",
+            opcode: "IntOp",
             ..
         })
     ));
@@ -1764,6 +1695,7 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
             lhs: "1".into(),
             rhs: None,
             op: unary,
+            width: IntWidth::Bits32,
         });
         assert!(ok_unary.validate().is_ok());
     }
@@ -1773,14 +1705,14 @@ fn strict_validation_readonly_vars_and_instruction_rules() {
     assert!(matches!(
         bad_op.validate(),
         Err(IrError::InvalidInstruction {
-            opcode: "EW_INVALID_OPCODE",
+            opcode: "InvalidOpcode",
             ..
         })
     ));
 }
 
 #[test]
-fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
+fn strict_validation_dict_bounds_functions_vars_labels_and_sections() {
     // 1. dict_size_mb bounds: x86 1..=128, x64 1..=256
     let mut ir = InstallerIr::new("Test", "out.exe");
     ir.config.target_arch = TargetArch::X86;
@@ -1792,7 +1724,6 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
     assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(129))));
 
     ir.config.target_arch = TargetArch::X64;
-    ir.config.unicode = true;
     ir.config.dict_size_mb = 129;
     assert!(ir.validate().is_ok());
     ir.config.dict_size_mb = 256;
@@ -1838,12 +1769,14 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
 
     let mut ir = InstallerIr::new("Test", "out.exe");
     let mut uninst = ProgramIr::new();
-    uninst
-        .functions
-        .insert("un.onUninstSuccess".into(), FunctionIr::new("un.onUninstSuccess"));
-    uninst
-        .functions
-        .insert("un.onInstSuccess".into(), FunctionIr::new("un.onInstSuccess"));
+    uninst.functions.insert(
+        "un.onUninstSuccess".into(),
+        FunctionIr::new("un.onUninstSuccess"),
+    );
+    uninst.functions.insert(
+        "un.onInstSuccess".into(),
+        FunctionIr::new("un.onInstSuccess"),
+    );
     ir.uninstall = Some(uninst);
     assert!(matches!(
         ir.validate(),
@@ -1855,7 +1788,16 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
     assert!(is_shell_constant("$desktop"));
     assert!(!is_shell_constant("MyCustomVar"));
 
-    for bad_name in ["", "$BadVar", "has space", "has\ttab", "has\0nul", "PROGRAMFILES", "desktop", "INSTDIR"] {
+    for bad_name in [
+        "",
+        "$BadVar",
+        "has space",
+        "has\ttab",
+        "has\0nul",
+        "PROGRAMFILES",
+        "desktop",
+        "INSTDIR",
+    ] {
         let mut ir = InstallerIr::new("Test", "out.exe");
         ir.variables.user_vars.push(UserVarDecl {
             name: bad_name.into(),
@@ -1867,7 +1809,6 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
         );
     }
 
-    // VariableTable::declare rejects shell constants, whitespace, NUL, and duplicates
     let mut vt = VariableTable::new();
     assert!(matches!(
         vt.declare("PROGRAMFILES", VarScope::Global),
@@ -1933,37 +1874,24 @@ fn strict_validation_dict_bounds_functions_vars_labels_sections_and_pages() {
         ir.validate(),
         Err(IrError::MissingUninstallerProgram { .. })
     ));
-
-    // 9. PageIr::kind contradicting wndproc_id triggers IrError::InvalidPageConfig
-    let mut ir = InstallerIr::new("Test", "out.exe");
-    let mut bad_page = PageIr::new(PageKind::License);
-    bad_page.wndproc_id = PageWndProc::Dir;
-    ir.install.pages.push(bad_page);
-    assert!(matches!(
-        ir.validate(),
-        Err(IrError::InvalidPageConfig { .. })
-    ));
 }
 
 #[test]
 fn target_arch_arm64_helpers_validation_and_serde() {
-    // 64-bit classification and canonical target / CPU labels
     assert!(!TargetArch::X86.is_64bit());
     assert!(TargetArch::X64.is_64bit());
     assert!(TargetArch::Arm64.is_64bit());
 
+    // RSIS builds Unicode-only installers for all targets.
     assert_eq!(TargetArch::X86.nsis_target_name(true), "x86-unicode");
-    assert_eq!(TargetArch::X86.nsis_target_name(false), "x86-ansi");
+    assert_eq!(TargetArch::X86.nsis_target_name(false), "x86-unicode");
     assert_eq!(TargetArch::X64.nsis_target_name(true), "amd64-unicode");
-    assert_eq!(TargetArch::X64.nsis_target_name(false), "amd64-unicode");
     assert_eq!(TargetArch::Arm64.nsis_target_name(true), "arm64-unicode");
-    assert_eq!(TargetArch::Arm64.nsis_target_name(false), "arm64-unicode");
 
     assert_eq!(TargetArch::X86.nsis_cpu_name(), "x86");
     assert_eq!(TargetArch::X64.nsis_cpu_name(), "amd64");
     assert_eq!(TargetArch::Arm64.nsis_cpu_name(), "arm64");
 
-    // Serde roundtrip matches existing PascalCase convention, plus alias deserialization
     let json = serde_json::to_string(&TargetArch::Arm64).unwrap();
     assert_eq!(json, "\"Arm64\"");
     assert_eq!(
@@ -1978,17 +1906,10 @@ fn target_arch_arm64_helpers_validation_and_serde() {
         );
     }
 
-    // Validation parity with X64: Unicode required, dict_size_mb 1..=256, 64-bit instructions allowed
     let mut ir = InstallerIr::new("Arm64App", "arm64_setup.exe");
     ir.config.target_arch = TargetArch::Arm64;
-    ir.config.unicode = false;
-    assert!(matches!(ir.validate(), Err(IrError::AnsiNotSupportedOnArch)));
-
-    ir.config.unicode = true;
     ir.config.dict_size_mb = 0;
     assert!(matches!(ir.validate(), Err(IrError::InvalidDictSize(0))));
-    ir.config.dict_size_mb = 129;
-    assert!(ir.validate().is_ok());
     ir.config.dict_size_mb = 256;
     assert!(ir.validate().is_ok());
     ir.config.dict_size_mb = 257;
@@ -2013,29 +1934,12 @@ fn target_arch_arm64_helpers_validation_and_serde() {
     }));
     ir.install.sections.push(sec);
     assert!(ir.validate().is_ok());
-
-    // IrJsonFrontend target_arch_override: Arm64 promotes ANSI IR to Unicode Arm64
-    let mut ansi_x86 = InstallerIr::new("Legacy", "out.exe");
-    ansi_x86.config.unicode = false;
-    let ansi_json = IrJsonFrontend::to_json_pretty(&ansi_x86).unwrap();
-    let loaded = IrJsonFrontend::new()
-        .load_str(
-            &ansi_json,
-            "legacy.ir.json",
-            &FrontendOptions {
-                target_arch_override: Some(TargetArch::Arm64),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(loaded.config.target_arch, TargetArch::Arm64);
-    assert!(loaded.config.unicode);
 }
 
 #[test]
 fn config_file_buf_size_and_source_date_epoch_serde_and_validation() {
-    // Defaults are None and omitted from serialized JSON; XPStyle stays off by default
     let default_cfg = InstallerConfig::default();
+    assert_eq!(default_cfg.compression, CompressionMethod::Zstd);
     assert_eq!(default_cfg.file_buf_size_mb, None);
     assert_eq!(default_cfg.source_date_epoch, None);
     assert!(!default_cfg.xp_style);
@@ -2044,29 +1948,23 @@ fn config_file_buf_size_and_source_date_epoch_serde_and_validation() {
     assert!(!default_json.contains("file_buf_size_mb"));
     assert!(!default_json.contains("source_date_epoch"));
 
-    // Legacy JSON without the new fields deserializes cleanly
     let legacy_cfg_json = r#"{"out_file":"legacy.exe"}"#;
     let decoded_legacy: InstallerConfig = serde_json::from_str(legacy_cfg_json).unwrap();
     assert_eq!(decoded_legacy.file_buf_size_mb, None);
     assert_eq!(decoded_legacy.source_date_epoch, None);
     assert!(!decoded_legacy.xp_style);
 
-    // Builder setters + JSON roundtrip
-    let ir = InstallerIrBuilder::new("Repro", "repro.exe")
-        .file_buf_size_mb(64)
-        .source_date_epoch(1_700_000_000)
-        .build_validated()
-        .expect("valid file_buf_size_mb and source_date_epoch");
-    assert_eq!(ir.config.file_buf_size_mb, Some(64));
-    assert_eq!(ir.config.source_date_epoch, Some(1_700_000_000));
+    let mut ir = InstallerIr::new("Repro", "repro.exe");
+    ir.config.file_buf_size_mb = Some(64);
+    ir.config.source_date_epoch = Some(1_700_000_000);
+    ir.validate().expect("valid file_buf_size_mb and source_date_epoch");
 
-    let json = IrJsonFrontend::to_json_pretty(&ir).unwrap();
+    let json = serde_json::to_string_pretty(&ir).unwrap();
     assert!(json.contains("\"file_buf_size_mb\": 64"));
     assert!(json.contains("\"source_date_epoch\": 1700000000"));
-    let roundtripped = IrJsonFrontend::from_json(&json).unwrap();
+    let roundtripped: InstallerIr = serde_json::from_str(&json).unwrap();
     assert_eq!(roundtripped, ir);
 
-    // file_buf_size_mb == Some(0) is rejected; Some(1) and negative/zero epoch are valid
     let mut bad = InstallerIr::new("BadBuf", "out.exe");
     bad.config.file_buf_size_mb = Some(0);
     assert!(matches!(
@@ -2081,7 +1979,6 @@ fn config_file_buf_size_and_source_date_epoch_serde_and_validation() {
 
 #[test]
 fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
-    // Legacy JSON without per-asset compression/uninstaller fields deserializes cleanly
     let legacy_json = r#"{
         "source": {"Bytes": [1, 2, 3, 4]},
         "reserve": true,
@@ -2101,14 +1998,12 @@ fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
     assert!(legacy.effective_datablock_optimize(true));
     assert_eq!(legacy.effective_compress_level(9), 9);
 
-    // Default asset omits optional per-asset fields when serialized
     let basic = DatablockAsset::from_bytes(vec![10, 20]);
     let basic_json = serde_json::to_string(&basic).unwrap();
     assert!(!basic_json.contains("compress_mode"));
     assert!(!basic_json.contains("datablock_optimize"));
     assert!(!basic_json.contains("compress_level"));
 
-    // Per-asset overrides roundtrip losslessly and resolve effective values
     let custom = DatablockAsset::from_bytes(b"uninstaller payload".to_vec())
         .with_reserve(true)
         .with_compress_mode(CompressMode::Force)
@@ -2131,7 +2026,6 @@ fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
     let decoded_custom: DatablockAsset = serde_json::from_str(&custom_json).unwrap();
     assert_eq!(decoded_custom, custom);
 
-    // with_compress_mode(Off) keeps legacy no_compress synchronized
     let off_asset = DatablockAsset::from_path("data.bin").with_compress_mode(CompressMode::Off);
     assert!(off_asset.no_compress);
     assert_eq!(off_asset.compress_mode, Some(CompressMode::Off));
@@ -2140,8 +2034,9 @@ fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
         CompressMode::Off
     );
 
-    // Invalid per-asset compress_level (> 9) is rejected by validation
+    // Invalid per-asset compress_level (> 9 for LZMA, > 22 for Zstd)
     let mut ir = InstallerIr::new("AssetVal", "out.exe");
+    ir.config.compression = CompressionMethod::Lzma;
     ir.add_asset(DatablockAsset::from_bytes(vec![1, 2, 3]).with_compress_level(10));
     assert!(matches!(
         ir.validate(),
@@ -2151,7 +2046,6 @@ fn datablock_asset_per_asset_fields_legacy_json_and_validation() {
 
 #[test]
 fn manifest_spec_segment_heap_and_active_code_page_defaults_and_serde() {
-    // Opt-in defaults: xp_style=false, segment_heap=false, active_code_page=None
     let default_spec = ManifestSpec::default();
     assert!(!default_spec.xp_style);
     assert!(!default_spec.segment_heap);
@@ -2160,7 +2054,6 @@ fn manifest_spec_segment_heap_and_active_code_page_defaults_and_serde() {
     let default_json = serde_json::to_string(&default_spec).unwrap();
     assert!(!default_json.contains("active_code_page"));
 
-    // Legacy JSON without segment_heap / active_code_page deserializes cleanly
     let legacy_json = r#"{"execution_level":"Admin"}"#;
     let decoded_legacy: ManifestSpec = serde_json::from_str(legacy_json).unwrap();
     assert!(!decoded_legacy.xp_style);
@@ -2168,7 +2061,6 @@ fn manifest_spec_segment_heap_and_active_code_page_defaults_and_serde() {
     assert_eq!(decoded_legacy.active_code_page, None);
     assert_eq!(decoded_legacy.execution_level, ExecutionLevel::Admin);
 
-    // Opt-in values serialize, roundtrip, and still compile through to_builder()
     let custom = ManifestSpec {
         segment_heap: true,
         active_code_page: Some("UTF-8".into()),
@@ -2185,7 +2077,6 @@ fn manifest_spec_segment_heap_and_active_code_page_defaults_and_serde() {
 
 #[test]
 fn fast_builtin_and_user_variable_lookup_parity() {
-    // 1. Exhaustive BuiltinVar::from_name parity against format::strings::builtin_var_index
     for (idx, &var) in BuiltinVar::ALL.iter().enumerate() {
         let canonical = var.name();
         let lower = canonical.to_ascii_lowercase();
@@ -2209,14 +2100,11 @@ fn fast_builtin_and_user_variable_lookup_parity() {
             format!("${lower}"),
             format!("${mixed}"),
         ] {
-            let expected = builtin_var_index(probe.strip_prefix('$').unwrap_or(&probe))
-                .and_then(BuiltinVar::from_index);
             assert_eq!(
                 BuiltinVar::from_name(&probe),
-                expected,
+                Some(var),
                 "mismatch for probe '{probe}'"
             );
-            assert_eq!(BuiltinVar::from_name(&probe), Some(var));
             assert_eq!(var.index(), idx as u16);
         }
     }
@@ -2246,7 +2134,7 @@ fn fast_builtin_and_user_variable_lookup_parity() {
         );
     }
 
-    // 2. VariableTable O(1) lookup: many vars, case-insensitive, >64-byte name, JSON roundtrip, direct mutation fallback
+    // VariableTable O(1) lookup: many vars, case-insensitive, >64-byte name, JSON roundtrip
     let mut vt = VariableTable::new();
     let long_name = format!("VeryLongUserVariableName_{}", "X".repeat(80));
     let mut expected_indices = Vec::new();
@@ -2259,13 +2147,11 @@ fn fast_builtin_and_user_variable_lookup_parity() {
     let long_idx = vt.declare(&long_name, VarScope::Section).unwrap();
     expected_indices.push((long_name.clone(), long_idx));
 
-    // Duplicate detection (case-insensitive)
     assert!(matches!(
         vt.declare("myvar_42_camelcase", VarScope::Global),
         Err(IrError::InvalidVariableDecl { .. })
     ));
 
-    // Lookup via resolve_name and user_var_index in various cases & with leading '$'
     for (name, expected_idx) in &expected_indices {
         assert_eq!(vt.resolve_name(name), Some(*expected_idx));
         assert_eq!(
@@ -2281,11 +2167,13 @@ fn fast_builtin_and_user_variable_lookup_parity() {
             Some(*expected_idx)
         );
     }
-    assert_eq!(vt.resolve_name("$instdir"), Some(BuiltinVar::InstDir.index()));
+    assert_eq!(
+        vt.resolve_name("$instdir"),
+        Some(BuiltinVar::InstDir.index())
+    );
     assert_eq!(vt.resolve_name("r9"), Some(BuiltinVar::R9.index()));
     assert_eq!(vt.resolve_name("NoSuchVar"), None);
 
-    // Serde roundtrip populates O(1) index and preserves equality
     let vt_json = serde_json::to_string(&vt).unwrap();
     let vt_reloaded: VariableTable = serde_json::from_str(&vt_json).unwrap();
     assert_eq!(vt_reloaded, vt);
@@ -2304,7 +2192,113 @@ fn fast_builtin_and_user_variable_lookup_parity() {
         name: "DirectPushedVar".into(),
         scope: VarScope::Global,
     });
-    assert_eq!(vt_mut.resolve_name("directpushedvar"), Some(direct_expected));
+    assert_eq!(
+        vt_mut.resolve_name("directpushedvar"),
+        Some(direct_expected)
+    );
     vt_mut.rebuild_index();
-    assert_eq!(vt_mut.resolve_name("DIRECTPUSHEDVAR"), Some(direct_expected));
+    assert_eq!(
+        vt_mut.resolve_name("DIRECTPUSHEDVAR"),
+        Some(direct_expected)
+    );
+}
+
+#[test]
+fn h1_function_ir_new_non_ascii_name_does_not_panic() {
+    let f = FunctionIr::new("éé");
+    assert_eq!(f.name, "éé");
+    assert_eq!(f.callback, None);
+}
+
+#[test]
+fn m5_validate_checks_arch_unicode_relative_jumps_handles_and_languages() {
+    // 1. X64 with unicode = false must fail validate()
+    let mut ir = InstallerIr::new("X64Ansi", "out.exe");
+    ir.config.target_arch = TargetArch::X64;
+    ir.config.unicode = false;
+    assert!(ir.validate().is_err(), "X64 + !unicode must fail validation");
+
+    // 2. FileWriteUtf16Le / FileReadUtf16Le (non-word) with unicode = false must fail validate()
+    let mut ir_u16 = InstallerIr::new("AnsiUtf16", "out.exe");
+    ir_u16.config.unicode = false;
+    let mut sec = SectionIr::new("Main");
+    sec.body.push(IrStmt::Instruction(IrInstruction::FileWriteUtf16Le {
+        handle: VarRef::v0(),
+        data: "hi".into(),
+        write_word: false,
+        write_bom: false,
+    }));
+    ir_u16.install.sections.push(sec);
+    assert!(
+        ir_u16.validate().is_err(),
+        "FileWriteUtf16Le + !unicode must fail validation"
+    );
+
+    // 3. ANSI mode + Unicode-only language (codepage 1200) must fail validate()
+    let mut ir_lang = InstallerIr::new("AnsiUniLang", "out.exe");
+    ir_lang.config.unicode = false;
+    let mut uni_spec = rsis::lang::LanguageSpec::new(1067);
+    uni_spec.codepage = 1200;
+    ir_lang.languages.add_language(uni_spec).unwrap();
+    assert!(
+        ir_lang.validate().is_err(),
+        "ANSI mode with Unicode-only language must fail validation"
+    );
+
+    // 4. Out-of-bounds and zero Relative jumps must fail validate()
+    let mut ir_rel = InstallerIr::new("RelOob", "out.exe");
+    let mut rel_sec = SectionIr::new("Main");
+    rel_sec.body.push(IrStmt::Instruction(IrInstruction::Goto {
+        target: JumpTarget::Relative(99),
+    }));
+    ir_rel.install.sections.push(rel_sec);
+    assert!(
+        ir_rel.validate().is_err(),
+        "out-of-bounds Relative jump must fail validation"
+    );
+
+    let mut ir_zero = InstallerIr::new("RelZero", "out.exe");
+    let mut zero_sec = SectionIr::new("Main");
+    zero_sec.body.push(IrStmt::Instruction(IrInstruction::Goto {
+        target: JumpTarget::Relative(0),
+    }));
+    ir_zero.install.sections.push(zero_sec);
+    assert!(
+        ir_zero.validate().is_err(),
+        "Relative(0) Goto must fail validation"
+    );
+
+    // 5. Deserialized lang_id == 0 must fail validate()
+    let mut ir_l0 = InstallerIr::new("LangZero", "out.exe");
+    let json = serde_json::to_string(&ir_l0).unwrap().replace("1033", "0");
+    ir_l0 = serde_json::from_str(&json).unwrap();
+    assert!(ir_l0.validate().is_err(), "lang_id == 0 must fail validation");
+
+    // 6. Handle operands are read-only in NSIS (matching script.cpp GetUserVarIndex),
+    //    while `FileWriteWord` remains permitted in ANSI mode.
+    let mut ir_ro = InstallerIr::new("RoHandle", "out.exe");
+    let mut ro_sec = SectionIr::new("Main");
+    ro_sec.body.push(IrStmt::Instruction(IrInstruction::FileClose {
+        handle: VarRef::temp(),
+    }));
+    ir_ro.install.sections.push(ro_sec);
+    assert!(
+        ir_ro.validate().is_ok(),
+        "read-only built-in handle in FileClose is permitted"
+    );
+
+    let mut ir_word = InstallerIr::new("AnsiWord", "out.exe");
+    ir_word.config.unicode = false;
+    let mut word_sec = SectionIr::new("Main");
+    word_sec.body.push(IrStmt::Instruction(IrInstruction::FileWriteUtf16Le {
+        handle: VarRef::v0(),
+        data: "65".into(),
+        write_word: true,
+        write_bom: false,
+    }));
+    ir_word.install.sections.push(word_sec);
+    assert!(
+        ir_word.validate().is_ok(),
+        "FileWriteWord (write_word=true) remains valid in ANSI mode"
+    );
 }

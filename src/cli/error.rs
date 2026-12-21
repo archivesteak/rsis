@@ -1,19 +1,24 @@
-//! Unified CLI error types for `rsis::cli`.
+//! Unified CLI error types and diagnostic formatting for `rsis::cli`.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+use thiserror::Error;
+
+use crate::common::ContainerError;
 use crate::compiler::CompileError;
 use crate::compress::CompressError;
-use crate::format::FormatError;
+use crate::cpack::CPackError;
 use crate::ir::IrError;
 use crate::lang::LangError;
 use crate::nsi::{NsiError, NsiWarning};
 use crate::pe::PeError;
-use thiserror::Error;
+use crate::sdk::SdkError;
+use crate::spec::SpecError;
+use crate::ts::TsError;
 
-/// Top-level error type for `rsis` commands.
+/// Top-level error type for `rsis` CLI subcommands.
 #[derive(Debug, Error)]
 pub enum CliError {
     /// Filesystem I/O failure with context.
@@ -24,11 +29,27 @@ pub enum CliError {
         source: std::io::Error,
     },
 
+    /// Declarative TOML installer spec error.
+    #[error("{0}")]
+    Spec(#[from] SpecError),
+
+    /// Multi-language SDK protocol / `$script` error.
+    #[error("{0}")]
+    Sdk(#[from] SdkError),
+
+    /// TypeScript / JavaScript frontend error.
+    #[error("{0}")]
+    Ts(#[from] TsError),
+
+    /// CPack External Generator integration error.
+    #[error("{0}")]
+    CPack(#[from] CPackError),
+
     /// NSIS script parsing/preprocessing/lowering failure (retains `file:line` spans).
     #[error("{0}")]
     Nsi(#[from] NsiError),
 
-    /// IR loading, serialization, or validation error.
+    /// IR loading or validation error.
     #[error("{0}")]
     Ir(#[from] IrError),
 
@@ -36,17 +57,17 @@ pub enum CliError {
     #[error("{0}")]
     Lang(#[from] LangError),
 
-    /// Backend compiler / PE packer error.
+    /// Backend compiler / `RSISPAK` PE packer error.
     #[error("{0}")]
     Compile(#[from] CompileError),
 
-    /// PE parsing error (e.g., during `rsis inspect`).
+    /// PE parsing error (e.g., during `rsis inspect` / `rsis diff`).
     #[error("PE error: {0}")]
     Pe(#[from] PeError),
 
-    /// NSIS binary format / overlay / CRC32 error.
-    #[error("NSIS format error: {0}")]
-    Format(#[from] FormatError),
+    /// `RSISPAK` v1 container / manifest / VM decode or integrity error.
+    #[error("RSISPAK container error: {0}")]
+    Container(#[from] ContainerError),
 
     /// Compression / decompression error.
     #[error("compression error: {0}")]
@@ -66,7 +87,11 @@ pub enum CliError {
 
     /// Warnings were treated as errors (`/WX` or `--warnings-as-errors`).
     #[error("aborting due to {count} warning(s) treated as errors ({flag})")]
-    WarningsAsErrors { count: usize, flag: &'static str },
+    WarningsAsErrors {
+        count: usize,
+        flag: &'static str,
+        warnings: Vec<String>,
+    },
 
     /// Subprocess or stub build failure.
     #[error("{0}")]
@@ -83,8 +108,21 @@ impl CliError {
     }
 
     /// Construct a warnings-as-errors abort carrying the triggering flag label.
-    pub const fn warnings_as_errors(count: usize, flag: &'static str) -> Self {
-        Self::WarningsAsErrors { count, flag }
+    pub fn warnings_as_errors(count: usize, flag: &'static str) -> Self {
+        Self::WarningsAsErrors {
+            count,
+            flag,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Construct a warnings-as-errors abort retaining formatted warning diagnostics.
+    pub fn warnings_as_errors_with_details(warnings: Vec<String>, flag: &'static str) -> Self {
+        Self::WarningsAsErrors {
+            count: warnings.len(),
+            flag,
+            warnings,
+        }
     }
 }
 
@@ -155,5 +193,5 @@ pub fn format_cli_error(err: &CliError) -> String {
     err.to_string()
 }
 
-/// Crate result alias.
+/// Crate result alias for CLI commands.
 pub type Result<T> = std::result::Result<T, CliError>;

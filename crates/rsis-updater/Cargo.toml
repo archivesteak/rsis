@@ -1,0 +1,23 @@
+[package]
+name = "rsis-updater"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lightweight embeddable RSIS authenticated updater (Rust + C ABI) with TUF signed metadata, Authenticode SPKI pinning, and rollback protection"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+rsis-core = { workspace = true, features = ["update", "codec-zstd", "codec-lzma"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rsis-core = { workspace = true, features = ["update", "encode", "codec-zstd", "codec-lzma"] }

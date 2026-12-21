@@ -1,125 +1,121 @@
-# RSIS: Rustsoft Scriptable Install System
+<p align="center">
+  <img src="assets/banner.png" alt="RSIS - Pure-Rust Windows installer" width="100%">
+</p>
 
-> **The modern Windows installer choice conforming to the classic installer aesthetic, while improving everything underneath and making it faster, safer, and easier to build.**
+# RSIS
 
-**RSIS** (*Rustsoft Scriptable Install System*) is a clean-room Rust reimplementation of [NSIS](https://nsis.sourceforge.io/) (Nullsoft Scriptable Install System), covering both the installer compiler/toolchain (`rsis`) and the native Windows installer/uninstaller runtime (`stub`).
+RSIS (Rustsoft Scriptable Install System) is a pure-Rust Windows installer builder with classic Win32 / MUI2 styling. Write your installer directly in Rust, TypeScript (no Node required), C#, Go, Python, C/C++ (CMake), Kotlin, or TOML, with no separate scripting language to learn.
 
-### What It Aims to Do
+[Quick start](#quick-start) · [Authoring](#authoring) · [Workspace](#workspace) · [Security](#security) · [Building](#building) · [License](#license)
 
-- **Keep the classic look & drop-in NSIS v3.12 compatibility**: Render the familiar native Win32 Classic UI and Modern UI 2 experience pixel-for-pixel while compiling existing `.nsi` scripts, `.nlf` language files, compression formats (`zlib`, `bzip2`, `lzma`, solid/non-solid), and NSIS plug-in DLLs with zero script rewrites.
-- **Modernize safety & security under the hood**: Keep the entire compiler/CLI free of `unsafe` Rust (`#![forbid(unsafe_code)]`) while hardening compiled stubs against classic Windows installer vulnerabilities (DLL search-order hijacking, temp-dir planting, NTFS junction traversal, unguarded format strings, plus Control Flow Guard, ASLR, and DEP).
-- **Make builds faster & reproducible**: Accelerate packing with modern Rust codecs, streaming assembly, and parallel non-solid compression, and generate byte-deterministic installers via `--reproducible` and `SOURCE_DATE_EPOCH`.
-- **Make tooling easier & more modern**: Offer both a clean subcommand CLI (`build`, `dump-ir`, `inspect`, `diff`, `build-stubs`) and a `makensis`-compatible interface, plus frontend-agnostic JSON IR and JSON language catalogs so CI pipelines don't have to generate raw `.nsi` strings by hand.
+## What it does
 
----
+- Classic Win32 and MUI2 look with pixel-exact Windows 10 and 11 dialog geometry (PE subsystem `5.02` on x64, `5.01` on x86).
+- Write installers in your project's own language over one shared protocol ([`rsis-sdk/v1`](sdk/PROTOCOL.md)), with no third-party runtime dependencies.
+- Pure-Rust Zstd (default) and LZMA compression (solid or non-solid, `> 4 GiB`), with no C dependencies.
+- Built-in `nsDialogs`, `StartMenu`, `LangDLL`, `UserInfo`, and allowlisted `System::Call` intrinsics instead of external `.dll` plugins.
+- 512-byte-aligned `RSISPAK` v1 overlay verified with Win32 CNG SHA-256, reproducible builds, and `inspect`, `dump-ir`, and `diff` subcommands.
 
-## Features
+## Quick start
 
-- **NSIS v3.12 Script & CLI Compatibility**: Drop-in support for `.nsi` preprocessing/compilation (`SetCompress`, solid/non-solid blocks, multi-language strings, `ChangeUI`, `XPStyle`, `Uninstall`, `!packhdr` / `!uninstfinalize` / `!finalize` hooks) plus `makensis`-style invocations (`rsis /VERSION`, `rsis /HDRINFO`, `rsis /DFOO=1 /WX script.nsi`).
-- **Frontend-Agnostic IR & Language Sources**: Export or build directly from structured `.ir.json` (`InstallerIr`) via `dump-ir` / `build --frontend ir-json`, with `.nlf` v6 or `.json` language catalogs (`--lang-file`, `--lang-source`).
-- **All Four NSIS Codecs (`x86`, `x64`, `arm64`, Unicode & ANSI)**: Built-in support for `zlib` (`zlib-rs` / `miniz_oxide`), `bzip2` (custom NSIS bitstream), `lzma` (`lzma-rust2`, clamping dictionary sizes cleanly), and uncompressed (`none`), in both solid and non-solid modes, with per-asset compression scoping, cross-policy deduplication, parallel non-solid compression, and streaming assembly (`FileBufSize`).
-- **Security Hardening & Authenticode Readiness**:
-  - Rust stub binaries built with Control Flow Guard (`/GUARD:CF`, `-C control-flow-guard`), `/DYNAMICBASE`, `/HIGHENTROPYVA` (64-bit), `/NXCOMPAT`, `/TSAWARE`, `/DEPENDENTLOADFLAG:0x800`, static CRT (`+crt-static`), `/DEBUG:NONE`, `/BREPRO`, and remapped host paths (`--remap-path-prefix`).
-  - Runtime defenses against DLL hijacking (`harden_dll_search_order`), `CreateProcess`/temp planting (`GetTempPath2W`, CSPRNG `~nsu` directories, `CREATE_NEW` solid cache, `SE_DACL_PROTECTED` ACLs without `FILE_DELETE_CHILD`), NTFS junction traversal on delete, `IntFmt` format-specifier injection (CWE-134), and unsafe `EN_LINK` URL schemes.
-  - Synthetic stub PE hardening baseline and `WriteUninstaller` Authenticode `DataDirectory[4]` cleanup + PE checksum recalculation.
-- **Reproducible Builds**: `--reproducible` and `SOURCE_DATE_EPOCH` determinism for installer payloads, timestamps (`FILETIME` & PE `TimeDateStamp`), and `/BREPRO` stubs.
-- **Diagnostics & Binary Tooling**: `--warnings-as-errors` (`-Werror` / `/WX`), `--stats` size/compression breakdown, `rsis inspect` (`--breakdown`, `--disasm`, `--json`, `--ignore-crc`), and `rsis diff` (`--json`).
-
----
-
-## Workspace Architecture
-
-RSIS is split into two crates within one Cargo workspace ([Cargo.toml](Cargo.toml)):
-
-| Path | Crate / Module | Role |
-| :--- | :--- | :--- |
-| [src/lib.rs](src/lib.rs) | `rsis` (`#![forbid(unsafe_code)]`) | Unified compiler library & CLI (`format`, `compress`, `pe`, `lang`, `ir`, `nsi`, `compiler`, `cli`). |
-| [stub/](stub/Cargo.toml) | `stub` | Native Win32 installer/uninstaller runtime (`exehead` replacement): startup hardening, overlay reader, decompression, NSIS bytecode VM, Win32 Classic/MUI2 UI, and NSIS C-ABI plug-in loader. |
-| [stub/resources/](stub/resources/) | Vendored UI Resources | NSIS `.rc` dialog templates, headers, and default icons/bitmaps compiled into the Win32 stubs via [stub/build.rs](stub/build.rs). |
-
----
-
-## Quick Start
-
-### 1. Build `rsis` and the Win32 Stubs
+Build `rsis` and the six Win32 stubs (`zstd`, `lzma`, and universal for x64 and x86):
 
 ```powershell
-# Build the compiler / CLI
 cargo build --release --bin rsis
-
-# Compile the Windows installer stub variants into target/stubs
-# (builds x86 and x64 Unicode/ANSI + codec variants by default; add arm64 if desired)
-.\target\release\rsis.exe build-stubs --out-dir .\target\stubs
+.\target\release\rsis.exe build-stubs --out-dir .\target\stubs --arches x64,x86 --universal
 ```
 
-### 2. Compile an Installer
+Create a starter project (templates: `ts`, `rust`, `csharp`, `go`, `python`, `cmake`, `kotlin`, `gradle`, `toml`):
 
 ```powershell
-# Modern subcommand CLI
-rsis build examples\Example2.nsi -o Setup.exe --stub-dir .\target\stubs
-
-# With x64 target, reproducibility, warnings-as-errors, and size breakdown
-rsis build examples\Example2.nsi -o Setup.exe --stub-dir .\target\stubs --arch x64 --reproducible --warnings-as-errors --stats
-
-# Or invoke in makensis-compatible mode
-rsis /V3 /DVERSION=1.0 /WX examples\Example2.nsi
+rsis init --template ts --name "MyApp" --dir .\my-ts-installer
+rsis init --template toml --name "MyApp" --dir .\my-installer
 ```
 
-### 3. Use Frontend-Agnostic JSON IR
+Build an installer (frontend is detected from the file extension):
 
 ```powershell
-# Lower an .nsi script to JSON IR
-rsis dump-ir script.nsi -o installer.ir.json
-
-# Build directly from IR + JSON language files (zero .nsi / .nlf parsing)
-rsis build installer.ir.json --frontend ir-json --lang-file en.json --lang-source json --stub-dir .\target\stubs
+rsis build installer.ts -o Setup.exe --stub-dir .\target\stubs
+rsis build installer.toml -o Setup.exe --stub-dir .\target\stubs --reproducible --warnings-as-errors --stats
+rsis cpack package.json --staging-dir .\stage --merge overlay.toml -o Setup.exe --stub-dir .\target\stubs
 ```
 
-### 4. Inspect or Diff Compiled Installers
+Inspect, disassemble, or compare compiled installers:
 
 ```powershell
-# Inspect PE metadata, overlay, CRC32, size breakdown, and VM bytecode disassembly
 rsis inspect Setup.exe --breakdown --disasm
-
-# Structurally compare two NSIS/RSIS installers
+rsis dump-ir installer.ts --disasm
 rsis diff SetupA.exe SetupB.exe --json
 ```
 
----
-
-## Cargo Features (`rsis`)
-
-Feature flags in [Cargo.toml](Cargo.toml) allow building the full CLI/compiler or the minimal decoder core used by `stub`:
-
-| Feature | Description |
-| :--- | :--- |
-| `default` | Enables `["full", "cli"]` (`compiler`, `nsi`, and the `rsis` binary). |
-| `stub-core` | Minimal `format` + `compress` decoder slice with zero compiler/UI bloat. |
-| `codec-zlib`, `codec-bzip2`, `codec-lzma` | Individual NSIS decompression codecs. |
-| `encode` | Compression encoders (`flate2`, `lzma-rust2` encoder/optimization, BZip2 encoder). |
-| `fast-crc` | SIMD-accelerated CRC32 (`crc32fast`). |
-| `pe`, `lang`, `ir`, `nsi`, `compiler`, `cli` | Opt-in compiler pipeline stages and CLI frontend. |
-
----
-
-## Development & Testing
+Useful helpers:
 
 ```powershell
-# Lint all workspace targets
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Run all host unit, compiler, format, PE, CLI, differential, GUI parity, and E2E tests
-cargo test --workspace
-
-# Run stub unit/ABI tests on both 32-bit and 64-bit MSVC targets
-cargo test -p stub --target i686-pc-windows-msvc
-cargo test -p stub --target x86_64-pc-windows-msvc
+rsis schema -o rsis.schema.json
+rsis sdk schema -o rsis-sdk.schema.json
+rsis types -o rsis.d.ts
+rsis sdk doctor --stub-dir .\target\stubs
 ```
 
----
+## Authoring
+
+Every SDK targets the shared [`rsis-sdk/v1`](sdk/PROTOCOL.md) protocol (`rsis sdk build|validate|dump-ir|doctor|schema`) with no third-party runtime dependencies.
+
+| Format / Language | Docs & entry point | Init template |
+| :--- | :--- | :--- |
+| Rust | [`src/spec/builder.rs`](src/spec/builder.rs), [`src/spec/script.rs`](src/spec/script.rs) | `rust` |
+| TypeScript / JS | [`src/ts/`](src/ts/) (built-in `oxc`), [`sdk/ts/README.md`](sdk/ts/README.md) (Node/Bun) | `ts` |
+| C# / .NET | [`sdk/dotnet/README.md`](sdk/dotnet/README.md) | `csharp` |
+| Go | [`sdk/go/README.md`](sdk/go/README.md) | `go` |
+| Python | [`sdk/python/README.md`](sdk/python/README.md) | `python` |
+| C / C++ (CMake) | [`cmake/README.md`](cmake/README.md) (DSL + CPack External `1.0`) | `cmake` |
+| Kotlin / Gradle | [`sdk/kotlin/README.md`](sdk/kotlin/README.md) | `kotlin`, `gradle` |
+| TOML | `rsis.toml` + Draft 2020-12 JSON Schema (`rsis schema`) | `toml` |
+
+## Workspace
+
+`pe-rs`, `rsis-core`, `nsi-rs`, and `rsis` all use `#![forbid(unsafe_code)]`.
+
+| Path | Crate | What it covers |
+| :--- | :--- | :--- |
+| [`crates/pe-rs`](crates/pe-rs) | `pe-rs` | PE32/PE32+ parser, resource/dialog editor, icons, bitmaps, version info, manifests |
+| [`crates/rsis-core`](crates/rsis-core) | `rsis-core` | `RSISPAK` v1 container format, Zstd/LZMA framing, stack VM ISA, shared UI constants |
+| [`crates/nsi-rs`](crates/nsi-rs) | `nsi-rs` | `.nsi`/`.nsh` lexer, preprocessor, parser, `.nlf` localization, `InstallerIr` |
+| [`crates/rsis-updater`](crates/rsis-updater) | `rsis-updater` | TUF-style signed auto-updater with Authenticode pinning and a C ABI |
+| [`src/lib.rs`](src/lib.rs) | `rsis` | TOML, TS (`oxc`), and CPack frontends, compiler, `rsis` CLI, library re-exports |
+| [`crates/rsis-stub`](crates/rsis-stub) | `rsis-stub` | Zero-CRT Win32 installer/uninstaller stub and built-in plugins |
+
+## Security
+
+Stubs link with `/DYNAMICBASE`, `/HIGHENTROPYVA` (x64/ARM64), `/NXCOMPAT`, `/GUARD:CF`, `/GUARD:EHCONT` (x64), `/CETCOMPAT` (x86/x64), `/TSAWARE`, and `/DEPENDENTLOADFLAG:0x800`, with static CRT (`/ENTRY:rsis_stub_entry`) and deterministic stripped PE output. At runtime they restrict DLL loads to `System32`, verify `RSISPAK` v1 `header_sha256` and `body_sha256` via Win32 CNG (ignoring `/NCRC` when `FLAG_FORCE_INTEGRITY` is set), cap decompressor memory, create temp dirs with `GetTempPath2W` / `BCryptGenRandom` / protected DACLs, block path traversal and symlink escapes during extraction and deletion, format integers without `wsprintf`, allowlist link URL schemes, and reject external plugin DLLs.
+
+## NSIS compatibility
+
+For backwards compatibility when migrating, RSIS also compiles existing `.nsi` / `.nsh` / `.nlf` scripts through [`crates/nsi-rs`](crates/nsi-rs):
+
+```powershell
+rsis init --template nsi --name "MyApp" --dir .\my-nsi-installer
+rsis build legacy.nsi -o Setup.exe --stub-dir .\target\stubs --arch x64 --reproducible --warnings-as-errors --stats
+```
+
+## Building
+
+Requires Rust `1.98+` (see [`Cargo.toml`](Cargo.toml)).
+
+```powershell
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p rsis-stub --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy -p rsis-stub --all-targets --target i686-pc-windows-msvc -- -D warnings
+
+cargo test --workspace
+cargo test -p rsis-stub --target x86_64-pc-windows-msvc
+cargo test -p rsis-stub --target i686-pc-windows-msvc
+
+cargo tree --workspace -i cc
+```
 
 ## License
 
-- **RSIS & Stub Rust Codebase**: Licensed under the **MIT License** (see [LICENSE](LICENSE)).
-- **Vendored NSIS Resources (`stub/resources/`)**: Retain their upstream **zlib/libpng (`Zlib`) License** (see [stub/resources/LICENSE](stub/resources/LICENSE)).
-- **Third-Party Components & Dependencies**: See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (including NSIS BZip2 port attribution and Cargo dependency licenses).
+- RSIS and stub Rust code: [MIT](LICENSE)
+- Vendored Win32 UI resources (`crates/rsis-stub/resources/`): [zlib/libpng](crates/rsis-stub/resources/LICENSE)
+- Third-party crates: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)

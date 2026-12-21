@@ -1,18 +1,17 @@
 //! Compilation options (`CompileOptions`), output report (`CompileReport`),
-//! and stub/asset discovery helpers.
+//! and lean PE stub/asset discovery helpers.
 
 use std::path::{Path, PathBuf};
 
-use crate::compress::CompressionMethod;
-use crate::ir::InstallerConfig;
-use crate::lang::LangWarning;
+use rsis_core::compress::CompressionMethod;
+use nsi_rs::ir::{InstallerConfig, TargetArch};
+use nsi_rs::lang::LangWarning;
+use rsis_core::vm::RsisManifest;
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::error::CompileError;
 
 /// Exit-code comparison operator for `!finalize` and `!uninstfinalize` hooks.
-///
-/// Mirrors NSIS `check_external_exitcode` (`ref/nsis/Source/build.cpp:4232-4243`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HookExitCmp {
     /// Succeed when `exit_code < expected` (`<`).
@@ -29,7 +28,7 @@ pub enum HookExitCmp {
 }
 
 impl HookExitCmp {
-    /// Parse an NSIS exit-code comparison token (`<`, `>`, `<>`, `=`, `ignore`).
+    /// Parse an exit-code comparison token (`<`, `>`, `<>`, `=`, `ignore`).
     pub fn parse(s: &str) -> Option<Self> {
         if s == "<" {
             Some(Self::Less)
@@ -46,7 +45,7 @@ impl HookExitCmp {
         }
     }
 
-    /// Canonical NSIS operator symbol (`"<"`, `">"`, `"<>"`, `"="`, or `"ignore"`).
+    /// Canonical operator symbol (`"<"`, `">"`, `"<>"`, `"="`, or `"ignore"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Less => "<",
@@ -71,14 +70,6 @@ impl HookExitCmp {
 }
 
 /// External stub PE header packer hook (`!packhdr temp_file cmd`).
-///
-/// Matches `CEXEBuild::pack_exe_header` (`ref/nsis/Source/build.cpp:2557-2591`).
-/// When `temp_file` is non-empty, the patched stub PE is written to `temp_file` (resolved
-/// relative to [`CompileOptions::hook_cwd`] if relative), `command` is executed (with any `%1`
-/// placeholders replaced by the resolved path), the packed PE bytes are re-read and padded to
-/// `OVERLAY_ALIGNMENT` (512 bytes), and the temporary file is removed. When `temp_file` is empty,
-/// a unique temporary file path is generated automatically; if `command` does not contain `%1`,
-/// the quoted temporary file path is appended to `command`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackHdrHook {
     /// Path for the temporary stub PE header file (`""` to auto-generate in temp dir).
@@ -89,7 +80,7 @@ pub struct PackHdrHook {
 }
 
 impl PackHdrHook {
-    /// Create a `!packhdr` hook matching NSIS's `!packhdr temp_file command` syntax.
+    /// Create a `!packhdr` hook matching `!packhdr temp_file command` syntax.
     pub fn new(temp_file: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
             temp_file: temp_file.into(),
@@ -108,10 +99,6 @@ impl PackHdrHook {
 }
 
 /// Post-build hook command (`!finalize` or `!uninstfinalize`).
-///
-/// Mirrors `CEXEBuild::postbuild_cmd` and `run_postbuild_cmds`
-/// (`ref/nsis/Source/build.cpp:4196-4243`). Every occurrence of `%1` in `command` is replaced
-/// with the target executable path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalizeHook {
     /// Shell command template (`%1` is substituted with the target `.exe` path).
@@ -148,24 +135,31 @@ impl FinalizeHook {
 /// Options controlling how `rsis::compiler` locates stubs/resources and emits output binaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileOptions {
-    /// Directory containing compiled stubs (e.g., `D:\NSIS\Stubs` or custom `stub` dir).
+    /// Directory containing compiled RSIS stubs (`zstd-<arch>.exe`, `lzma-<arch>.exe`, `stub-<arch>.exe`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stub_dir: Option<PathBuf>,
 
-    /// Explicit in-memory PE stub bytes override (bypasses filesystem stub discovery).
+    /// Explicit path to a specific PE stub executable (overrides directory lookup).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stub_path: Option<PathBuf>,
+
+    /// Explicit in-memory PE stub bytes override (highest priority; bypasses filesystem stub discovery).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stub_bytes: Option<Vec<u8>>,
 
-    /// Optional NSIS installation root directory (used for `Stubs/`, `Contrib/UIs/default.exe`,
-    /// or default `Stubs/uninst` / `uninst.ico` fallback when needed).
+    /// Optional base directory for resolving relative host file paths in declarative specs (`--base-dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dir: Option<PathBuf>,
+
+    /// Optional NSIS-compatible resource root directory (for legacy `Contrib/UIs/` or `uninst.ico` lookup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nsis_dir: Option<PathBuf>,
 
-    /// Optional override for the output `.exe` file path (overrides `ir.config.out_file`).
+    /// Optional override for the output `.exe` file path (overrides `config.out_file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_path_override: Option<PathBuf>,
 
-    /// Whether `compile_ir` should write the compiled executable to disk (default `true`).
+    /// Whether `compile_*` should write the compiled executable to disk (default `true`).
     #[serde(default = "default_true")]
     pub write_output: bool,
 
@@ -180,7 +174,7 @@ pub struct CompileOptions {
     pub uninst_finalize: Vec<FinalizeHook>,
 
     /// Optional `!finalize` hooks executed in order on the final written installer `.exe`
-    /// (executed by [`crate::compiler::compile_ir`] after closing the output file handle).
+    /// after closing the output file handle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finalize: Vec<FinalizeHook>,
 
@@ -190,8 +184,7 @@ pub struct CompileOptions {
     pub hook_cwd: Option<PathBuf>,
 
     /// Optional cap on worker threads used for parallel datablock hashing and non-solid chunk
-    /// compression (`None` uses `std::thread::available_parallelism()`, `Some(1)` runs
-    /// sequentially).
+    /// compression (`None` uses `std::thread::available_parallelism()`, `Some(1)` runs sequentially).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_threads: Option<usize>,
 }
@@ -204,7 +197,9 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             stub_dir: None,
+            stub_path: None,
             stub_bytes: None,
+            base_dir: None,
             nsis_dir: None,
             out_path_override: None,
             write_output: true,
@@ -229,13 +224,25 @@ impl CompileOptions {
         self
     }
 
+    /// Provide an explicit stub PE executable path.
+    pub fn with_stub_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.stub_path = Some(path.into());
+        self
+    }
+
     /// Set the stub directory to search.
     pub fn with_stub_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.stub_dir = Some(dir.into());
         self
     }
 
-    /// Set the NSIS installation root directory (for `Stubs/`, `Contrib/UIs/`, etc.).
+    /// Set the base directory for resolving relative host paths in declarative specs.
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
+    }
+
+    /// Set an optional resource root directory (for legacy `Contrib/UIs/`, `uninst.ico`, etc.).
     pub fn with_nsis_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.nsis_dir = Some(dir.into());
         self
@@ -247,7 +254,7 @@ impl CompileOptions {
         self
     }
 
-    /// Control whether `compile_ir` writes the output file to disk.
+    /// Control whether `compile_*` writes the output file to disk.
     pub fn write_output(mut self, write: bool) -> Self {
         self.write_output = write;
         self
@@ -265,7 +272,7 @@ impl CompileOptions {
         self
     }
 
-    /// Configure `!finalize` hooks run on the final written installer `.exe` in `compile_ir`.
+    /// Configure `!finalize` hooks run on the final written installer `.exe`.
     pub fn with_finalize(mut self, hooks: impl IntoIterator<Item = FinalizeHook>) -> Self {
         self.finalize = hooks.into_iter().collect();
         self
@@ -282,59 +289,158 @@ impl CompileOptions {
         self.max_threads = Some(threads.max(1));
         self
     }
+
+    /// Forward recorded `!packhdr`, `!uninstfinalize`, and `!finalize` hooks from an
+    /// [`nsi_rs::CompileResult`] into `self` without clobbering any hooks already explicitly set.
+    #[cfg(feature = "nsi")]
+    pub fn apply_nsi_hooks(&mut self, res: &nsi_rs::CompileResult) {
+        if self.pack_hdr.is_none() {
+            if let Some(ref pack) = res.pack_hdr {
+                self.pack_hdr = Some(pack.into());
+            }
+        }
+        if self.uninst_finalize.is_empty() && !res.uninst_finalize_cmds.is_empty() {
+            self.uninst_finalize = res.uninst_finalize_cmds.iter().map(Into::into).collect();
+        }
+        if self.finalize.is_empty() && !res.finalize_cmds.is_empty() {
+            self.finalize = res.finalize_cmds.iter().map(Into::into).collect();
+        }
+    }
 }
 
-/// Statistics for one compiled program unit (installer or uninstaller).
+#[cfg(feature = "nsi")]
+impl From<nsi_rs::ExitCodeCmp> for HookExitCmp {
+    #[inline]
+    fn from(cmp: nsi_rs::ExitCodeCmp) -> Self {
+        match cmp {
+            nsi_rs::ExitCodeCmp::Less => Self::Less,
+            nsi_rs::ExitCodeCmp::Greater => Self::Greater,
+            nsi_rs::ExitCodeCmp::NotEqual => Self::NotEqual,
+            nsi_rs::ExitCodeCmp::Equal => Self::Equal,
+            nsi_rs::ExitCodeCmp::Ignore => Self::Ignore,
+        }
+    }
+}
+
+#[cfg(feature = "nsi")]
+impl From<&nsi_rs::PackHdrSpec> for PackHdrHook {
+    fn from(spec: &nsi_rs::PackHdrSpec) -> Self {
+        Self::new(spec.temp_file.clone(), spec.command.clone())
+    }
+}
+
+#[cfg(feature = "nsi")]
+impl From<nsi_rs::PackHdrSpec> for PackHdrHook {
+    fn from(spec: nsi_rs::PackHdrSpec) -> Self {
+        Self::new(spec.temp_file, spec.command)
+    }
+}
+
+#[cfg(feature = "nsi")]
+impl From<&nsi_rs::PostBuildCmd> for FinalizeHook {
+    fn from(cmd: &nsi_rs::PostBuildCmd) -> Self {
+        Self::new(cmd.command.clone(), cmd.cmp_op.into(), cmd.cmp_val)
+    }
+}
+
+#[cfg(feature = "nsi")]
+impl From<nsi_rs::PostBuildCmd> for FinalizeHook {
+    fn from(cmd: nsi_rs::PostBuildCmd) -> Self {
+        Self::new(cmd.command, cmd.cmp_op.into(), cmd.cmp_val)
+    }
+}
+
+/// Extension trait forwarding `.nsi` post-build hooks from [`nsi_rs::CompileResult`] into
+/// [`CompileOptions`].
+#[cfg(feature = "nsi")]
+pub trait NsiCompileResultHooksExt {
+    /// Forward recorded `!packhdr`, `!uninstfinalize`, and `!finalize` hooks into `opts`
+    /// without clobbering any hooks already explicitly set on `opts`.
+    fn apply_hooks_to(&self, opts: &mut CompileOptions);
+}
+
+#[cfg(feature = "nsi")]
+impl NsiCompileResultHooksExt for nsi_rs::CompileResult {
+    fn apply_hooks_to(&self, opts: &mut CompileOptions) {
+        opts.apply_nsi_hooks(self);
+    }
+}
+
+/// Statistics for one compiled RSIS program unit (installer or uninstaller).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramReport {
-    /// Number of wizard pages (`NB_PAGES`).
+    /// Number of wizard pages.
     pub page_count: usize,
-    /// Number of sections (`NB_SECTIONS`).
+    /// Number of sections (including group markers).
     pub section_count: usize,
-    /// Number of VM instruction entries (`NB_ENTRIES`).
-    pub entry_count: usize,
-    /// Uncompressed size of `NB_STRINGS` in bytes.
-    pub string_table_bytes: usize,
-    /// Number of language tables (`NB_LANGTABLES`).
-    pub lang_table_count: usize,
-    /// Size of each language table entry in bytes (`CommonHeader::langtable_size`).
-    pub lang_table_size: u32,
-    /// Number of `CtlColors` records (`NB_CTLCOLORS`).
+    /// Number of compiled VM functions.
+    pub function_count: usize,
+    /// Total number of VM instructions across all functions.
+    pub instruction_count: usize,
+    /// Number of constant-pool entries in `VmModule`.
+    pub const_count: usize,
+    /// Number of 1-based dynamic code targets (`CodeTarget`) in `VmModule`.
+    pub code_target_count: usize,
+    /// Number of localized language tables.
+    pub lang_count: usize,
+    /// Number of `CtlColors` records.
     pub ctl_colors_count: usize,
-    /// Uncompressed size of the full header block (`FirstHeader::length_of_header`).
-    pub uncompressed_header_bytes: usize,
+    /// Uncompressed binary size of the encoded `RsisManifest` in bytes.
+    pub manifest_uncompressed_bytes: usize,
 }
 
-/// Summary report returned by [`crate::compiler::compile_ir`] and [`crate::compiler::compile_ir_to_bytes`].
+impl ProgramReport {
+    /// Compute statistics from a finalized [`RsisManifest`] and its encoded byte length.
+    pub fn from_manifest(manifest: &RsisManifest, manifest_uncompressed_bytes: usize) -> Self {
+        let instruction_count: usize = manifest.vm.functions.iter().map(|f| f.code.len()).sum();
+        Self {
+            page_count: manifest.pages.len(),
+            section_count: manifest.sections.len(),
+            function_count: manifest.vm.functions.len(),
+            instruction_count,
+            const_count: manifest.vm.const_pool.len(),
+            code_target_count: manifest.vm.code_targets.len(),
+            lang_count: manifest.languages.len(),
+            ctl_colors_count: manifest.ctl_colors.len(),
+            manifest_uncompressed_bytes,
+        }
+    }
+}
+
+/// Summary report returned by `compile_build_unit`, `compile_spec`, and `compile_ir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompileReport {
-    /// Final output path (from `opts.out_path_override` or `ir.config.out_file`).
+    /// Final output path (from `opts.out_path_override` or `config.out_file`).
     pub out_path: PathBuf,
     /// Whether the executable was written to `out_path`.
     pub wrote_file: bool,
     /// Stub source description (`"<in-memory>"` or resolved filesystem path).
     pub stub_source: String,
     /// Total output executable size in bytes.
-    pub total_size: usize,
-    /// Byte offset where the 512-byte-aligned NSIS overlay (`FirstHeader`) begins.
-    pub overlay_offset: usize,
-    /// Compressed payload size (excluding `FirstHeader` and optional 4-byte CRC32).
-    pub payload_size: usize,
-    /// Verified/emitted trailing CRC32 checksum, or `None` when `CRCCheck off`.
-    pub crc32: Option<u32>,
-    /// Whether `.ndata` virtual size was updated on the stub PE.
-    pub resized_ndata: bool,
-    /// Number of unique datablock chunks written in the installer datablock.
-    pub datablock_unique_chunks: usize,
-    /// Number of asset references deduplicated by `datablock_optimize`.
+    pub total_size: u64,
+    /// 512-byte-aligned byte offset where the `RSISPAK` v1 overlay begins.
+    pub overlay_offset: u64,
+    /// Total `RSISPAK` v1 overlay byte size (128-byte header + body + asset table).
+    pub overlay_size: u64,
+    /// Overlay body byte size (`overlay_size - 128`, including asset table).
+    pub payload_size: u64,
+    /// Total uncompressed bytes across manifest and unique datablock assets.
+    pub uncompressed_total_size: u64,
+    /// Authenticated SHA-256 digest of the overlay body (`RsisPakHeader::body_sha256`).
+    pub body_sha256: [u8; 32],
+    /// Authenticated SHA-256 digest of the 96-byte header prefix (`RsisPakHeader::header_sha256`).
+    pub header_sha256: [u8; 32],
+    /// Number of unique assets stored in the installer datablock.
+    pub datablock_unique_assets: usize,
+    /// Number of asset references deduplicated by SHA-256.
     pub datablock_deduplicated_assets: usize,
     /// Installer program statistics.
     pub install: ProgramReport,
-    /// Uninstaller program statistics, if an uninstaller was generated.
+    /// Uninstaller program statistics, if an uninstaller was embedded.
     pub uninstall: Option<ProgramReport>,
-    /// Non-fatal localization warnings collected during language table resolution.
+    /// Non-fatal localization warnings collected during language planning.
     pub lang_warnings: Vec<LangWarning>,
-    /// Non-fatal compiler warnings (e.g., `SetCompress off` in solid mode, unused uninstaller code).
+    /// Non-fatal compiler warnings.
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -345,39 +451,45 @@ pub(crate) struct ResolvedStub {
     pub source: String,
 }
 
-/// Effective stub codec prefix (`zlib`, `bzip2`, `lzma`; `CompressionMethod::None` uses `zlib` stub).
-pub(crate) fn stub_codec_name(method: CompressionMethod) -> &'static str {
+/// Canonical lean architecture token (`x86`, `x64`, `arm64`).
+pub(crate) const fn stub_arch_name(arch: TargetArch) -> &'static str {
+    match arch {
+        TargetArch::X86 => "x86",
+        TargetArch::X64 => "x64",
+        TargetArch::Arm64 => "arm64",
+    }
+}
+
+/// Effective stub codec prefix (`zstd` or `lzma`; `CompressionMethod::None` uses `zstd` stub).
+pub(crate) const fn stub_codec_name(method: CompressionMethod) -> &'static str {
     match method {
-        CompressionMethod::None | CompressionMethod::Zlib => "zlib",
-        CompressionMethod::Bzip2 => "bzip2",
+        CompressionMethod::None | CompressionMethod::Zstd => "zstd",
         CompressionMethod::Lzma => "lzma",
     }
 }
 
-/// Candidate stub filenames in priority order:
-/// 1. `<codec>[_solid]-<target>.exe`
-/// 2. `<codec>[_solid]-<target>` (standard extensionless NSIS stub filename)
-/// 3. `stub-<target>.exe` / `stub-<target>`
-/// 4. `stub.exe` / `stub` (universal Rust stub fallback)
-/// 5. Legacy `rsis-stub-*` / `rsis-stub` fallback names
+/// Lean stub candidate filenames in priority order (no `_solid` matrix, no ANSI):
+/// 1. `<codec>-<arch>.exe` (e.g., `zstd-x64.exe`, `lzma-x64.exe`, `zstd-x86.exe`, `zstd-arm64.exe`)
+/// 2. `<codec>-<arch>` (extensionless variant)
+/// 3. `stub-<arch>.exe` / `stub-<arch>`
+/// 4. `stub.exe` / `stub`
 pub(crate) fn stub_candidate_filenames(config: &InstallerConfig) -> Vec<String> {
     let codec = stub_codec_name(config.compression);
-    let solid_suffix = if config.solid { "_solid" } else { "" };
-    let target = config.target_arch.nsis_target_name(config.unicode);
-    let base = format!("{codec}{solid_suffix}-{target}");
+    let arch = stub_arch_name(config.target_arch);
 
-    vec![
-        format!("{base}.exe"),
-        base,
-        format!("stub-{target}.exe"),
-        format!("stub-{target}"),
-        "stub.exe".to_string(),
-        "stub".to_string(),
-        format!("rsis-stub-{target}.exe"),
-        format!("rsis-stub-{target}"),
-        "rsis-stub.exe".to_string(),
-        "rsis-stub".to_string(),
-    ]
+    let mut out = vec![
+        format!("{codec}-{arch}.exe"),
+        format!("{codec}-{arch}"),
+        format!("stub-{arch}.exe"),
+        format!("stub-{arch}"),
+    ];
+    if config.target_arch == TargetArch::X64 {
+        out.push(format!("{codec}-amd64.exe"));
+        out.push("stub-amd64.exe".to_string());
+    }
+    out.push("stub.exe".to_string());
+    out.push("stub".to_string());
+    out
 }
 
 /// Resolve the PE stub bytes according to `opts` and `config`.
@@ -389,6 +501,14 @@ pub(crate) fn resolve_stub_bytes(
         return Ok(ResolvedStub {
             bytes: bytes.clone(),
             source: "<in-memory>".to_string(),
+        });
+    }
+
+    if let Some(ref explicit_path) = opts.stub_path {
+        let bytes = CompileError::read_file_bytes("stub PE", explicit_path)?;
+        return Ok(ResolvedStub {
+            bytes,
+            source: explicit_path.display().to_string(),
         });
     }
 
@@ -424,27 +544,23 @@ pub(crate) fn resolve_stub_bytes(
     }
 
     Err(CompileError::StubNotFound {
-        target: config
-            .target_arch
-            .nsis_target_name(config.unicode)
-            .to_string(),
+        target: stub_arch_name(config.target_arch).to_string(),
         codec: stub_codec_name(config.compression).to_string(),
-        solid: config.solid,
         searched,
     })
 }
 
-/// Locate an optional default uninstall `.ico` (`Stubs/uninst`, `uninst.ico`, or
-/// `Contrib/Graphics/Icons/classic-uninstall.ico`) when `ir.resources.uninstall_icon` is unset.
+/// Locate an optional default uninstall `.ico` (`uninst.ico` or `uninst` in `stub_dir`/`nsis_dir`)
+/// when `resources.uninstall_icon` is unset.
 pub(crate) fn resolve_default_uninst_icon(opts: &CompileOptions) -> Option<Vec<u8>> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(ref stub_dir) = opts.stub_dir {
-        candidates.push(stub_dir.join("uninst"));
         candidates.push(stub_dir.join("uninst.ico"));
+        candidates.push(stub_dir.join("uninst"));
     }
     if let Some(ref nsis_dir) = opts.nsis_dir {
-        candidates.push(nsis_dir.join("Stubs").join("uninst"));
         candidates.push(nsis_dir.join("Stubs").join("uninst.ico"));
+        candidates.push(nsis_dir.join("Stubs").join("uninst"));
         candidates.push(
             nsis_dir
                 .join("Contrib")
@@ -457,7 +573,7 @@ pub(crate) fn resolve_default_uninst_icon(opts: &CompileOptions) -> Option<Vec<u
     for path in candidates {
         if path.is_file() {
             if let Ok(bytes) = std::fs::read(&path) {
-                if crate::pe::is_ico_file(&bytes) {
+                if pe_rs::is_ico_file(&bytes) {
                     return Some(bytes);
                 }
             }
@@ -466,11 +582,19 @@ pub(crate) fn resolve_default_uninst_icon(opts: &CompileOptions) -> Option<Vec<u
     None
 }
 
-/// Resolve a UI file path, also falling back to `<nsis_dir>/Contrib/UIs/<filename>` if the
-/// specified path is relative and not directly present on disk.
+/// Resolve a UI file path, falling back to `base_dir` or `<nsis_dir>/Contrib/UIs/<filename>`
+/// when the path is relative and not directly present on disk.
 pub(crate) fn resolve_ui_path(path: &Path, opts: &CompileOptions) -> PathBuf {
     if path.is_file() {
         return path.to_path_buf();
+    }
+    if path.is_relative() {
+        if let Some(ref base) = opts.base_dir {
+            let under_base = base.join(path);
+            if under_base.is_file() {
+                return under_base;
+            }
+        }
     }
     if let Some(ref nsis_dir) = opts.nsis_dir {
         let under_uis = nsis_dir.join("Contrib").join("UIs").join(path);
