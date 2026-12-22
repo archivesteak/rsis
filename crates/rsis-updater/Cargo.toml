@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Lightweight embeddable RSIS authenticated updater (Rust + C ABI) with TUF signed metadata, Authenticode SPKI pinning, and rollback protection"
+keywords = ["rsis", "updater", "tuf", "authenticode", "windows"]
+categories = ["security", "cryptography", "os"]
 
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]

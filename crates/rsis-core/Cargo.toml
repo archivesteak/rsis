@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Core RSIS container format (RSISPAK v1), compression framing, typed VM ISA/manifest, and shared constants"
+keywords = ["rsis", "installer", "compression", "zstd", "lzma"]
+categories = ["compression", "encoding", "development-tools"]
 
 [features]
 default = []

@@ -14,12 +14,13 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT"
+repository = "https://github.com/archivesteak/rsis"
 
 [workspace.dependencies]
-pe-rs = { path = "crates/pe-rs" }
-rsis-core = { path = "crates/rsis-core", default-features = false }
-nsi-rs = { path = "crates/nsi-rs" }
-rsis-updater = { path = "crates/rsis-updater" }
+pe-rs = { version = "0.1.0", path = "crates/pe-rs" }
+rsis-core = { version = "0.1.0", path = "crates/rsis-core", default-features = false }
+nsi-rs = { version = "0.1.0", path = "crates/nsi-rs" }
+rsis-updater = { version = "0.1.0", path = "crates/rsis-updater" }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -82,6 +83,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Windows installer builder with classic Win32/MUI2 styling and Rust, TypeScript, TOML, CPack, and NSIS frontends"
+readme = "README.md"
+keywords = ["installer", "windows", "nsis", "zstd", "packaging"]
+categories = ["command-line-utilities", "development-tools", "os", "compression"]
+exclude = ["/cmake", "/sdk", "/tests"]
 
 [[bin]]
 name = "rsis"

@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust Windows PE32/PE32+ parser, resource editor, dialog template editor, and icon/bitmap/version-info/manifest patching library"
+keywords = ["pe", "windows", "executable", "resources", "installer"]
+categories = ["os", "parsing", "development-tools"]
 
 [dependencies]
 serde.workspace = true
