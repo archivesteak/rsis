@@ -7,7 +7,7 @@ Pure-Blood, zero-FFI, zero-dependency SDK for building, validating, and inspecti
 Blood resolves third-party libraries directly from Git — no central registry required:
 
 ```sh
-blood pkg add github:archivesteak/rsis@v0.1.0 --path sdk/blood --caps Process,Env,Fs
+blood pkg add github:archivesteak/rsis@v0.1.0 --name rsis --path sdk/blood --caps Process,Env,Fs
 ```
 
 Or add the dependency directly to your `package.blood`:
