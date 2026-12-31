@@ -1,0 +1,21 @@
+[package]
+name = "rsis-win32-sec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Unified zero-CRT Win32 security primitives (Authenticode WinVerifyTrust, BCryptGenRandom CSPRNG, CommandLineToArgvW quoting) shared by rsis-stub and rsis-updater"
+keywords = ["rsis", "windows", "authenticode", "winverifytrust", "security"]
+categories = ["security", "os::windows-apis"]
+
+[dependencies]
+rsis-core = { workspace = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+] }

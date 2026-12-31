@@ -73,8 +73,30 @@ class CliContractTest {
             val spec = rsisInstaller("PipeTest") {
                 inlineFile("x", "\$INSTDIR\\x.txt")
             }
-            val err = runCatching {
+            // Refused by default when allowBatchShim is false (KT-001)
+            val blocked = runCatching {
                 RsisCli.validate(spec, RsisBuildOptions(rsisPath = fakeCmd))
+            }.exceptionOrNull() as? RsisSdkException
+            assertTrue("Expected batch shim to be refused by default", blocked != null)
+            assertTrue(blocked!!.message!!.contains("batch shim", ignoreCase = true))
+
+            // When explicitly enabled, metacharacters in arguments are still rejected
+            val badMeta = runCatching {
+                RsisCli.validate(
+                    spec,
+                    RsisBuildOptions(
+                        rsisPath = fakeCmd,
+                        baseDir = Paths.get("C:\\Users\\R&D\\proj"),
+                        allowBatchShim = true
+                    )
+                )
+            }.exceptionOrNull() as? RsisSdkException
+            assertTrue("Expected metacharacter rejection under allowBatchShim", badMeta != null)
+            assertTrue(badMeta!!.message!!.contains("metacharacter", ignoreCase = true))
+
+            // Safe explicit allowBatchShim execution still catches exit code 2
+            val err = runCatching {
+                RsisCli.validate(spec, RsisBuildOptions(rsisPath = fakeCmd, allowBatchShim = true))
             }.exceptionOrNull() as? RsisSdkException
             assertTrue("Expected RsisSdkException on exit code 2", err != null)
             assertEquals(2, err?.exitCode)
@@ -119,10 +141,24 @@ class CliContractTest {
                 RsisBuildOptions(rsisPath = rsisBin, stubDir = stubDir, out = outExe)
             )
             assertTrue(report.ok)
+            assertEquals(RSIS_SDK_PROTOCOL, report.protocol)
             assertTrue(
                 "Expected warning about missing instFiles page, got: ${report.warnings}",
                 report.warnings.any { it.contains("instFiles") }
             )
+
+            // PROTO-06 & SYN-KT-04: DoctorReport capabilities & typed DumpIrReport
+            val doctor = RsisCli.doctor(rsisPath = rsisBin, stubDir = stubDir)
+            assertTrue(doctor.ok)
+            assertTrue(doctor.supportedProtocols.contains(RSIS_SDK_PROTOCOL))
+            assertEquals(true, doctor.capabilities["inlineText"])
+            assertEquals(true, doctor.capabilities["inlineBase64"])
+            assertEquals(true, doctor.capabilities["camelCaseAst"])
+
+            val irReport = RsisCli.dumpIrReport(spec, RsisBuildOptions(rsisPath = rsisBin))
+            assertEquals(RSIS_SDK_PROTOCOL, irReport.protocol)
+            assertEquals("sdk:kotlin", irReport.frontend)
+            assertTrue(irReport.installManifest.isNotEmpty())
         } finally {
             Files.deleteIfExists(tempDir.resolve("missing-instfiles.exe"))
             Files.deleteIfExists(tempDir)

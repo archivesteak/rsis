@@ -249,8 +249,13 @@ fn preprocess_handles_script_modes_camelcase_ast_inline_text_and_layout_callback
     });
 
     let spec = preprocess_sdk_spec(raw).expect("preprocess SDK spec");
-    assert_eq!(spec.files[0].inline_bytes.as_deref(), Some(b"top-level text".as_slice()));
-    assert_eq!(spec.sections[0].files[0].inline_bytes.as_deref(), Some(b"section payload".as_slice()));
+    assert_eq!(spec.files[0].inline_text.as_deref(), Some("top-level text"));
+    assert_eq!(spec.files[0].effective_inline_bytes(), Some(b"top-level text".as_slice()));
+    assert_eq!(spec.sections[0].files[0].inline_text.as_deref(), Some("section payload"));
+    assert_eq!(
+        spec.sections[0].files[0].effective_inline_bytes(),
+        Some(b"section payload".as_slice())
+    );
 
     // Screen kind shorthand inferred properly
     assert_eq!(spec.ui.pages[0].kind, rsis::spec::PageKindSpec::NativeCustom);
@@ -686,4 +691,217 @@ fn repro_wave2_sdk_warnings_protocol_and_script_code_uniquify() {
         preprocess_sdk_spec(extra_cb_param).is_err(),
         "callback $script with extra params must be rejected"
     );
+}
+
+#[test]
+fn review4_cli_004_cli_009_and_sdk_001_regressions() {
+    // CLI-004: rsis sdk validate validates options.arch, options.compressor, and options.level
+    let bad_opt_arch = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "options": { "arch": "sparc64" },
+        "spec": { "name": "OptVal" }
+    });
+    let (ok, stdout, _) = run_rsis_stdin(&["sdk", "validate"], &bad_opt_arch.to_string());
+    assert!(!ok, "CLI-004: bogus options.arch must fail sdk validate");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert!(
+        v["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["path"] == "options.arch"),
+        "CLI-004: expected diagnostic at options.arch, got {v}"
+    );
+
+    let bad_opt_level = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "options": { "compressor": "lzma", "level": 20 },
+        "spec": { "name": "OptLvl" }
+    });
+    let (ok_l, stdout_l, _) = run_rsis_stdin(&["sdk", "validate"], &bad_opt_level.to_string());
+    assert!(!ok_l, "CLI-004: lzma level 20 must fail sdk validate");
+    let vl: Value = serde_json::from_str(&stdout_l).unwrap();
+    assert_eq!(vl["ok"], false);
+
+    // CLI-009: clap error on `rsis sdk build --bogus-flag` emits structured JSON envelope with protocol
+    let bogus_out = Command::new(rsis_bin())
+        .args(["sdk", "build", "--bogus-unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(bogus_out.status.code(), Some(2));
+    let bv: Value = serde_json::from_slice(&bogus_out.stdout)
+        .expect("CLI-009: clap error under sdk must emit valid JSON");
+    assert_eq!(bv["ok"], false);
+    assert_eq!(bv["protocol"], SDK_PROTOCOL_V1);
+
+    // CLI-009: sdk dump-ir honors options.out
+    let dump_req = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "options": { "out": "custom-out.exe" },
+        "spec": { "name": "DumpOutApp" }
+    });
+    let (ok_d, stdout_d, _) = run_rsis_stdin(&["sdk", "dump-ir"], &dump_req.to_string());
+    assert!(ok_d, "dump-ir failed: {stdout_d}");
+    let dv: Value = serde_json::from_str(&stdout_d).unwrap();
+    assert_eq!(dv["out_file"], "custom-out.exe");
+
+    // SDK-001: comment-prefixed $script function, reject params in steps, reject both inlineText+inlineBytes,
+    // reject conflicting onCreate+preFunc, and avoid __sdk_synth_1 collision
+    let comment_fn = json!({
+        "name": "CommentFn",
+        "functions": [
+            {
+                "name": "helper",
+                "params": ["x"],
+                "body": { "$script": "// leading comment\n/* block */ (ctx, x) => { ctx.ui.detailPrint(x); }" }
+            }
+        ],
+        "steps": { "$script": "helper(ctx, 'hi');" }
+    });
+    assert!(
+        preprocess_sdk_spec(comment_fn).is_ok(),
+        "SDK-001: comment-prefixed (ctx, x) => $script must compile cleanly"
+    );
+
+    let step_params = json!({
+        "name": "StepParams",
+        "steps": { "$script": "ctx.ui.detailPrint('hi');", "params": ["extra"] }
+    });
+    assert!(
+        preprocess_sdk_spec(step_params).is_err(),
+        "SDK-001: non-empty params on steps $script must be rejected"
+    );
+
+    let both_inline = json!({
+        "name": "BothInline",
+        "files": [{ "dest": "$INSTDIR\\a.txt", "inlineText": "hi", "inlineBytes": [1, 2] }]
+    });
+    assert!(
+        preprocess_sdk_spec(both_inline).is_err(),
+        "SDK-001: specifying both inlineText and inlineBytes must be rejected"
+    );
+
+    let conflict_page = json!({
+        "name": "ConflictPage",
+        "ui": {
+            "pages": [{
+                "kind": "custom",
+                "preFunc": "f1",
+                "onCreate": "f2"
+            }]
+        }
+    });
+    assert!(
+        preprocess_sdk_spec(conflict_page).is_err(),
+        "SDK-001: conflicting preFunc + onCreate must be rejected"
+    );
+}
+
+#[test]
+fn pass3_proto01_through_proto06_regressions() {
+    let tmp = TempDir::new().unwrap();
+
+    // PROTO-01a: valid override fixes invalid pre-override spec across validate, dump-ir, and build.
+    // Spec has lzma + level 15 (invalid for lzma, valid for zstd), overridden to zstd!
+    let valid_override = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "options": {
+            "compressor": "zstd",
+            "out": tmp.path().join("proto01-ok.exe"),
+            "stubDir": stub_dir()
+        },
+        "spec": {
+            "name": "Proto01OverrideOk",
+            "compression": { "codec": "lzma", "level": 15 },
+            "files": [{ "inlineBase64": "UlNJUwABAgM=", "dest": "$INSTDIR\\stamp.bin" }]
+        }
+    });
+    let (ok_v, out_v, err_v) = run_rsis_stdin(&["sdk", "validate"], &valid_override.to_string());
+    assert!(ok_v, "PROTO-01 validate failed: stdout={out_v}\nstderr={err_v}");
+    let (ok_ir, out_ir, err_ir) = run_rsis_stdin(&["sdk", "dump-ir"], &valid_override.to_string());
+    assert!(ok_ir, "PROTO-01 dump-ir failed: stdout={out_ir}\nstderr={err_ir}");
+    let (ok_b, out_b, err_b) = run_rsis_stdin(&["sdk", "build"], &valid_override.to_string());
+    assert!(ok_b, "PROTO-01 build failed: stdout={out_b}\nstderr={err_b}");
+    let rep_b: Value = serde_json::from_str(&out_b).expect("build JSON");
+    assert_eq!(rep_b["protocol"], SDK_PROTOCOL_V1);
+
+    // PROTO-01b: invalid override is REJECTED by validate, dump-ir, AND build!
+    let invalid_override = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "options": {
+            "compressor": "lzma",
+            "level": 99,
+            "out": tmp.path().join("proto01-bad.exe"),
+            "stubDir": stub_dir()
+        },
+        "spec": {
+            "name": "Proto01OverrideBad",
+            "files": [{ "inlineText": "ok", "dest": "$INSTDIR\\ok.txt" }]
+        }
+    });
+    let (ok_vb, _, _) = run_rsis_stdin(&["sdk", "validate"], &invalid_override.to_string());
+    assert!(!ok_vb, "PROTO-01: invalid level override must fail validate");
+    let (ok_irb, _, _) = run_rsis_stdin(&["sdk", "dump-ir"], &invalid_override.to_string());
+    assert!(!ok_irb, "PROTO-01: invalid level override must fail dump-ir");
+    let (ok_bb, out_bb, _) = run_rsis_stdin(&["sdk", "build"], &invalid_override.to_string());
+    assert!(!ok_bb, "PROTO-01: invalid level override must fail build");
+    let err_bb: Value = serde_json::from_str(&out_bb).expect("build error JSON");
+    assert_eq!(err_bb["ok"], false);
+    assert_eq!(err_bb["protocol"], SDK_PROTOCOL_V1);
+    assert!(
+        err_bb["diagnostics"].as_array().is_some_and(|d| !d.is_empty()),
+        "PROTO-01: post-override build validation error must populate diagnostics: {err_bb}"
+    );
+
+    // PROTO-02: `rsis sdk schema` advertises all SDK wire sugar directly
+    let schema_out = Command::new(rsis_bin())
+        .args(["sdk", "schema"])
+        .output()
+        .expect("run sdk schema");
+    assert!(schema_out.status.success());
+    let schema: Value = serde_json::from_slice(&schema_out.stdout).expect("schema JSON");
+    assert_eq!(schema["properties"]["protocol"]["const"], SDK_PROTOCOL_V1);
+    assert!(schema["$defs"]["SdkScriptBlock"].is_object());
+    assert!(schema["$defs"]["SdkCallbackSlot"].is_object());
+    assert!(schema["$defs"]["SdkFunctionsField"].is_object());
+    assert!(schema["$defs"]["FileEntrySpec"]["properties"]["inlineText"].is_object());
+    assert!(schema["$defs"]["FileEntrySpec"]["properties"]["inlineBase64"].is_object());
+    assert!(schema["$defs"]["SpecSection"]["properties"]["run"].is_object());
+    assert!(schema["$defs"]["UninstallSpec"]["properties"]["run"].is_object());
+    assert!(schema["properties"]["spec"]["properties"]["run"].is_object());
+    // SpecPage.kind must be optional in SDK wire schema
+    let page_req = schema["$defs"]["SpecPage"].get("required").and_then(Value::as_array);
+    assert!(
+        page_req.is_none_or(|a| !a.iter().any(|v| v.as_str() == Some("kind"))),
+        "SpecPage.kind must be optional in SDK schema: {page_req:?}"
+    );
+
+    // PROTO-06: doctor advertises supportedProtocols & capabilities, and validate preserves
+    // structured diagnostic paths on preprocessing/script errors.
+    let doc_out = Command::new(rsis_bin())
+        .args(["sdk", "doctor", "--stub-dir", &stub_dir().to_string_lossy()])
+        .output()
+        .expect("run sdk doctor");
+    assert!(doc_out.status.success());
+    let doc: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor JSON");
+    assert!(doc["supportedProtocols"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(SDK_PROTOCOL_V1))));
+    assert_eq!(doc["capabilities"]["inlineText"], true);
+    assert_eq!(doc["capabilities"]["inlineBase64"], true);
+    assert_eq!(doc["capabilities"]["camelCaseAst"], true);
+    assert_eq!(doc["capabilities"]["strictEq"], true);
+
+    let bad_b64 = json!({
+        "protocol": SDK_PROTOCOL_V1,
+        "spec": {
+            "name": "BadB64",
+            "files": [{ "inlineBase64": "!!!not-base64!!!", "dest": "$INSTDIR\\a.bin" }]
+        }
+    });
+    let (ok_b64, out_b64, _) = run_rsis_stdin(&["sdk", "validate"], &bad_b64.to_string());
+    assert!(!ok_b64);
+    let resp_b64: Value = serde_json::from_str(&out_b64).expect("bad b64 JSON");
+    assert_eq!(resp_b64["diagnostics"][0]["path"], "files[0].inlineBase64");
 }

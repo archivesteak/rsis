@@ -23,6 +23,7 @@ pub(super) enum ExprKindHint {
     Unknown,
     Str,
     List,
+    Map,
     Int,
     Bool,
 }
@@ -83,10 +84,12 @@ fn hint_from_ts_type(ty: &TSType<'_>) -> ExprKindHint {
         TSType::TSNumberKeyword(_) => ExprKindHint::Int,
         TSType::TSBooleanKeyword(_) => ExprKindHint::Bool,
         TSType::TSArrayType(_) | TSType::TSTupleType(_) => ExprKindHint::List,
+        TSType::TSTypeLiteral(_) => ExprKindHint::Map,
         TSType::TSTypeOperatorType(op) => hint_from_ts_type(&op.type_annotation),
         TSType::TSTypeReference(tr) => match &tr.type_name {
             TSTypeName::IdentifierReference(id) => match id.name.as_str() {
                 "Array" | "ReadonlyArray" => ExprKindHint::List,
+                "UiThemeUpdateOptions" | "CanvasTextOptions" | "Record" => ExprKindHint::Map,
                 _ => ExprKindHint::Unknown,
             },
             _ => ExprKindHint::Unknown,
@@ -169,6 +172,7 @@ pub(super) fn extract_params<'a>(
 pub(super) struct BindingEnv<'c> {
     scoping: Option<&'c Scoping>,
     fn_scope_id: Option<ScopeId>,
+    enclosing_fn_scopes: Vec<ScopeId>,
     ctx_param_name: Option<String>,
     ctx_param_symbol: Option<SymbolId>,
     /// Oxc `SymbolId` -> local/parameter slot within this runtime function.
@@ -189,6 +193,7 @@ impl<'c> BindingEnv<'c> {
     pub(super) fn new<'a>(
         ctx: &'c LowerContext<'c>,
         fn_scope_id: Option<ScopeId>,
+        enclosing_fn_scopes: &[ScopeId],
         extracted: &ExtractedParams<'a>,
     ) -> (Self, Vec<String>) {
         let declared_global_lowers: HashSet<String> = ctx
@@ -207,6 +212,7 @@ impl<'c> BindingEnv<'c> {
         let mut env = Self {
             scoping: ctx.scoping,
             fn_scope_id,
+            enclosing_fn_scopes: enclosing_fn_scopes.to_vec(),
             ctx_param_name: extracted.ctx_param_name.clone(),
             ctx_param_symbol: extracted.ctx_param_symbol,
             by_symbol: HashMap::new(),
@@ -399,12 +405,29 @@ impl<'c> BindingEnv<'c> {
         None
     }
 
+    pub(super) fn fn_scope_id(&self) -> Option<ScopeId> {
+        self.fn_scope_id
+    }
+
     fn symbol_is_inside_fn(&self, sym_id: SymbolId) -> bool {
         let (Some(scoping), Some(fn_scope)) = (self.scoping, self.fn_scope_id) else {
             return false;
         };
         let sym_scope = scoping.symbol_scope_id(sym_id);
         scoping.scope_ancestors(sym_scope).any(|s| s == fn_scope)
+    }
+
+    fn symbol_is_in_enclosing_runtime_fn(&self, sym_id: SymbolId) -> bool {
+        let Some(scoping) = self.scoping else {
+            return false;
+        };
+        if self.enclosing_fn_scopes.is_empty() {
+            return false;
+        }
+        let sym_scope = scoping.symbol_scope_id(sym_id);
+        scoping
+            .scope_ancestors(sym_scope)
+            .any(|s| self.enclosing_fn_scopes.contains(&s))
     }
 
     fn resolve_ref_symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
@@ -491,6 +514,14 @@ impl<'c> BindingEnv<'c> {
                     return Err(TsError::lower(
                         span,
                         format!("cannot access local variable `{name}` before initialization"),
+                    ));
+                }
+                if self.symbol_is_in_enclosing_runtime_fn(sym_id) {
+                    return Err(TsError::lower(
+                        span,
+                        format!(
+                            "nested runtime callback cannot capture local variable `{name}` from enclosing runtime function (use `ctx.vars.<name>` or `setUserData` to share runtime state)"
+                        ),
                     ));
                 }
                 // Resolved to an enclosing compile-time scope -> capture only if pure JSON.
@@ -646,13 +677,33 @@ impl<'c> BindingEnv<'c> {
     }
 
     /// Validate an explicit global variable write (`ctx.vars.NAME = ...`, `ctx.vars["NAME"] = ...`,
-    /// `ctx.setVar("NAME", ...)`). Rejects undeclared names so typos cannot silently turn into locals.
+    /// `ctx.setVar("NAME", ...)`). Rejects undeclared names and read-only built-ins.
     pub(super) fn validate_global_write(
         &self,
         raw_name: &str,
         span: TsSpan,
     ) -> Result<String, TsError> {
         let clean = raw_name.strip_prefix('$').unwrap_or(raw_name);
+        if let Some(bv) = BuiltinVar::from_name(clean) {
+            if matches!(
+                bv,
+                BuiltinVar::CmdLine
+                    | BuiltinVar::ExeDir
+                    | BuiltinVar::ExePath
+                    | BuiltinVar::ExeFile
+                    | BuiltinVar::Temp
+                    | BuiltinVar::PluginsDir
+                    | BuiltinVar::HwndParent
+                    | BuiltinVar::Click
+                    | BuiltinVar::OrigOutDir
+            ) {
+                return Err(TsError::lower(
+                    span,
+                    format!("cannot write to read-only built-in variable `ctx.vars.{clean}`"),
+                ));
+            }
+            return Ok(clean.to_string());
+        }
         if self.is_declared_global(clean) {
             Ok(clean.to_string())
         } else {

@@ -94,7 +94,7 @@ func TestEdgesJSON(t *testing.T) {
 func TestByteArrayNotBase64(t *testing.T) {
 	entry := FileEntrySpec{
 		Dest:        "$INSTDIR\\raw.bin",
-		InlineBytes: ByteArray{0, 65, 255},
+		InlineBytes: ByteArrayPtr([]byte{0, 65, 255}),
 	}
 	b, err := json.Marshal(entry)
 	if err != nil {
@@ -108,7 +108,7 @@ func TestByteArrayNotBase64(t *testing.T) {
 	if err := json.Unmarshal(b, &decoded); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(decoded.InlineBytes) != 3 || decoded.InlineBytes[0] != 0 || decoded.InlineBytes[1] != 65 || decoded.InlineBytes[2] != 255 {
+	if decoded.InlineBytes == nil || len(*decoded.InlineBytes) != 3 || (*decoded.InlineBytes)[0] != 0 || (*decoded.InlineBytes)[1] != 65 || (*decoded.InlineBytes)[2] != 255 {
 		t.Fatalf("unexpected decoded bytes: %v", decoded.InlineBytes)
 	}
 }
@@ -339,12 +339,12 @@ func TestCanvasAndUIActionsAndScriptBlock(t *testing.T) {
 		`"value":"0.95"`,
 		`"op":9`,
 		`"action":15`,
-		`"accent_color":{"type":"int","value":-2}`,
-		`"accent_color":{"type":"int","value":-1}`,
-		`"dialog_op":"create"`,
-		`"menu_op":"show"`,
+		`"accentColor":{"type":"int","value":-2}`,
+		`"accentColor":{"type":"int","value":-1}`,
+		`"dialogOp":"create"`,
+		`"menuOp":"show"`,
 		`"type":"langDialog"`,
-		`"info_op":"getAccountType"`,
+		`"infoOp":"getAccountType"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %s in JSON: %s", want, s)
@@ -719,29 +719,96 @@ func TestRegressionsCanonicalKeysBOMExit2SchemaAndConflicts(t *testing.T) {
 		t.Fatal("expected Validate to fail on exit code 2")
 	}
 
-	// 4. Case-insensitive duplicate user function panics
-	func() {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected panic on case-insensitive duplicate function name")
-			}
-		}()
-		NewInstaller("Dup").
-			Function("MyFunc", nil, func(s *ScriptBuilder) {}).
-			Function("myfunc", nil, func(s *ScriptBuilder) {})
-	}()
+	// 4. Case-insensitive duplicate user function records sticky error (zero panic!)
+	dup := NewInstaller("Dup").
+		Function("MyFunc", nil, func(s *ScriptBuilder) {}).
+		Function("myfunc", nil, func(s *ScriptBuilder) {})
+	if dup.Err() == nil {
+		t.Fatal("SYN-GO-01: expected sticky error on case-insensitive duplicate function name")
+	}
+	if _, err := dup.ToSDKRequestJSON(); err == nil {
+		t.Fatal("SYN-GO-01: ToSDKRequestJSON must surface sticky duplicate-function error")
+	}
 
-	// 5. Double RunScript panics
-	func() {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected panic on double RunScript")
-			}
-		}()
-		NewInstaller("DoubleRun").
-			RunScript(NewScriptBlock("ctx.ui.detailPrint('a');", nil)).
-			RunScript(NewScriptBlock("ctx.ui.detailPrint('b');", nil))
-	}()
+	// 5. Double RunScript records sticky error (zero panic!)
+	doubleRun := NewInstaller("DoubleRun").
+		RunScript(NewScriptBlock("ctx.ui.detailPrint('a');", nil)).
+		RunScript(NewScriptBlock("ctx.ui.detailPrint('b');", nil))
+	if doubleRun.Err() == nil {
+		t.Fatal("SYN-GO-01: expected sticky error on double RunScript")
+	}
+	if _, err := doubleRun.TryBuildSpec(); err == nil {
+		t.Fatal("SYN-GO-01: TryBuildSpec must surface sticky double-RunScript error")
+	}
+
+	// 5b. Non-finite FloatExpr and CanvasBuilder float record error without panicking
+	nanExpr := FloatExpr(math.NaN())
+	if nanExpr.Err() == nil {
+		t.Fatal("SYN-GO-01: FloatExpr(NaN) must record deferred error instead of panicking")
+	}
+	if _, err := json.Marshal(nanExpr); err == nil {
+		t.Fatal("SYN-GO-01: json.Marshal(FloatExpr(NaN)) must fail")
+	}
+	nanInst := NewInstaller("NanCanvas").Steps(func(s *ScriptBuilder) {
+		s.CanvasID("hero", func(c *CanvasBuilder) {
+			c.Clear(0x000000, math.Inf(1))
+		})
+	})
+	if nanInst.Err() == nil {
+		t.Fatal("SYN-GO-01: CanvasBuilder non-finite float must propagate sticky error to InstallerBuilder")
+	}
+
+	// 5c. SYN-GO-02..04: InlineText/InlineBytes/InlineBase64, Callbacks(), Ptr[T], multi-RunOptions merge, StrictEq/StrictNe
+	ergo := NewInstaller("ErgoGo").
+		InlineText("hello world", `$INSTDIR\hello.txt`).
+		InlineBytes([]byte{1, 2, 3}, `$INSTDIR\bytes.bin`).
+		InlineBase64("aGVsbG8=", `$INSTDIR\b64.txt`).
+		Callbacks(func(cb *CallbacksBuilder) {
+			cb.OnInit(func(s *ScriptBuilder) {
+				s.DetailPrint(Str("via CallbacksBuilder"))
+			})
+			cb.OnGuiEndFunc("cleanupGui")
+		}).
+		OnUserAbortFunc("handleAbort").
+		Section("Core", func(sec *SectionBuilder) {
+			sec.InlineText("sec text", `$INSTDIR\sec.txt`).
+				Steps(func(s *ScriptBuilder) {
+					s.If(StrictEq(Var("A"), Int(1)), func(t *ScriptBuilder) {
+						t.ShellExecWith(Str("open"), Path(`$INSTDIR\app.exe`), ShellExecOptions{Wait: true})
+					})
+					s.CanvasID("c", func(c *CanvasBuilder) {
+						c.DrawTextStyled("Hi", 0, 0, 100, 20, 0xFFFFFF, DrawTextOptions{Bold: true})
+					})
+				})
+		})
+	if ergo.Err() != nil {
+		t.Fatalf("unexpected sticky error on ergo installer: %v", ergo.Err())
+	}
+	ergoSpec := ergo.BuildSpec()
+	if ergoSpec.Files[0].Dest != `$INSTDIR\hello.txt` || *ergoSpec.Files[0].InlineText != "hello world" {
+		t.Fatalf("SYN-GO-02: InlineText mismatch: %+v", ergoSpec.Files[0])
+	}
+	if ergoSpec.Files[2].Dest != `$INSTDIR\b64.txt` || *ergoSpec.Files[2].InlineBase64 != "aGVsbG8=" {
+		t.Fatalf("SYN-GO-02: InlineBase64 mismatch: %+v", ergoSpec.Files[2])
+	}
+	if ergoSpec.Callbacks == nil || ergoSpec.Callbacks.OnInit == nil || ergoSpec.Callbacks.OnUserAbort.FuncName != "handleAbort" {
+		t.Fatalf("SYN-GO-03: Callbacks mismatch: %+v", ergoSpec.Callbacks)
+	}
+	// Multi-RunOptions merge (no longer silently dropping opts[1:])
+	mergedReqRaw, err := ergo.ToSDKRequestJSON(
+		RunOptions{Arch: ArchX64, Level: Ptr(uint32(5))},
+		RunOptions{Out: "dist/out.exe", Solid: Ptr(true)},
+	)
+	if err != nil {
+		t.Fatalf("ToSDKRequestJSON multi-opts: %v", err)
+	}
+	mergedStr := string(mergedReqRaw)
+	if !strings.Contains(mergedStr, `"arch": "x64"`) ||
+		!strings.Contains(mergedStr, `"out": "dist/out.exe"`) ||
+		!strings.Contains(mergedStr, `"solid": true`) ||
+		!strings.Contains(mergedStr, `"level": 5`) {
+		t.Fatalf("SYN-GO-04: RunOptions merge dropped fields: %s", mergedStr)
+	}
 
 	// 6. StepsRaw preserves prior $script in Run instead of dropping it
 	sec := NewInstaller("Preserve").
@@ -754,7 +821,7 @@ func TestRegressionsCanonicalKeysBOMExit2SchemaAndConflicts(t *testing.T) {
 		t.Fatalf("expected StepsRaw to preserve prior $script in Run, got steps=%+v run=%+v", sec.Steps, sec.Run)
 	}
 
-	// 7. Live Schema() helper
+	// 7. Live Schema() and Doctor() capabilities
 	exe := testRsisPath(t)
 	schemaStr, err := Schema(context.Background(), RunOptions{RsisPath: exe})
 	if err != nil {
@@ -762,5 +829,12 @@ func TestRegressionsCanonicalKeysBOMExit2SchemaAndConflicts(t *testing.T) {
 	}
 	if !strings.Contains(schemaStr, "$schema") {
 		t.Fatalf("expected JSON Schema output, got %.120s", schemaStr)
+	}
+	doc, err := Doctor(context.Background(), RunOptions{RsisPath: exe})
+	if err != nil {
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	if !doc.Capabilities["inlineBase64"] || len(doc.SupportedProtocols) == 0 {
+		t.Fatalf("PROTO-06: expected Doctor capabilities & supportedProtocols, got %+v", doc)
 	}
 }

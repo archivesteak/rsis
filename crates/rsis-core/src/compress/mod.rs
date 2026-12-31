@@ -28,6 +28,7 @@ pub use framing::{
     decompress_chunk, decompress_chunk_to_writer, decompress_chunk_with_consumed, decompress_raw,
     parse_chunk_header, ChunkCompressPolicy, ChunkHeader, NonSolidReader, SolidStreamReader,
     StreamDecoder, CHUNK_HEADER_SIZE, CHUNK_LEN_MASK_64, COMPRESSED_FLAG_64, MAX_CHUNK_LEN,
+    MAX_STREAM_CHUNK_LEN,
 };
 
 /// Default Zstandard compression level (`3`).

@@ -92,8 +92,8 @@ class PeBuilder {
     var subsystemVersion: Pair<Int, Int>? = null
     private val manifestAppends = mutableListOf<ManifestAppendSpec>()
     private val extraIcons = mutableListOf<ExtraIconSpec>()
-    private var versionInfoSpec: VersionInfoSpec? = null
-    private var brandingSpec: BrandingSpec? = null
+    private var versionInfoBuilder: VersionInfoBuilder? = null
+    private var brandingBuilder: BrandingBuilder? = null
 
     fun manifestAppend(xpath: String, xml: String) {
         manifestAppends.add(ManifestAppendSpec(xpath, xml))
@@ -104,11 +104,13 @@ class PeBuilder {
     }
 
     fun versionInfo(block: VersionInfoBuilder.() -> Unit) {
-        versionInfoSpec = VersionInfoBuilder().apply(block).build()
+        val b = versionInfoBuilder ?: VersionInfoBuilder().also { versionInfoBuilder = it }
+        b.apply(block)
     }
 
     fun branding(block: BrandingBuilder.() -> Unit) {
-        brandingSpec = BrandingBuilder().apply(block).build()
+        val b = brandingBuilder ?: BrandingBuilder().also { brandingBuilder = it }
+        b.apply(block)
     }
 
     fun build(): PeSpec = PeSpec(
@@ -124,11 +126,11 @@ class PeBuilder {
         segmentHeap = segmentHeap,
         activeCodePage = activeCodePage,
         customManifestAppends = manifestAppends.toList(),
-        versionInfo = versionInfoSpec,
+        versionInfo = versionInfoBuilder?.build(),
         icon = icon,
         uninstallIcon = uninstallIcon,
         extraIcons = extraIcons.toList(),
-        branding = brandingSpec,
+        branding = brandingBuilder?.build(),
         crcCheck = crcCheck,
         allowSkipFiles = allowSkipFiles,
         dllCharacteristicsAdd = dllCharacteristicsAdd,
@@ -249,7 +251,7 @@ class ControlBuilder(
     var fit: ImageFit = ImageFit.CONTAIN
     var value: Int = 0
     var min: Int = 0
-    var max: Int = 100
+    var max: Int = 0
     var marquee: Boolean = false
     var disabled: Boolean = false
     var hidden: Boolean = false
@@ -859,6 +861,16 @@ class PageBuilder(
     private var onShowHandler: CallbackHandler? = null
     private var onLeaveHandler: CallbackHandler? = null
 
+    private fun assignRootLayout(node: LayoutContainer): LayoutContainer {
+        if (layout != null) {
+            throw IllegalStateException(
+                "PageBuilder already has a root layout container; nest additional containers inside the root layout."
+            )
+        }
+        layout = node
+        return node
+    }
+
     fun column(
         id: String? = null,
         gap: Int = 0,
@@ -875,10 +887,12 @@ class PageBuilder(
         gradientTo: Long? = null,
         gradientAngle: Int = 0,
         block: LayoutContainerBuilder.() -> Unit = {}
-    ): LayoutContainer = LayoutContainerBuilder(
-        LayoutContainerKind.COLUMN, registry, isUninstall, id, gap, padding, margin, align, justify,
-        0, flex, width, height, 0, 0, 0, 0, 0, bgColor, borderColor, borderRadius, gradientTo, gradientAngle
-    ).apply(block).build().also { if (layout == null) layout = it }
+    ): LayoutContainer = assignRootLayout(
+        LayoutContainerBuilder(
+            LayoutContainerKind.COLUMN, registry, isUninstall, id, gap, padding, margin, align, justify,
+            0, flex, width, height, 0, 0, 0, 0, 0, bgColor, borderColor, borderRadius, gradientTo, gradientAngle
+        ).apply(block).build()
+    )
 
     fun row(
         id: String? = null,
@@ -896,10 +910,12 @@ class PageBuilder(
         gradientTo: Long? = null,
         gradientAngle: Int = 0,
         block: LayoutContainerBuilder.() -> Unit = {}
-    ): LayoutContainer = LayoutContainerBuilder(
-        LayoutContainerKind.ROW, registry, isUninstall, id, gap, padding, margin, align, justify,
-        0, flex, width, height, 0, 0, 0, 0, 0, bgColor, borderColor, borderRadius, gradientTo, gradientAngle
-    ).apply(block).build().also { if (layout == null) layout = it }
+    ): LayoutContainer = assignRootLayout(
+        LayoutContainerBuilder(
+            LayoutContainerKind.ROW, registry, isUninstall, id, gap, padding, margin, align, justify,
+            0, flex, width, height, 0, 0, 0, 0, 0, bgColor, borderColor, borderRadius, gradientTo, gradientAngle
+        ).apply(block).build()
+    )
 
     fun grid(
         columns: Int,
@@ -911,9 +927,11 @@ class PageBuilder(
         justify: LayoutJustify = LayoutJustify.START,
         flex: Int = 0,
         block: LayoutContainerBuilder.() -> Unit = {}
-    ): LayoutContainer = LayoutContainerBuilder(
-        LayoutContainerKind.GRID, registry, isUninstall, id, gap, padding, margin, align, justify, columns, flex
-    ).apply(block).build().also { if (layout == null) layout = it }
+    ): LayoutContainer = assignRootLayout(
+        LayoutContainerBuilder(
+            LayoutContainerKind.GRID, registry, isUninstall, id, gap, padding, margin, align, justify, columns, flex
+        ).apply(block).build()
+    )
 
     fun stack(
         id: String? = null,
@@ -923,9 +941,11 @@ class PageBuilder(
         width: Int = 0,
         height: Int = 0,
         block: LayoutContainerBuilder.() -> Unit = {}
-    ): LayoutContainer = LayoutContainerBuilder(
-        LayoutContainerKind.STACK, registry, isUninstall, id, 0, padding, margin, flex = flex, width = width, height = height
-    ).apply(block).build().also { if (layout == null) layout = it }
+    ): LayoutContainer = assignRootLayout(
+        LayoutContainerBuilder(
+            LayoutContainerKind.STACK, registry, isUninstall, id, 0, padding, margin, flex = flex, width = width, height = height
+        ).apply(block).build()
+    )
 
     fun card(
         id: String? = null,
@@ -941,11 +961,13 @@ class PageBuilder(
         gradientTo: Long? = null,
         gradientAngle: Int = 0,
         block: LayoutContainerBuilder.() -> Unit = {}
-    ): LayoutContainer = LayoutContainerBuilder(
-        LayoutContainerKind.CARD, registry, isUninstall, id, gap, padding, margin, flex = flex,
-        width = width, height = height, bgColor = bgColor, borderColor = borderColor,
-        borderRadius = borderRadius, gradientTo = gradientTo, gradientAngle = gradientAngle
-    ).apply(block).build().also { if (layout == null) layout = it }
+    ): LayoutContainer = assignRootLayout(
+        LayoutContainerBuilder(
+            LayoutContainerKind.CARD, registry, isUninstall, id, gap, padding, margin, flex = flex,
+            width = width, height = height, bgColor = bgColor, borderColor = borderColor,
+            borderRadius = borderRadius, gradientTo = gradientTo, gradientAngle = gradientAngle
+        ).apply(block).build()
+    )
 
     fun control(id: String, kind: CustomControlKind, block: ControlBuilder.() -> Unit = {}): CustomControlSpec {
         val spec = ControlBuilder(id, kind, registry, isUninstall).apply(block).build()
@@ -1065,10 +1087,10 @@ class UiBuilder(
     var fileErrorText: FileErrorTextSpec? = null
     var enableLastPageCancel: Boolean = false
     var uninstEnableLastPageCancel: Boolean = false
-    private var welcomeSpec: WelcomePageSpec? = null
-    private var licenseSpec: LicensePageSpec? = null
-    private var startMenuSpec: StartMenuSpec? = null
-    private var finishSpec: FinishPageSpec? = null
+    private var welcomeBuilder: WelcomeBuilder? = null
+    private var licenseBuilder: LicenseBuilder? = null
+    private var startMenuBuilder: StartMenuBuilder? = null
+    private var finishBuilder: FinishBuilder? = null
     private val pages = mutableListOf<SpecPage>()
 
     fun windowSize(width: Int, height: Int) {
@@ -1080,19 +1102,23 @@ class UiBuilder(
     }
 
     fun welcome(block: WelcomeBuilder.() -> Unit) {
-        welcomeSpec = WelcomeBuilder().apply(block).build()
+        val b = welcomeBuilder ?: WelcomeBuilder().also { welcomeBuilder = it }
+        b.apply(block)
     }
 
     fun license(block: LicenseBuilder.() -> Unit) {
-        licenseSpec = LicenseBuilder().apply(block).build()
+        val b = licenseBuilder ?: LicenseBuilder().also { licenseBuilder = it }
+        b.apply(block)
     }
 
     fun startMenu(block: StartMenuBuilder.() -> Unit) {
-        startMenuSpec = StartMenuBuilder().apply(block).build()
+        val b = startMenuBuilder ?: StartMenuBuilder().also { startMenuBuilder = it }
+        b.apply(block)
     }
 
     fun finish(block: FinishBuilder.() -> Unit) {
-        finishSpec = FinishBuilder().apply(block).build()
+        val b = finishBuilder ?: FinishBuilder().also { finishBuilder = it }
+        b.apply(block)
     }
 
     fun page(kind: PageKind, block: PageBuilder.() -> Unit = {}) {
@@ -1148,10 +1174,10 @@ class UiBuilder(
         buttonTexts = buttonTexts,
         spaceTexts = spaceTexts,
         fileErrorText = fileErrorText,
-        welcome = welcomeSpec,
-        license = licenseSpec,
-        startMenu = startMenuSpec,
-        finish = finishSpec,
+        welcome = welcomeBuilder?.build(),
+        license = licenseBuilder?.build(),
+        startMenu = startMenuBuilder?.build(),
+        finish = finishBuilder?.build(),
         pages = pages.toList(),
         enableLastPageCancel = enableLastPageCancel,
         uninstEnableLastPageCancel = uninstEnableLastPageCancel
@@ -1239,6 +1265,24 @@ class SectionBuilder(
         files.add(
             FileEntrySpec(
                 inlineBytes = bytes,
+                dest = dest,
+                overwrite = overwrite,
+                reserve = reserve,
+                noCompress = noCompress
+            )
+        )
+    }
+
+    fun inlineBase64(
+        base64: String,
+        dest: String,
+        overwrite: OverwriteMode = OverwriteMode.ON,
+        reserve: Boolean = false,
+        noCompress: Boolean = false
+    ) {
+        files.add(
+            FileEntrySpec(
+                inlineBase64 = base64,
                 dest = dest,
                 overwrite = overwrite,
                 reserve = reserve,
@@ -1626,9 +1670,9 @@ class InstallerBuilder(var name: String) {
     var autoUninstall: Boolean? = null
 
     private val functionRegistry = FunctionRegistry()
-    private var compressionSpec: CompressionSpec = CompressionSpec()
-    private var peSpec: PeSpec = PeSpec()
-    private var uiSpec: UiSpec = UiSpec()
+    private val compressionBuilder = CompressionBuilder()
+    private val peBuilder = PeBuilder()
+    private val uiBuilder = UiBuilder(functionRegistry, isUninstall = false)
     private val languages = mutableListOf<SpecLanguage>()
     private val langStrings = linkedMapOf<String, MutableMap<String, String>>()
     private val licenseLangStrings = linkedMapOf<String, MutableMap<String, String>>()
@@ -1643,35 +1687,38 @@ class InstallerBuilder(var name: String) {
     private val envVars = mutableListOf<EnvVarSpec>()
     private val statements = mutableListOf<Stmt>()
     private var scriptOverride: ScriptBody? = null
-    private var arpSpec: ArpSpec? = null
-    private var upgradeSpec: UpgradeSpec? = null
-    private var uninstallSpec: UninstallSpec? = null
+    private var arpBuilder: ArpBuilder? = null
+    private var upgradeBuilder: UpgradeBuilder? = null
+    private var uninstallBuilder: UninstallBuilder? = null
     private val variables = linkedMapOf<String, String>()
-    private var callbacksSpec: SpecCallbacks = SpecCallbacks()
-    private var uninstallCallbacksSpec: SpecCallbacks = SpecCallbacks()
+    private val callbacksBuilder = CallbacksBuilder(functionRegistry, isUninstall = false)
+    private val uninstallCallbacksBuilder = CallbacksBuilder(functionRegistry, isUninstall = true)
 
     fun compression(block: CompressionBuilder.() -> Unit) {
-        compressionSpec = CompressionBuilder().apply(block).build()
+        compressionBuilder.apply(block)
     }
 
     fun pe(block: PeBuilder.() -> Unit) {
-        peSpec = PeBuilder().apply(block).build()
+        peBuilder.apply(block)
     }
 
     fun ui(block: UiBuilder.() -> Unit) {
-        uiSpec = UiBuilder(functionRegistry, isUninstall = false).apply(block).build()
+        uiBuilder.apply(block)
     }
 
     fun arp(block: ArpBuilder.() -> Unit) {
-        arpSpec = ArpBuilder().apply(block).build()
+        val b = arpBuilder ?: ArpBuilder().also { arpBuilder = it }
+        b.apply(block)
     }
 
     fun upgrade(block: UpgradeBuilder.() -> Unit) {
-        upgradeSpec = UpgradeBuilder().apply(block).build()
+        val b = upgradeBuilder ?: UpgradeBuilder().also { upgradeBuilder = it }
+        b.apply(block)
     }
 
     fun uninstall(block: UninstallBuilder.() -> Unit) {
-        uninstallSpec = UninstallBuilder(functionRegistry).apply(block).build()
+        val b = uninstallBuilder ?: UninstallBuilder(functionRegistry).also { uninstallBuilder = it }
+        b.apply(block)
     }
 
     fun installDirRegKey(root: RegRoot, subkey: String, valueName: String, autoWrite: Boolean = true) {
@@ -1734,6 +1781,16 @@ class InstallerBuilder(var name: String) {
         noCompress: Boolean = false
     ) {
         files.add(FileEntrySpec(inlineBytes = bytes, dest = dest, overwrite = overwrite, reserve = reserve, noCompress = noCompress))
+    }
+
+    fun inlineBase64(
+        base64: String,
+        dest: String,
+        overwrite: OverwriteMode = OverwriteMode.ON,
+        reserve: Boolean = false,
+        noCompress: Boolean = false
+    ) {
+        files.add(FileEntrySpec(inlineBase64 = base64, dest = dest, overwrite = overwrite, reserve = reserve, noCompress = noCompress))
     }
 
     fun filesGlob(
@@ -1851,11 +1908,11 @@ class InstallerBuilder(var name: String) {
     }
 
     fun callbacks(block: CallbacksBuilder.() -> Unit) {
-        callbacksSpec = CallbacksBuilder(functionRegistry, isUninstall = false).apply(block).build()
+        callbacksBuilder.apply(block)
     }
 
     fun uninstallCallbacks(block: CallbacksBuilder.() -> Unit) {
-        uninstallCallbacksSpec = CallbacksBuilder(functionRegistry, isUninstall = true).apply(block).build()
+        uninstallCallbacksBuilder.apply(block)
     }
 
     fun build(): InstallerSpec = InstallerSpec(
@@ -1880,9 +1937,9 @@ class InstallerBuilder(var name: String) {
         showUninstDetails = showUninstDetails,
         allowRootDir = allowRootDir,
         fileBufSizeMb = fileBufSizeMb,
-        compression = compressionSpec,
-        pe = peSpec,
-        ui = uiSpec,
+        compression = compressionBuilder.build(),
+        pe = peBuilder.build(),
+        ui = uiBuilder.build(),
         languages = languages.toList(),
         langStrings = langStrings.entries.associateTo(LinkedHashMap()) { (k, v) -> k to LinkedHashMap(v) },
         licenseLangStrings = licenseLangStrings.entries.associateTo(LinkedHashMap()) { (k, v) -> k to LinkedHashMap(v) },
@@ -1899,14 +1956,14 @@ class InstallerBuilder(var name: String) {
         shortcuts = shortcuts.toList(),
         envVars = envVars.toList(),
         steps = scriptOverride ?: if (statements.isNotEmpty()) ScriptBody.Statements(statements.toList()) else null,
-        arp = arpSpec,
-        upgrade = upgradeSpec,
-        uninstall = uninstallSpec,
+        arp = arpBuilder?.build(),
+        upgrade = upgradeBuilder?.build(),
+        uninstall = uninstallBuilder?.build(),
         autoUninstall = autoUninstall,
         variables = LinkedHashMap(variables),
         functions = functionRegistry.installFunctions(),
         uninstallFunctions = functionRegistry.uninstallFunctions(),
-        callbacks = callbacksSpec,
-        uninstallCallbacks = uninstallCallbacksSpec
+        callbacks = callbacksBuilder.build(),
+        uninstallCallbacks = uninstallCallbacksBuilder.build()
     )
 }

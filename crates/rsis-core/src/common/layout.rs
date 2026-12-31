@@ -1,8 +1,8 @@
 //! Zero-dependency pure-Rust Flexbox / Stack / Grid layout engine for RSIS declarative screens.
 //!
 //! Shared between the compiler (compile-time validation & tests) and `rsis-stub` (live `WM_INITDIALOG`
-//! and `WM_SIZE` reflow on DPI-scaled and resizable Win32 windows). Compiles under `stub-core`
-//! with zero `serde` or `unsafe` code.
+//! and `WM_SIZE` reflow on DPI-scaled and resizable Win32 windows). Compiles with
+//! `default-features = false` with zero `serde` or `unsafe` code.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -150,11 +150,78 @@ pub struct LayoutNode {
 }
 
 impl LayoutNode {
-    pub fn write_to(&self, w: &mut CursorWriter) {
-        self.write_depth(w, 0);
+    /// Validate recursion depth (`<= MAX_LAYOUT_DEPTH`), grid columns, and child counts
+    /// (`<= MAX_LAYOUT_CHILDREN`) before serialization.
+    pub fn validate(&self) -> Result<(), ContainerError> {
+        self.validate_depth(0)
     }
 
-    fn write_depth(&self, w: &mut CursorWriter, depth: usize) {
+    fn validate_depth(&self, depth: usize) -> Result<(), ContainerError> {
+        if depth > MAX_LAYOUT_DEPTH {
+            return Err(ContainerError::LimitExceeded {
+                kind: "layout.depth",
+                limit: MAX_LAYOUT_DEPTH,
+            });
+        }
+        if (self.columns as usize) > MAX_LAYOUT_CHILDREN {
+            return Err(ContainerError::LimitExceeded {
+                kind: "layout.columns",
+                limit: MAX_LAYOUT_CHILDREN,
+            });
+        }
+        if self.children.len() > MAX_LAYOUT_CHILDREN {
+            return Err(ContainerError::LimitExceeded {
+                kind: "layout.children",
+                limit: MAX_LAYOUT_CHILDREN,
+            });
+        }
+        for ch in &self.children {
+            ch.validate_depth(depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Validate that every `control_index` referenced in this tree is `< control_count`.
+    pub fn validate_control_indices(&self, control_count: usize) -> Result<(), ContainerError> {
+        self.validate_control_indices_depth(control_count, 0)
+    }
+
+    fn validate_control_indices_depth(
+        &self,
+        control_count: usize,
+        depth: usize,
+    ) -> Result<(), ContainerError> {
+        if depth > MAX_LAYOUT_DEPTH {
+            return Err(ContainerError::LimitExceeded {
+                kind: "layout.depth",
+                limit: MAX_LAYOUT_DEPTH,
+            });
+        }
+        if let Some(idx) = self.control_index {
+            if (idx as usize) >= control_count {
+                return Err(ContainerError::InvalidLayout(
+                    "LayoutNode control_index exceeds page.controls length",
+                ));
+            }
+        }
+        for ch in &self.children {
+            ch.validate_control_indices_depth(control_count, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        self.validate()?;
+        self.write_depth(w, 0)
+    }
+
+    fn write_depth(&self, w: &mut CursorWriter, depth: usize) -> Result<(), ContainerError> {
+        if depth > MAX_LAYOUT_DEPTH {
+            return Err(ContainerError::LimitExceeded {
+                kind: "layout.depth",
+                limit: MAX_LAYOUT_DEPTH,
+            });
+        }
         w.write_u8(self.kind.to_u8());
         match self.control_index {
             Some(idx) => {
@@ -178,14 +245,11 @@ impl LayoutNode {
         w.write_u8(self.align.to_u8());
         w.write_u8(self.justify.to_u8());
         w.write_u16(self.columns);
-        if depth >= MAX_LAYOUT_DEPTH {
-            w.write_u32(0);
-            return;
-        }
-        w.write_u32(self.children.len() as u32);
+        w.try_write_count(self.children.len(), "layout.children")?;
         for ch in &self.children {
-            ch.write_depth(w, depth + 1);
+            ch.write_depth(w, depth + 1)?;
         }
+        Ok(())
     }
 
     pub fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
@@ -420,7 +484,11 @@ fn measure_node(node: &LayoutNode, avail_w: i32, metrics: LayoutMetrics, depth: 
             (w, h)
         }
         LayoutKind::Grid => {
-            let cols = (node.columns as usize).clamp(1, MAX_LAYOUT_CHILDREN);
+            let cols = if node.columns == 0 {
+                2
+            } else {
+                (node.columns as usize).min(MAX_LAYOUT_CHILDREN)
+            };
             let pad_t = metrics.sy(node.padding[0]).max(0);
             let pad_r = metrics.sx(node.padding[1]).max(0);
             let pad_b = metrics.sy(node.padding[2]).max(0);
@@ -700,7 +768,11 @@ fn layout_node(
             }
         }
         LayoutKind::Grid => {
-            let cols = (node.columns as usize).clamp(1, MAX_LAYOUT_CHILDREN);
+            let cols = if node.columns == 0 {
+                2
+            } else {
+                (node.columns as usize).min(MAX_LAYOUT_CHILDREN)
+            };
             let gap_x = metrics.sx(node.gap).max(0);
             let gap_y = metrics.sy(node.gap).max(0);
             let total_col_gaps = gap_x.saturating_mul((cols as i32).saturating_sub(1));
@@ -849,7 +921,7 @@ mod tests {
 
         // Binary roundtrip
         let mut w = CursorWriter::new();
-        tree.write_to(&mut w);
+        tree.write_to(&mut w).expect("encode layout tree");
         let bytes = w.into_vec();
         let mut r = CursorReader::new(&bytes);
         let decoded = LayoutNode::read_from(&mut r).expect("decode layout tree");
@@ -933,8 +1005,16 @@ mod tests {
             ..Default::default()
         };
         let mut w = CursorWriter::new();
-        tree.write_to(&mut w);
-        let bytes = w.into_vec();
+        assert!(tree.write_to(&mut w).is_err());
+        // Craft raw bytes with extreme columns to verify decode cap as well.
+        let mut valid_tree = tree.clone();
+        valid_tree.columns = 2;
+        let mut w2 = CursorWriter::new();
+        valid_tree.write_to(&mut w2).expect("encode valid layout");
+        let mut bytes = w2.into_vec();
+        // Patch columns u16 (precedes children count u32 + single child).
+        let cols_off = 1 + 1 + 2 * 4 + 2 + 2 + 2 * 8 + 1 + 1;
+        bytes[cols_off..cols_off + 2].copy_from_slice(&u16::MAX.to_le_bytes());
         let mut r = CursorReader::new(&bytes);
         assert!(LayoutNode::read_from(&mut r).is_err());
 

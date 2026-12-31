@@ -43,6 +43,13 @@ public sealed class RsisStmt
 /// <summary>Portable <c>$script</c> block compiled by the shared RSIS script engine.</summary>
 public sealed class ScriptBlock
 {
+    /// <summary>Parameterless constructor for JSON deserialization.</summary>
+    [JsonConstructor]
+    public ScriptBlock()
+    {
+        Code = string.Empty;
+    }
+
     /// <summary>Creates a new portable script block.</summary>
     /// <param name="code">Script source (bare body, arrow function, function expression, or method shorthand).</param>
     /// <param name="bindings">Optional compile-time constant bindings.</param>
@@ -435,8 +442,8 @@ public sealed class ScriptBuilder
     {
         ["type"] = "if",
         ["cond"] = cond.ToJsonObject(),
-        ["then_body"] = StmtsToJson(CaptureChild(thenBody)),
-        ["else_body"] = new JsonArray(),
+        ["thenBody"] = StmtsToJson(CaptureChild(thenBody)),
+        ["elseBody"] = new JsonArray(),
     });
 
     /// <summary>Conditional branch with else block (<c>if</c> / <c>else</c>).</summary>
@@ -444,15 +451,15 @@ public sealed class ScriptBuilder
     {
         ["type"] = "if",
         ["cond"] = cond.ToJsonObject(),
-        ["then_body"] = StmtsToJson(CaptureChild(thenBody)),
-        ["else_body"] = StmtsToJson(CaptureChild(elseBody)),
+        ["thenBody"] = StmtsToJson(CaptureChild(thenBody)),
+        ["elseBody"] = StmtsToJson(CaptureChild(elseBody)),
     });
 
     /// <summary>Iterates over a list expression (<c>forEach</c>).</summary>
     public ScriptBuilder ForEach(string itemVar, RsisExpr iterable, Action<ScriptBuilder> body) => Add(new JsonObject
     {
         ["type"] = "forEach",
-        ["item_var"] = itemVar,
+        ["itemVar"] = itemVar,
         ["iterable"] = iterable.ToJsonObject(),
         ["body"] = StmtsToJson(CaptureChild(body)),
     });
@@ -474,10 +481,10 @@ public sealed class ScriptBuilder
         var obj = new JsonObject
         {
             ["type"] = "try",
-            ["try_body"] = StmtsToJson(CaptureChild(tryBody)),
-            ["catch_body"] = StmtsToJson(CaptureChild(catchBody)),
+            ["tryBody"] = StmtsToJson(CaptureChild(tryBody)),
+            ["catchBody"] = StmtsToJson(CaptureChild(catchBody)),
         };
-        if (catchVar is not null) obj["catch_var"] = catchVar;
+        if (catchVar is not null) obj["catchVar"] = catchVar;
         return Add(obj);
     }
 
@@ -569,7 +576,7 @@ public sealed class ScriptBuilder
         ["dest"] = dest.ToJsonObject(),
         ["overwrite"] = RsisEnumMaps.ToWire(RsisEnumMaps.OverwriteModeMap, overwrite),
         ["reserve"] = reserve,
-        ["no_compress"] = noCompress,
+        ["noCompress"] = noCompress,
     });
 
     /// <summary>Deletes a file (<c>deleteFile</c>).</summary>
@@ -577,7 +584,7 @@ public sealed class ScriptBuilder
     {
         ["type"] = "deleteFile",
         ["path"] = path.ToJsonObject(),
-        ["reboot_ok"] = rebootOk,
+        ["rebootOk"] = rebootOk,
     });
 
     /// <summary>Removes a directory (<c>rmDir</c>).</summary>
@@ -586,7 +593,7 @@ public sealed class ScriptBuilder
         ["type"] = "rmDir",
         ["path"] = path.ToJsonObject(),
         ["recursive"] = recursive,
-        ["reboot_ok"] = rebootOk,
+        ["rebootOk"] = rebootOk,
     });
 
     /// <summary>Renames or moves a file or directory (<c>rename</c>).</summary>
@@ -595,7 +602,7 @@ public sealed class ScriptBuilder
         ["type"] = "rename",
         ["source"] = source.ToJsonObject(),
         ["dest"] = dest.ToJsonObject(),
-        ["reboot_ok"] = rebootOk,
+        ["rebootOk"] = rebootOk,
     });
 
     /// <summary>Copies files (<c>copyFiles</c>).</summary>
@@ -605,7 +612,7 @@ public sealed class ScriptBuilder
         ["source"] = source.ToJsonObject(),
         ["dest"] = dest.ToJsonObject(),
         ["silent"] = silent,
-        ["files_only"] = filesOnly,
+        ["filesOnly"] = filesOnly,
     });
 
     /// <summary>Sets Win32 file attributes (<c>setFileAttributes</c>).</summary>
@@ -662,7 +669,7 @@ public sealed class ScriptBuilder
         ["type"] = "regDeleteKey",
         ["root"] = RsisEnumMaps.ToWire(RsisEnumMaps.RegRootMap, root),
         ["subkey"] = subkey.ToJsonObject(),
-        ["only_if_empty"] = onlyIfEmpty,
+        ["onlyIfEmpty"] = onlyIfEmpty,
     });
 
     // ------------------------------------------------------------------
@@ -782,14 +789,14 @@ public sealed class ScriptBuilder
             ["command"] = command.ToJsonObject(),
             ["wait"] = wait,
         };
-        if (exitCodeVar is not null) obj["exit_code_var"] = exitCodeVar;
+        if (exitCodeVar is not null) obj["exitCodeVar"] = exitCodeVar;
         return Add(obj);
     }
 
     /// <summary>Invokes ShellExecute (<c>shellExec</c>).</summary>
     public ScriptBuilder ShellExec(
         RsisExpr verb,
-        RsisExpr file,
+        RsisPath file,
         RsisExpr? parameters = null,
         ShowWindowCmd showCmd = ShowWindowCmd.ShowNormal,
         bool wait = false)
@@ -799,7 +806,7 @@ public sealed class ScriptBuilder
             ["type"] = "shellExec",
             ["verb"] = verb.ToJsonObject(),
             ["file"] = file.ToJsonObject(),
-            ["show_cmd"] = RsisEnumMaps.ToWire(RsisEnumMaps.ShowWindowCmdMap, showCmd),
+            ["showCmd"] = RsisEnumMaps.ToWire(RsisEnumMaps.ShowWindowCmdMap, showCmd),
             ["wait"] = wait,
         };
         if (parameters is not null) obj["params"] = parameters.ToJsonObject();
@@ -845,8 +852,8 @@ public sealed class ScriptBuilder
             ["flags"] = flags,
             ["text"] = text.ToJsonObject(),
         };
-        if (silentDefault.HasValue) obj["silent_default"] = silentDefault.Value;
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (silentDefault.HasValue) obj["silentDefault"] = silentDefault.Value;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -897,7 +904,7 @@ public sealed class ScriptBuilder
             ["action"] = action,
             ["args"] = ExprsToJson(args),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -1014,10 +1021,10 @@ public sealed class ScriptBuilder
         RsisExpr accentColor) => Add(new JsonObject
     {
         ["type"] = "uiSetTheme",
-        ["color_scheme"] = colorScheme.ToJsonObject(),
+        ["colorScheme"] = colorScheme.ToJsonObject(),
         ["backdrop"] = backdrop.ToJsonObject(),
         ["corner"] = corner.ToJsonObject(),
-        ["accent_color"] = accentColor.ToJsonObject(),
+        ["accentColor"] = accentColor.ToJsonObject(),
     });
 
     /// <summary>Sends a Win32 message to a UI control (<c>uiSendMessage</c>).</summary>
@@ -1033,10 +1040,10 @@ public sealed class ScriptBuilder
             ["type"] = "uiSendMessage",
             ["target"] = target.ToJsonObject(),
             ["msg"] = msg.ToJsonObject(),
-            ["w_param"] = wParam.ToJsonObject(),
-            ["l_param"] = lParam.ToJsonObject(),
+            ["wParam"] = wParam.ToJsonObject(),
+            ["lParam"] = lParam.ToJsonObject(),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -1046,9 +1053,9 @@ public sealed class ScriptBuilder
         var obj = new JsonObject
         {
             ["type"] = "uiRunAsync",
-            ["task_func"] = taskFunc,
+            ["taskFunc"] = taskFunc,
         };
-        if (onDoneFunc is not null) obj["on_done_func"] = onDoneFunc;
+        if (onDoneFunc is not null) obj["onDoneFunc"] = onDoneFunc;
         return Add(obj);
     }
 
@@ -1070,10 +1077,10 @@ public sealed class ScriptBuilder
         var obj = new JsonObject
         {
             ["type"] = "nsDialog",
-            ["dialog_op"] = RsisEnumMaps.ToWire(RsisEnumMaps.NsDialogOpMap, op),
+            ["dialogOp"] = RsisEnumMaps.ToWire(RsisEnumMaps.NsDialogOpMap, op),
             ["args"] = ExprsToJson(args ?? []),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -1083,10 +1090,10 @@ public sealed class ScriptBuilder
         var obj = new JsonObject
         {
             ["type"] = "startMenu",
-            ["menu_op"] = RsisEnumMaps.ToWire(RsisEnumMaps.StartMenuOpMap, op),
+            ["menuOp"] = RsisEnumMaps.ToWire(RsisEnumMaps.StartMenuOpMap, op),
             ["args"] = ExprsToJson(args ?? []),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -1098,7 +1105,7 @@ public sealed class ScriptBuilder
             ["type"] = "langDialog",
             ["args"] = ExprsToJson(args ?? []),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 
@@ -1108,9 +1115,9 @@ public sealed class ScriptBuilder
         var obj = new JsonObject
         {
             ["type"] = "userInfo",
-            ["info_op"] = RsisEnumMaps.ToWire(RsisEnumMaps.UserInfoOpMap, op),
+            ["infoOp"] = RsisEnumMaps.ToWire(RsisEnumMaps.UserInfoOpMap, op),
         };
-        if (resultVar is not null) obj["result_var"] = resultVar;
+        if (resultVar is not null) obj["resultVar"] = resultVar;
         return Add(obj);
     }
 }

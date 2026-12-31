@@ -2,9 +2,14 @@
 //!
 //! Uses zero `unsafe` code and preserves exact Windows `COMSPEC /C IF 1==1 ...` quoting semantics.
 
+use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsis_core::pak::OVERLAY_ALIGNMENT;
 
@@ -126,18 +131,59 @@ fn format_target_arg(is_windows: bool) -> String {
     }
 }
 
+fn temp_entropy_u64(seq: u64) -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    hasher.finish()
+}
+
+/// Atomically creates a brand-new uniquely named file (`create_new(true)`) inside `dir` using
+/// unpredictable OS-seeded entropy so concurrent or adversarial processes cannot pre-create or
+/// symlink-squat the temporary path.
+pub(crate) fn create_unique_temp_file(
+    dir: &Path,
+    prefix: &str,
+    ext: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..128 {
+        let seq = NEXT_HOOK_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let rand = temp_entropy_u64(seq);
+        let name = if ext.is_empty() {
+            format!("{prefix}_{pid}_{seq}_{rand:016x}")
+        } else {
+            format!("{prefix}_{pid}_{seq}_{rand:016x}.{ext}")
+        };
+        let path = if dir.as_os_str().is_empty() {
+            PathBuf::from(name)
+        } else {
+            dir.join(name)
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted retries creating unique temporary file",
+    ))
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let tmp_name = format!(
-        ".rsis_packhdr_tmp_{}_{}",
-        std::process::id(),
-        NEXT_HOOK_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp_path = match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
-    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(parent, ".rsis_packhdr_tmp", "tmp")?;
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush());
+    drop(tmp_file);
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -147,13 +193,6 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let res = std::fs::copy(&tmp_path, path).map(|_| ());
     let _ = std::fs::remove_file(&tmp_path);
     res
-}
-
-/// Generate a collision-free temporary file path in the system temp directory.
-pub(crate) fn make_unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
-    let seq = NEXT_HOOK_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.{ext}"))
 }
 
 /// Execute a `!packhdr` hook on the patched stub PE bytes, re-read the packed stub,
@@ -169,21 +208,17 @@ pub(crate) fn run_pack_hdr_hook(
     }
 
     let explicit_temp = !hook.temp_file.trim().is_empty();
-    let pack_path = if explicit_temp {
+    let guard = if explicit_temp {
         let p = PathBuf::from(&hook.temp_file);
-        if p.is_relative() {
+        let pack_path = if p.is_relative() {
             match hook_cwd {
                 Some(cwd) => cwd.join(p),
                 None => p,
             }
         } else {
             p
-        }
-    } else {
-        make_unique_temp_path("rsis_packhdr", "exe")
-    };
+        };
 
-    if explicit_temp {
         if let Some(parent) = pack_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|err| {
@@ -197,32 +232,55 @@ pub(crate) fn run_pack_hdr_hook(
                 })?;
             }
         }
-    }
 
-    let restore_bytes = if explicit_temp && pack_path.exists() {
-        Some(std::fs::read(&pack_path).map_err(|err| {
+        let restore_bytes = if pack_path.exists() {
+            Some(std::fs::read(&pack_path).map_err(|err| {
+                CompileError::io(
+                    format!(
+                        "backing up existing file '{}' for !packhdr",
+                        pack_path.display()
+                    ),
+                    err,
+                )
+            })?)
+        } else {
+            None
+        };
+
+        let guard = TempFileGuard::with_restore(pack_path, restore_bytes);
+        write_file_atomic(guard.path(), &pe_bytes_padded).map_err(|err| {
             CompileError::io(
                 format!(
-                    "backing up existing file '{}' for !packhdr",
-                    pack_path.display()
+                    "writing temporary stub PE '{}' for !packhdr",
+                    guard.path().display()
                 ),
                 err,
             )
-        })?)
+        })?;
+        guard
     } else {
-        None
+        let (tmp_path, mut tmp_file) =
+            create_unique_temp_file(&std::env::temp_dir(), "rsis_packhdr", "exe").map_err(
+                |err| {
+                    CompileError::io("creating temporary stub PE file for !packhdr", err)
+                },
+            )?;
+        let guard = TempFileGuard::new(tmp_path);
+        tmp_file
+            .write_all(&pe_bytes_padded)
+            .and_then(|()| tmp_file.flush())
+            .map_err(|err| {
+                CompileError::io(
+                    format!(
+                        "writing temporary stub PE '{}' for !packhdr",
+                        guard.path().display()
+                    ),
+                    err,
+                )
+            })?;
+        drop(tmp_file);
+        guard
     };
-
-    let guard = TempFileGuard::with_restore(pack_path, restore_bytes);
-    write_file_atomic(guard.path(), &pe_bytes_padded).map_err(|err| {
-        CompileError::io(
-            format!(
-                "writing temporary stub PE '{}' for !packhdr",
-                guard.path().display()
-            ),
-            err,
-        )
-    })?;
 
     let is_windows = cfg!(windows);
     let expanded_cmd = if hook.command.contains("%1") {
@@ -274,6 +332,15 @@ pub(crate) fn run_pack_hdr_hook(
             command: display_cmd,
             exit_code: Some(exit_code),
             detail: "packed stub PE file is empty".to_string(),
+        });
+    }
+
+    if let Err(err) = pe_rs::PeHeaders::parse(&packed) {
+        return Err(CompileError::HookFailed {
+            kind: "PackHdr",
+            command: display_cmd,
+            exit_code: Some(exit_code),
+            detail: format!("packed stub is not a valid PE executable: {err}"),
         });
     }
 
@@ -419,11 +486,38 @@ mod tests {
         );
     }
 
+    fn minimal_valid_pe64() -> Vec<u8> {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x94..0x96].copy_from_slice(&0x00F0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+        pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[0xB8..0xBC].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[0xBC..0xC0].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[0xD0..0xD4].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        pe[0xD4..0xD8].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        pe[0x104..0x108].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Section 0 header at 0x80 + 24 + 0xF0 = 0x188
+        pe[0x188..0x18E].copy_from_slice(b".text\0");
+        pe[0x190..0x194].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[0x198..0x19C].copy_from_slice(&0x0u32.to_le_bytes());
+        pe[0x19C..0x1A0].copy_from_slice(&0x0u32.to_le_bytes());
+        pe
+    }
+
     #[test]
     fn packhdr_preserves_preexisting_file_and_reports_stderr() {
-        let path = make_unique_temp_path("rsis_packhdr_preexist", "bin");
+        let (path, mut f) =
+            create_unique_temp_file(&std::env::temp_dir(), "rsis_packhdr_preexist", "bin")
+                .expect("create temp");
         let original = b"ORIGINAL_USER_DATA".to_vec();
-        std::fs::write(&path, &original).unwrap();
+        f.write_all(&original).unwrap();
+        drop(f);
         let hook = PackHdrHook {
             temp_file: path.to_string_lossy().into_owned(),
             #[cfg(windows)]
@@ -432,7 +526,7 @@ mod tests {
             command: "echo packer_boom >&2; exit 3".to_string(),
         };
         let mut warnings = Vec::new();
-        let pe = vec![0x4Du8, 0x5Au8, 0, 0];
+        let pe = minimal_valid_pe64();
         let _packed = run_pack_hdr_hook(pe, &hook, None, &mut warnings).expect("packhdr runs");
         assert!(
             warnings.iter().any(|w| w.contains("packer_boom")),
@@ -444,5 +538,19 @@ mod tests {
             "pre-existing explicit !packhdr file must be restored, not deleted"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn packhdr_rejects_corrupted_non_pe_output() {
+        let hook = PackHdrHook::from_command(
+            #[cfg(windows)]
+            "cmd /c echo not_a_pe > %1",
+            #[cfg(not(windows))]
+            "echo not_a_pe > %1",
+        );
+        let mut warnings = Vec::new();
+        let err = run_pack_hdr_hook(minimal_valid_pe64(), &hook, None, &mut warnings)
+            .expect_err("non-PE packhdr output must be rejected");
+        assert!(matches!(err, CompileError::HookFailed { kind: "PackHdr", .. }));
     }
 }

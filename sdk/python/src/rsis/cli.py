@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Mapping, Union
+from typing import Any, Literal, Mapping, Union, overload
 
 PROTOCOL_VERSION = "rsis-sdk/v1"
 SDK_LANGUAGE = "python"
@@ -40,6 +40,12 @@ class SectionReport:
     instruction_count: int
     lang_count: int
     manifest_uncompressed_bytes: int
+    const_count: int = 0
+    code_target_count: int = 0
+    ctl_colors_count: int = 0
+
+
+ProgramReport = SectionReport
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,7 @@ class BuildReport:
     uninstall: SectionReport | None = None
     warnings: list[str] = field(default_factory=list)
     echoes: list[str] = field(default_factory=list)
+    protocol: str = PROTOCOL_VERSION
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,8 @@ class DoctorReport:
     executable: str
     stubs_dir: str | None
     available_stubs: list[str] = field(default_factory=list)
+    supported_protocols: list[str] = field(default_factory=list)
+    capabilities: dict[str, bool] = field(default_factory=dict)
 
 
 class RsisSdkError(RuntimeError):
@@ -120,7 +129,7 @@ def discover_rsis(rsis_path: str | os.PathLike[str] | None = None) -> str:
     4. `rsis` (`rsis.exe` on Windows) on `PATH`
     """
     if rsis_path is not None:
-        candidate = os.fspath(rsis_path)
+        candidate = os.fspath(rsis_path).strip()
         if not candidate:
             raise RsisSdkError("Explicit rsis_path must not be empty")
         if not Path(candidate).is_file():
@@ -128,7 +137,7 @@ def discover_rsis(rsis_path: str | os.PathLike[str] | None = None) -> str:
         return str(Path(candidate))
 
     for env_name in ("RSIS_BIN", "RSIS_EXECUTABLE"):
-        env_val = os.environ.get(env_name)
+        env_val = (os.environ.get(env_name) or "").strip()
         if env_val:
             if Path(env_val).is_file():
                 return env_val
@@ -237,6 +246,9 @@ def _parse_section_report(data: Any) -> SectionReport | None:
         instruction_count=int(data.get("instruction_count", 0)),
         lang_count=int(data.get("lang_count", 0)),
         manifest_uncompressed_bytes=int(data.get("manifest_uncompressed_bytes", 0)),
+        const_count=int(data.get("const_count", 0)),
+        code_target_count=int(data.get("code_target_count", 0)),
+        ctl_colors_count=int(data.get("ctl_colors_count", 0)),
     )
 
 
@@ -244,6 +256,7 @@ def _run_cli(
     cmd: list[str],
     *,
     payload: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     stdin_bytes = (
         json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -256,7 +269,13 @@ def _run_cli(
             input=stdin_bytes,
             capture_output=True,
             check=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise RsisSdkError(
+            f"Execution of {cmd[0]} timed out after {timeout}s",
+            command=cmd,
+        ) from exc
     except OSError as exc:
         raise RsisSdkError(f"Failed to execute {cmd[0]}: {exc}", command=cmd) from exc
 
@@ -331,6 +350,7 @@ def build(
     dict_size: int | None = None,
     reproducible: bool = False,
     warnings_as_errors: bool = False,
+    timeout: float | None = None,
 ) -> BuildReport:
     """Compile an `Installer` or spec dict via `rsis sdk build`."""
     exe = discover_rsis(rsis_path)
@@ -351,7 +371,7 @@ def build(
     cmd = [exe, "sdk", "build", "--stdin"]
     if base_dir is not None:
         cmd.extend(["--base-dir", os.fspath(base_dir)])
-    proc = _run_cli(cmd, payload=request)
+    proc = _run_cli(cmd, payload=request, timeout=timeout)
     data = _decode_json(proc.stdout, proc.stderr, cmd=cmd, exit_code=proc.returncode)
     if proc.returncode != 0 or not data.get("ok", False):
         _raise_from_error_payload(
@@ -363,6 +383,7 @@ def build(
         )
     return BuildReport(
         ok=True,
+        protocol=str(data.get("protocol", PROTOCOL_VERSION)),
         frontend=str(data.get("frontend", "")),
         out_path=str(data.get("out_path", "")),
         target=str(data.get("target", "")),
@@ -395,6 +416,7 @@ def validate(
     solid: bool | None = None,
     level: int | None = None,
     dict_size: int | None = None,
+    timeout: float | None = None,
 ) -> ValidationReport:
     """Validate an `Installer` or spec dict via `rsis sdk validate`."""
     exe = discover_rsis(rsis_path)
@@ -410,7 +432,7 @@ def validate(
     cmd = [exe, "sdk", "validate", "--stdin"]
     if base_dir is not None:
         cmd.extend(["--base-dir", os.fspath(base_dir)])
-    proc = _run_cli(cmd, payload=request)
+    proc = _run_cli(cmd, payload=request, timeout=timeout)
     if proc.returncode not in (0, 1):
         stdout_text = proc.stdout.decode("utf-8", errors="replace").lstrip("\ufeff")
         stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -442,6 +464,40 @@ def validate(
     )
 
 
+@overload
+def dump_ir(
+    spec_or_installer: Any,
+    *,
+    rsis_path: str | os.PathLike[str] | None = None,
+    base_dir: str | os.PathLike[str] | None = None,
+    disasm: Literal[False] = False,
+    out: str | os.PathLike[str] | None = None,
+    arch: Any = None,
+    compressor: Any = None,
+    solid: bool | None = None,
+    level: int | None = None,
+    dict_size: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]: ...
+
+
+@overload
+def dump_ir(
+    spec_or_installer: Any,
+    *,
+    rsis_path: str | os.PathLike[str] | None = None,
+    base_dir: str | os.PathLike[str] | None = None,
+    disasm: Literal[True],
+    out: str | os.PathLike[str] | None = None,
+    arch: Any = None,
+    compressor: Any = None,
+    solid: bool | None = None,
+    level: int | None = None,
+    dict_size: int | None = None,
+    timeout: float | None = None,
+) -> str: ...
+
+
 def dump_ir(
     spec_or_installer: Any,
     *,
@@ -454,6 +510,7 @@ def dump_ir(
     solid: bool | None = None,
     level: int | None = None,
     dict_size: int | None = None,
+    timeout: float | None = None,
 ) -> Union[dict[str, Any], str]:
     """Lower a spec via `rsis sdk dump-ir` and return JSON IR or disassembly text."""
     exe = discover_rsis(rsis_path)
@@ -473,7 +530,7 @@ def dump_ir(
         cmd.append("--disasm")
     if out is not None:
         cmd.extend(["-o", os.fspath(out)])
-    proc = _run_cli(cmd, payload=request)
+    proc = _run_cli(cmd, payload=request, timeout=timeout)
     stdout_text = proc.stdout.decode("utf-8", errors="replace")
     stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
 
@@ -526,13 +583,14 @@ def doctor(
     *,
     rsis_path: str | os.PathLike[str] | None = None,
     stub_dir: str | os.PathLike[str] | None = None,
+    timeout: float | None = None,
 ) -> DoctorReport:
     """Inspect RSIS CLI availability and compiled stubs via `rsis sdk doctor`."""
     exe = discover_rsis(rsis_path)
     cmd = [exe, "sdk", "doctor"]
     if stub_dir is not None:
         cmd.extend(["--stub-dir", os.fspath(stub_dir)])
-    proc = _run_cli(cmd)
+    proc = _run_cli(cmd, timeout=timeout)
     data = _decode_json(proc.stdout, proc.stderr, cmd=cmd, exit_code=proc.returncode)
     if proc.returncode != 0 or not data.get("ok", False):
         _raise_from_error_payload(
@@ -542,6 +600,16 @@ def doctor(
             raw_output=proc.stdout.decode("utf-8", errors="replace"),
             cmd=cmd,
         )
+    raw_caps = data.get("capabilities")
+    capabilities = (
+        {str(k): bool(v) for k, v in raw_caps.items()} if isinstance(raw_caps, Mapping) else {}
+    )
+    raw_protos = data.get("supportedProtocols")
+    supported_protocols = (
+        [str(p) for p in raw_protos]
+        if isinstance(raw_protos, list)
+        else [str(data.get("protocol", PROTOCOL_VERSION))]
+    )
     return DoctorReport(
         ok=bool(data.get("ok", False)),
         version=str(data.get("version", "")),
@@ -549,6 +617,8 @@ def doctor(
         executable=str(data.get("executable", exe)),
         stubs_dir=str(data["stubsDir"]) if data.get("stubsDir") is not None else None,
         available_stubs=[str(s) for s in data.get("availableStubs", [])],
+        supported_protocols=supported_protocols,
+        capabilities=capabilities,
     )
 
 
@@ -556,13 +626,18 @@ def schema(
     *,
     rsis_path: str | os.PathLike[str] | None = None,
     out: str | os.PathLike[str] | None = None,
-) -> Union[dict[str, Any], str]:
-    """Fetch the Draft 2020-12 JSON Schema emitted by `rsis sdk schema`."""
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Fetch the Draft 2020-12 JSON Schema emitted by `rsis sdk schema`.
+
+    When `out` is provided, writes the schema to `out` via `-o` and reads back
+    the parsed JSON dictionary consistently with `dump_ir(out=...)`.
+    """
     exe = discover_rsis(rsis_path)
     cmd = [exe, "sdk", "schema"]
     if out is not None:
         cmd.extend(["-o", os.fspath(out)])
-    proc = _run_cli(cmd)
+    proc = _run_cli(cmd, timeout=timeout)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RsisSdkError(
@@ -572,7 +647,29 @@ def schema(
             command=cmd,
         )
     if out is not None:
-        return os.fspath(out)
+        out_path = Path(out)
+        try:
+            text = out_path.read_text(encoding="utf-8-sig")
+        except OSError as exc:
+            raise RsisSdkError(
+                f"Failed to read schema output file '{out_path}': {exc}",
+                command=cmd,
+            ) from exc
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RsisSdkError(
+                f"Invalid JSON in schema output file '{out_path}': {exc}",
+                raw_output=text,
+                command=cmd,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise RsisSdkError(
+                f"Expected JSON object in schema file '{out_path}', got {type(parsed).__name__}",
+                raw_output=text,
+                command=cmd,
+            )
+        return parsed
     return _decode_json(proc.stdout, proc.stderr, cmd=cmd, exit_code=proc.returncode)
 
 
@@ -581,6 +678,7 @@ __all__ = [
     "Diagnostic",
     "DoctorReport",
     "PROTOCOL_VERSION",
+    "ProgramReport",
     "RsisSdkError",
     "SDK_LANGUAGE",
     "SDK_VERSION",

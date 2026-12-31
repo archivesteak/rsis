@@ -1,8 +1,9 @@
-//! `RSISPAK` v1 container header, asset table, overlay scanner, and streaming SHA-256 verification.
+//! `RSISPAK` v1 container header, asset table, uncompressed TLV header metadata, overlay scanner,
+//! and streaming SHA-256 verification.
 //!
-//! Zero `serde` / `sha2` / `thiserror` dependency under `stub-core`: callers supply any
-//! [`Sha256Sink`] implementation (e.g. Win32 CNG `BCryptCreateHash` in `stub`, or [`RustSha256`]
-//! when the `sha2` feature is enabled).
+//! Zero `serde` / `sha2` / `thiserror` dependency with `default-features = false`: callers supply
+//! any fallible [`Sha256Sink`] implementation (e.g. Win32 CNG `BCryptCreateHash` in `rsis-stub`,
+//! or [`RustSha256`] when the `sha2` feature is enabled).
 
 use std::hint::black_box;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -10,8 +11,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::common::{ContainerError, CursorReader};
+use crate::common::{ContainerError, CursorReader, CursorWriter, TLV_FLAG_CRITICAL};
 use crate::compress::CompressionMethod;
+use crate::identity::RsisAppIdentity;
 
 /// Exact serialized byte size of [`RsisPakHeader`] (`128` bytes).
 pub const RSISPAK_HEADER_SIZE: usize = 128;
@@ -28,6 +30,12 @@ pub const OVERLAY_ALIGNMENT: u64 = 512;
 /// Maximum permitted uncompressed manifest byte size (`64 MiB`).
 pub const MAX_MANIFEST_LEN: u32 = 64 * 1024 * 1024;
 
+/// Maximum permitted uncompressed pre-manifest TLV metadata section size (`1 MiB`).
+pub const MAX_METADATA_LEN: u32 = 1024 * 1024;
+
+/// TLV tag carrying a build-time signed [`RsisAppIdentity`] in the uncompressed header metadata block.
+pub const PAK_META_TAG_IDENTITY: [u8; 4] = *b"RSID";
+
 /// Maximum permitted asset table entries (`4_000_000`).
 pub const MAX_ASSET_COUNT: u32 = 4_000_000;
 
@@ -41,14 +49,19 @@ pub const FLAG_SOLID: u32 = 1 << 2;
 pub const FLAG_FORCE_INTEGRITY: u32 = 1 << 3;
 pub const FLAG_NO_INTEGRITY: u32 = 1 << 4;
 pub const FLAG_MANIFEST_COMPRESSED: u32 = 1 << 5;
+/// Signals an uncompressed TLV header metadata section of `metadata_len` bytes immediately
+/// following the 128-byte header (covered by `body_sha256`, before the compressed manifest or
+/// solid stream), enabling O(1), codec-agnostic, VM-agnostic identity inspection.
+pub const FLAG_HAS_METADATA_TLV: u32 = 1 << 6;
 
-/// Bitmask of all valid `RSISPAK` v1 flags (`0x003F`).
+/// Bitmask of all valid `RSISPAK` v1 flags (`0x007F`).
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_UNINSTALLER
     | FLAG_SILENT
     | FLAG_SOLID
     | FLAG_FORCE_INTEGRITY
     | FLAG_NO_INTEGRITY
-    | FLAG_MANIFEST_COMPRESSED;
+    | FLAG_MANIFEST_COMPRESSED
+    | FLAG_HAS_METADATA_TLV;
 
 /// XOR key used to obfuscate `"RSISPAK\0"` in binary `.rdata` so the stub executable never
 /// contains a literal magic signature that could false-match during overlay scanning.
@@ -99,16 +112,16 @@ pub const fn align_up_512(value: u64) -> Option<u64> {
     }
 }
 
-/// Pluggable streaming SHA-256 sink.
+/// Pluggable fallible streaming SHA-256 sink.
 ///
 /// Host builds may use [`RustSha256`] (`feature = "sha2"`), while Win32 stubs implement this
-/// trait over `bcrypt.dll` (`BCryptCreateHash` / `BCryptHashData` / `BCryptFinishHash`) with
-/// zero pure-Rust SHA-256 code size overhead.
-pub trait Sha256Sink {
+/// trait over `bcrypt.dll` (`BCryptCreateHash` / `BCryptHashData` / `BCryptFinishHash`) and
+/// propagate OS crypto failures directly via [`ContainerError::CryptoFailed`].
+pub trait Sha256Sink: Sized {
     /// Feed `data` into the running SHA-256 digest.
-    fn update(&mut self, data: &[u8]);
+    fn update(&mut self, data: &[u8]) -> Result<(), ContainerError>;
     /// Finalize and return the 32-byte SHA-256 digest.
-    fn finalize(self) -> [u8; 32];
+    fn finalize(self) -> Result<[u8; 32], ContainerError>;
 }
 
 /// `sha2::Sha256`-backed [`Sha256Sink`] implementation for host compiler and test builds.
@@ -129,15 +142,16 @@ impl RustSha256 {
 #[cfg(feature = "sha2")]
 impl Sha256Sink for RustSha256 {
     #[inline]
-    fn update(&mut self, data: &[u8]) {
+    fn update(&mut self, data: &[u8]) -> Result<(), ContainerError> {
         use sha2::Digest;
         self.0.update(data);
+        Ok(())
     }
 
     #[inline]
-    fn finalize(self) -> [u8; 32] {
+    fn finalize(self) -> Result<[u8; 32], ContainerError> {
         use sha2::Digest;
-        self.0.finalize().into()
+        Ok(self.0.finalize().into())
     }
 }
 
@@ -156,7 +170,7 @@ impl Sha256Sink for RustSha256 {
 /// - `0x20..0x28`: `manifest_stored_len` (`0` when `FLAG_SOLID` is set)
 /// - `0x28..0x30`: `asset_table_offset` (relative to overlay start; `asset_table_offset + asset_count * 16 == overlay_size`)
 /// - `0x30..0x34`: `asset_count`
-/// - `0x34..0x38`: `reserved_u32` (`0`)
+/// - `0x34..0x38`: `metadata_len` (`0` unless `FLAG_HAS_METADATA_TLV` is set; byte length of uncompressed pre-manifest TLV block)
 /// - `0x38..0x40`: `uncompressed_total_size`
 /// - `0x40..0x60`: `body_sha256` (`SHA-256(exe[overlay_offset + 128 .. overlay_offset + overlay_size])`)
 /// - `0x60..0x80`: `header_sha256` (`SHA-256(header[0x00..0x60])`)
@@ -172,6 +186,8 @@ pub struct RsisPakHeader {
     pub manifest_stored_len: u64,
     pub asset_table_offset: u64,
     pub asset_count: u32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub metadata_len: u32,
     pub uncompressed_total_size: u64,
     pub body_sha256: [u8; 32],
     pub header_sha256: [u8; 32],
@@ -214,6 +230,12 @@ impl RsisPakHeader {
         (self.flags & FLAG_MANIFEST_COMPRESSED) != 0
     }
 
+    /// Returns `true` if `FLAG_HAS_METADATA_TLV` is set.
+    #[inline]
+    pub const fn has_metadata_tlv(&self) -> bool {
+        (self.flags & FLAG_HAS_METADATA_TLV) != 0
+    }
+
     /// Returns `true` if body SHA-256 verification should run by default (when `/NCRC` is not passed).
     #[inline]
     pub const fn should_verify_body(&self, skip_requested: bool) -> bool {
@@ -240,6 +262,11 @@ impl RsisPakHeader {
             return Err(ContainerError::InvalidFlags(self.flags));
         }
         if self.force_integrity() && self.no_integrity() {
+            return Err(ContainerError::InvalidFlags(self.flags));
+        }
+        if self.is_manifest_compressed()
+            && (self.is_solid() || self.codec == CompressionMethod::None)
+        {
             return Err(ContainerError::InvalidFlags(self.flags));
         }
         if self.manifest_uncompressed_len == 0 || self.manifest_uncompressed_len > MAX_MANIFEST_LEN
@@ -278,19 +305,41 @@ impl RsisPakHeader {
             ));
         }
 
+        if self.has_metadata_tlv() {
+            if self.metadata_len == 0 || self.metadata_len > MAX_METADATA_LEN {
+                return Err(ContainerError::LimitExceeded {
+                    kind: "metadata_len",
+                    limit: MAX_METADATA_LEN as usize,
+                });
+            }
+        } else if self.metadata_len != 0 {
+            return Err(ContainerError::InvalidLayout(
+                "metadata_len must be 0 when FLAG_HAS_METADATA_TLV is unset",
+            ));
+        }
+
+        let payload_start = (RSISPAK_HEADER_SIZE as u64)
+            .checked_add(self.metadata_len as u64)
+            .ok_or(ContainerError::InvalidLayout("metadata end overflow"))?;
+        if payload_start > self.asset_table_offset {
+            return Err(ContainerError::InvalidLayout(
+                "metadata TLV block extends past asset_table_offset",
+            ));
+        }
+
         if self.is_solid() {
             if self.manifest_stored_len != 0 {
                 return Err(ContainerError::InvalidLayout(
                     "manifest_stored_len must be 0 when FLAG_SOLID is set",
                 ));
             }
-            if self.asset_table_offset <= RSISPAK_HEADER_SIZE as u64 {
+            if self.asset_table_offset <= payload_start {
                 return Err(ContainerError::InvalidLayout(
                     "solid stream body must be non-empty",
                 ));
             }
         } else {
-            let manifest_end = (RSISPAK_HEADER_SIZE as u64)
+            let manifest_end = payload_start
                 .checked_add(self.manifest_stored_len)
                 .ok_or(ContainerError::InvalidLayout("manifest end overflow"))?;
             if manifest_end > self.asset_table_offset {
@@ -324,7 +373,7 @@ impl RsisPakHeader {
         buf[0x20..0x28].copy_from_slice(&self.manifest_stored_len.to_le_bytes());
         buf[0x28..0x30].copy_from_slice(&self.asset_table_offset.to_le_bytes());
         buf[0x30..0x34].copy_from_slice(&self.asset_count.to_le_bytes());
-        buf[0x34..0x38].copy_from_slice(&0u32.to_le_bytes()); // reserved_u32
+        buf[0x34..0x38].copy_from_slice(&self.metadata_len.to_le_bytes());
         buf[0x38..0x40].copy_from_slice(&self.uncompressed_total_size.to_le_bytes());
         buf[0x40..0x60].copy_from_slice(&self.body_sha256);
     }
@@ -337,8 +386,8 @@ impl RsisPakHeader {
         self.validate()?;
         let mut out = [0u8; RSISPAK_HEADER_SIZE];
         self.write_prefix(&mut out);
-        hasher.update(&out[..RSISPAK_HEADER_HASHED_LEN]);
-        let digest = hasher.finalize();
+        hasher.update(&out[..RSISPAK_HEADER_HASHED_LEN])?;
+        let digest = hasher.finalize()?;
         out[RSISPAK_HEADER_HASHED_LEN..RSISPAK_HEADER_SIZE].copy_from_slice(&digest);
         Ok(out)
     }
@@ -376,13 +425,13 @@ impl RsisPakHeader {
         let manifest_stored_len = r.read_u64()?;
         let asset_table_offset = r.read_u64()?;
         let asset_count = r.read_u32()?;
-        let reserved_u32 = r.read_u32()?;
+        let metadata_len = r.read_u32()?;
         let uncompressed_total_size = r.read_u64()?;
         let body_sha256 = r.read_array::<32>()?;
         let header_sha256 = r.read_array::<32>()?;
         debug_assert_eq!(r.position(), RSISPAK_HEADER_SIZE);
 
-        if reserved_u8 != 0 || reserved_u16 != 0 || reserved_u32 != 0 {
+        if reserved_u8 != 0 || reserved_u16 != 0 {
             return Err(ContainerError::InvalidLayout(
                 "reserved header fields must be zero",
             ));
@@ -401,6 +450,7 @@ impl RsisPakHeader {
             manifest_stored_len,
             asset_table_offset,
             asset_count,
+            metadata_len,
             uncompressed_total_size,
             body_sha256,
             header_sha256,
@@ -408,8 +458,8 @@ impl RsisPakHeader {
         header.validate()?;
 
         // Always verify header_sha256 over bytes 0x00..0x60.
-        hasher.update(&bytes[..RSISPAK_HEADER_HASHED_LEN]);
-        let computed = hasher.finalize();
+        hasher.update(&bytes[..RSISPAK_HEADER_HASHED_LEN])?;
+        let computed = hasher.finalize()?;
         if !crate::identity::constant_time_eq_bytes(&computed, &header_sha256) {
             return Err(ContainerError::IntegrityFailed(
                 "RSISPAK header SHA-256 mismatch",
@@ -510,7 +560,7 @@ pub struct OverlayLocation {
 }
 
 impl OverlayLocation {
-    /// Byte offset of the overlay body (immediately following the 128-byte header).
+    /// Byte offset of the overlay body (immediately following the 128-byte header; hashed by `body_sha256`).
     #[inline]
     pub const fn body_offset(&self) -> u64 {
         self.offset + RSISPAK_HEADER_SIZE as u64
@@ -522,10 +572,29 @@ impl OverlayLocation {
         self.header.overlay_size - RSISPAK_HEADER_SIZE as u64
     }
 
+    /// Byte offset of the optional uncompressed TLV metadata section (same as `body_offset`).
+    #[inline]
+    pub const fn metadata_offset(&self) -> u64 {
+        self.body_offset()
+    }
+
+    /// Byte length of the optional uncompressed TLV metadata section (`0` if absent).
+    #[inline]
+    pub const fn metadata_len(&self) -> u64 {
+        self.header.metadata_len as u64
+    }
+
+    /// Byte offset of the compressed manifest (non-solid) or solid stream (immediately after the
+    /// optional uncompressed TLV metadata section).
+    #[inline]
+    pub const fn payload_offset(&self) -> u64 {
+        self.body_offset() + self.header.metadata_len as u64
+    }
+
     /// Byte offset of the datablock (only meaningful when `!header.is_solid()`).
     #[inline]
     pub const fn datablock_offset(&self) -> u64 {
-        self.body_offset() + self.header.manifest_stored_len
+        self.payload_offset() + self.header.manifest_stored_len
     }
 
     /// Byte offset of the 16-byte-per-entry asset table from the start of the file.
@@ -533,6 +602,93 @@ impl OverlayLocation {
     pub const fn asset_table_file_offset(&self) -> u64 {
         self.offset + self.header.asset_table_offset
     }
+}
+
+/// Encode a build-time signed [`RsisAppIdentity`] into an uncompressed `RSISPAK` TLV metadata
+/// block suitable for placing immediately after the 128-byte header (`FLAG_HAS_METADATA_TLV`).
+pub fn encode_pak_metadata_identity(
+    identity: &RsisAppIdentity,
+) -> Result<Vec<u8>, ContainerError> {
+    let mut id_buf = CursorWriter::with_capacity(128);
+    identity.write_to(&mut id_buf)?;
+    let mut out = CursorWriter::with_capacity(id_buf.len() + 16);
+    out.try_write_tlv(PAK_META_TAG_IDENTITY, 0, id_buf.as_slice())?;
+    if out.len() > MAX_METADATA_LEN as usize {
+        return Err(ContainerError::LimitExceeded {
+            kind: "pak.metadata_tlv",
+            limit: MAX_METADATA_LEN as usize,
+        });
+    }
+    Ok(out.into_vec())
+}
+
+/// Decode an uncompressed `RSISPAK` TLV metadata block and extract its [`RsisAppIdentity`] if
+/// present. Skips unknown non-critical TLV entries cleanly and rejects unknown critical entries.
+pub fn decode_pak_metadata_identity(
+    bytes: &[u8],
+) -> Result<Option<RsisAppIdentity>, ContainerError> {
+    if bytes.len() > MAX_METADATA_LEN as usize {
+        return Err(ContainerError::LimitExceeded {
+            kind: "pak.metadata_tlv",
+            limit: MAX_METADATA_LEN as usize,
+        });
+    }
+    let mut r = CursorReader::new(bytes);
+    let mut identity = None;
+    while r.remaining() > 0 {
+        let (tag, flags, payload) = r.read_tlv(MAX_METADATA_LEN as usize)?;
+        if tag == PAK_META_TAG_IDENTITY {
+            if identity.is_some() {
+                return Err(ContainerError::InvalidLayout(
+                    "duplicate RSID identity TLV in RSISPAK metadata block",
+                ));
+            }
+            let mut pr = CursorReader::new(payload);
+            let id = RsisAppIdentity::read_from(&mut pr)?;
+            if pr.remaining() != 0 {
+                return Err(ContainerError::InvalidLayout(
+                    "trailing bytes inside RSID identity TLV payload",
+                ));
+            }
+            identity = Some(id);
+        } else if (flags & TLV_FLAG_CRITICAL) != 0 {
+            return Err(ContainerError::InvalidLayout(
+                "unknown critical TLV entry in RSISPAK metadata block",
+            ));
+        }
+    }
+    Ok(identity)
+}
+
+/// Read and decode [`RsisAppIdentity`] directly from an overlay's uncompressed pre-manifest TLV
+/// metadata block in O(1) without decompressing `RsisManifest` or parsing `VmModule`.
+///
+/// Returns `Ok(None)` if `FLAG_HAS_METADATA_TLV` is unset or no `RSID` entry is present.
+/// Callers MUST verify `header_sha256` and `body_sha256` before trusting the returned identity.
+pub fn read_overlay_identity<R: Read + Seek>(
+    reader: &mut R,
+    loc: &OverlayLocation,
+) -> Result<Option<RsisAppIdentity>, ContainerError> {
+    if !loc.header.has_metadata_tlv() || loc.header.metadata_len == 0 {
+        return Ok(None);
+    }
+    let len = loc.header.metadata_len as usize;
+    if len > MAX_METADATA_LEN as usize {
+        return Err(ContainerError::LimitExceeded {
+            kind: "pak.metadata_tlv",
+            limit: MAX_METADATA_LEN as usize,
+        });
+    }
+    reader.seek(SeekFrom::Start(loc.metadata_offset()))?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    reader.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(ContainerError::BufferTooShort {
+            expected: len,
+            actual: buf.len(),
+        });
+    }
+    decode_pak_metadata_identity(&buf)
 }
 
 /// Probe a single 512-byte-aligned candidate offset for a valid, SHA-256-verified `RSISPAK` header.
@@ -558,8 +714,10 @@ fn probe_candidate<R: Read + Seek, H: Sha256Sink, F: FnMut() -> H>(
         return Ok(None);
     }
 
-    let Ok(header) = RsisPakHeader::from_le_bytes(&raw, new_hasher()) else {
-        return Ok(None);
+    let header = match RsisPakHeader::from_le_bytes(&raw, new_hasher()) {
+        Ok(h) => h,
+        Err(e @ ContainerError::CryptoFailed(_)) => return Err(e),
+        Err(_) => return Ok(None),
     };
     let Some(overlay_end) = offset.checked_add(header.overlay_size) else {
         return Ok(None);
@@ -619,19 +777,23 @@ pub fn find_overlay<R: Read + Seek, H: Sha256Sink, F: FnMut() -> H>(
                 let mut magic = [0u8; 8];
                 magic.copy_from_slice(&chunk[rel..rel + 8]);
                 if is_valid_magic(&magic) {
-                    if let Ok(header) = RsisPakHeader::from_le_bytes(
+                    match RsisPakHeader::from_le_bytes(
                         &chunk[rel..rel + RSISPAK_HEADER_SIZE],
                         new_hasher(),
                     ) {
-                        if let Some(overlay_end) = offset.checked_add(header.overlay_size) {
-                            if overlay_end <= file_len {
-                                return Ok(OverlayLocation {
-                                    offset,
-                                    header,
-                                    has_trailing_data: overlay_end < file_len,
-                                });
+                        Ok(header) => {
+                            if let Some(overlay_end) = offset.checked_add(header.overlay_size) {
+                                if overlay_end <= file_len {
+                                    return Ok(OverlayLocation {
+                                        offset,
+                                        header,
+                                        has_trailing_data: overlay_end < file_len,
+                                    });
+                                }
                             }
                         }
+                        Err(e @ ContainerError::CryptoFailed(_)) => return Err(e),
+                        Err(_) => {}
                     }
                 }
             }
@@ -661,10 +823,10 @@ pub fn verify_overlay_body<R: Read + Seek, H: Sha256Sink, F: FnMut(u64, u64)>(
     reader.seek(SeekFrom::Start(body_offset))?;
     let mut remaining = body_len;
     let mut hashed = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
 
     while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
+        let want = remaining.min(buf.len() as u64) as usize;
         let n = match reader.read(&mut buf[..want]) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -676,17 +838,80 @@ pub fn verify_overlay_body<R: Read + Seek, H: Sha256Sink, F: FnMut(u64, u64)>(
                 actual: 0,
             });
         }
-        hasher.update(&buf[..n]);
+        hasher.update(&buf[..n])?;
         hashed += n as u64;
         remaining -= n as u64;
         on_progress(hashed, body_len);
     }
 
-    let digest = hasher.finalize();
+    let digest = hasher.finalize()?;
     if !crate::identity::constant_time_eq_bytes(&digest, &loc.header.body_sha256) {
         return Err(ContainerError::IntegrityFailed(
             "RSISPAK overlay body SHA-256 mismatch",
         ));
     }
     Ok(())
+}
+
+/// Parse the PE32/PE32+ COFF `FileHeader.Machine` value from the start of an executable header
+/// slice (returns `None` if `hdr` does not begin with a valid DOS + NT PE header).
+pub fn pe_machine_from_slice(hdr: &[u8]) -> Option<u16> {
+    if hdr.len() < 64 || &hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]) as usize;
+    if e_lfanew.checked_add(24).is_none_or(|end| end > hdr.len())
+        || &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0"
+    {
+        return None;
+    }
+    Some(u16::from_le_bytes([hdr[e_lfanew + 4], hdr[e_lfanew + 5]]))
+}
+
+/// Compute the PE section-table end offset hint from a PE header prefix slice `hdr` and total
+/// `file_len` to locate an appended `RSISPAK` v1 overlay in O(1). Returns `None` if `hdr` is not
+/// a valid PE32/PE32+ image or its section table extends beyond `hdr`/`file_len`.
+pub fn pe_end_hint_from_slice(hdr: &[u8], file_len: u64) -> Option<u64> {
+    if hdr.len() < 64 || &hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]) as usize;
+    if e_lfanew.checked_add(24).is_none_or(|end| end > hdr.len())
+        || &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0"
+    {
+        return None;
+    }
+    let num_sec = u16::from_le_bytes([hdr[e_lfanew + 6], hdr[e_lfanew + 7]]) as usize;
+    let size_opt = u16::from_le_bytes([hdr[e_lfanew + 20], hdr[e_lfanew + 21]]) as usize;
+    let sec_start = e_lfanew.checked_add(24)?.checked_add(size_opt)?;
+    let sec_end = sec_start.checked_add(num_sec.checked_mul(40)?)?;
+    if sec_end > hdr.len() {
+        return None;
+    }
+    let mut max_end: u64 = 0;
+    for i in 0..num_sec {
+        let off = sec_start + i * 40;
+        let raw_size = u32::from_le_bytes([
+            hdr[off + 16],
+            hdr[off + 17],
+            hdr[off + 18],
+            hdr[off + 19],
+        ]) as u64;
+        let raw_ptr = u32::from_le_bytes([
+            hdr[off + 20],
+            hdr[off + 21],
+            hdr[off + 22],
+            hdr[off + 23],
+        ]) as u64;
+        if raw_size > 0 {
+            if let Some(end) = raw_ptr.checked_add(raw_size) {
+                max_end = max_end.max(end);
+            }
+        }
+    }
+    if max_end > 0 && max_end <= file_len {
+        Some(max_end)
+    } else {
+        None
+    }
 }

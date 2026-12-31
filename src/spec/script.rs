@@ -5,6 +5,9 @@
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
+use rsis_core::vm::{
+    UiCanvasAction, UiControlAction, UiWizardButtonAction, UiWizardButtonId,
+};
 
 use crate::spec::ast::{
     BinaryOp, BuiltinVarSpec, Expr, ListOpKind, Stmt, StrOpKind, UnaryOp, WinVerFieldSpec,
@@ -37,9 +40,110 @@ impl From<i64> for Expr {
     }
 }
 
+impl From<i32> for Expr {
+    fn from(v: i32) -> Self {
+        Self::int(i64::from(v))
+    }
+}
+
+impl From<u32> for Expr {
+    fn from(v: u32) -> Self {
+        Self::int(i64::from(v))
+    }
+}
+
+impl From<u16> for Expr {
+    fn from(v: u16) -> Self {
+        Self::int(i64::from(v))
+    }
+}
+
+impl From<u8> for Expr {
+    fn from(v: u8) -> Self {
+        Self::int(i64::from(v))
+    }
+}
+
+impl From<usize> for Expr {
+    fn from(v: usize) -> Self {
+        Self::int(v as i64)
+    }
+}
+
+impl From<&String> for Expr {
+    fn from(s: &String) -> Self {
+        Self::str(s.as_str())
+    }
+}
+
 impl From<bool> for Expr {
     fn from(v: bool) -> Self {
         Self::bool(v)
+    }
+}
+
+impl<R: Into<Expr>> std::ops::Add<R> for Expr {
+    type Output = Expr;
+    fn add(self, rhs: R) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(self),
+            rhs: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl<R: Into<Expr>> std::ops::Sub<R> for Expr {
+    type Output = Expr;
+    fn sub(self, rhs: R) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Sub,
+            lhs: Box::new(self),
+            rhs: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl<R: Into<Expr>> std::ops::Mul<R> for Expr {
+    type Output = Expr;
+    fn mul(self, rhs: R) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Mul,
+            lhs: Box::new(self),
+            rhs: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl<R: Into<Expr>> std::ops::Div<R> for Expr {
+    type Output = Expr;
+    fn div(self, rhs: R) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Div,
+            lhs: Box::new(self),
+            rhs: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl<R: Into<Expr>> std::ops::Rem<R> for Expr {
+    type Output = Expr;
+    fn rem(self, rhs: R) -> Expr {
+        Expr::Binary {
+            op: BinaryOp::Mod,
+            lhs: Box::new(self),
+            rhs: Box::new(rhs.into()),
+        }
+    }
+}
+
+impl std::ops::Not for Expr {
+    type Output = Expr;
+    fn not(self) -> Expr {
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(self),
+        }
     }
 }
 
@@ -125,6 +229,14 @@ impl Expr {
 
     pub fn str_ne_ci(self, rhs: impl Into<Expr>) -> Self {
         Self::binary(BinaryOp::StrNeCi, self, rhs.into())
+    }
+
+    pub fn strict_eq(self, rhs: impl Into<Expr>) -> Self {
+        Self::binary(BinaryOp::StrictEq, self, rhs.into())
+    }
+
+    pub fn strict_ne(self, rhs: impl Into<Expr>) -> Self {
+        Self::binary(BinaryOp::StrictNe, self, rhs.into())
     }
 
     pub fn and(self, rhs: impl Into<Expr>) -> Self {
@@ -477,7 +589,7 @@ pub mod expr {
     pub fn ui_get_state(target: impl Into<Expr>) -> Expr {
         Expr::UiControlState {
             target: Box::new(target.into()),
-            action: 2,
+            action: UiControlAction::GetState.to_u8(),
             args: Vec::new(),
         }
     }
@@ -485,7 +597,7 @@ pub mod expr {
     pub fn ui_get_selection(target: impl Into<Expr>) -> Expr {
         Expr::UiControlState {
             target: Box::new(target.into()),
-            action: 7,
+            action: UiControlAction::GetSelection.to_u8(),
             args: Vec::new(),
         }
     }
@@ -493,7 +605,7 @@ pub mod expr {
     pub fn ui_get_text(target: impl Into<Expr>) -> Expr {
         Expr::UiControlState {
             target: Box::new(target.into()),
-            action: 9,
+            action: UiControlAction::GetText.to_u8(),
             args: Vec::new(),
         }
     }
@@ -513,37 +625,157 @@ pub mod expr {
     }
 
     pub fn verify_signature(
-        path: impl Into<Expr>,
+        path: impl IntoPathExpr,
         match_self: bool,
         spki_sha256: impl IntoIterator<Item = Expr>,
         thumbprints: impl IntoIterator<Item = Expr>,
         require_timestamp: bool,
     ) -> Expr {
         Expr::VerifySignature {
-            path: Box::new(path.into()),
+            path: Box::new(path.into_path_expr()),
             match_self,
             spki_sha256: spki_sha256.into_iter().collect(),
             thumbprints: thumbprints.into_iter().collect(),
+            spki_sha256_list: None,
+            thumbprints_list: None,
             require_timestamp,
         }
     }
 
-    pub fn signer_spki(path: impl Into<Expr>) -> Expr {
+    pub fn signer_spki(path: impl IntoPathExpr) -> Expr {
         Expr::GetSignerPublicKeyHash {
-            path: Box::new(path.into()),
+            path: Box::new(path.into_path_expr()),
         }
     }
 
-    pub fn signer_thumbprint(path: impl Into<Expr>) -> Expr {
+    pub fn signer_thumbprint(path: impl IntoPathExpr) -> Expr {
         Expr::GetSignerThumbprint {
-            path: Box::new(path.into()),
+            path: Box::new(path.into_path_expr()),
         }
     }
 
-    pub fn installer_identity(path: impl Into<Expr>) -> Expr {
+    pub fn installer_identity(path: impl IntoPathExpr) -> Expr {
         Expr::GetInstallerIdentity {
-            path: Box::new(path.into()),
+            path: Box::new(path.into_path_expr()),
         }
+    }
+}
+
+/// Numeric coordinate or dimension for Direct2D canvas calls (accepts `f64`, integers, or dynamic [`Expr`]).
+pub trait CanvasNum {
+    fn into_canvas_expr(self) -> Expr;
+}
+
+impl CanvasNum for f64 {
+    fn into_canvas_expr(self) -> Expr {
+        canvas_num(self)
+    }
+}
+
+impl CanvasNum for f32 {
+    fn into_canvas_expr(self) -> Expr {
+        canvas_num(f64::from(self))
+    }
+}
+
+impl CanvasNum for i64 {
+    fn into_canvas_expr(self) -> Expr {
+        Expr::int(self)
+    }
+}
+
+impl CanvasNum for i32 {
+    fn into_canvas_expr(self) -> Expr {
+        Expr::int(i64::from(self))
+    }
+}
+
+impl CanvasNum for u32 {
+    fn into_canvas_expr(self) -> Expr {
+        Expr::int(i64::from(self))
+    }
+}
+
+impl CanvasNum for Expr {
+    fn into_canvas_expr(self) -> Expr {
+        self
+    }
+}
+
+/// Rectangle geometry for Direct2D canvas drawing (`w <= 0` / `h <= 0` fills remaining canvas extent).
+#[derive(Debug, Clone)]
+pub struct Rect {
+    pub x: Expr,
+    pub y: Expr,
+    pub w: Expr,
+    pub h: Expr,
+}
+
+impl Rect {
+    pub fn new(
+        x: impl CanvasNum,
+        y: impl CanvasNum,
+        w: impl CanvasNum,
+        h: impl CanvasNum,
+    ) -> Self {
+        Self {
+            x: x.into_canvas_expr(),
+            y: y.into_canvas_expr(),
+            w: w.into_canvas_expr(),
+            h: h.into_canvas_expr(),
+        }
+    }
+
+    /// Full canvas bounds (`x=0, y=0, w=0, h=0` sentinel).
+    pub fn full() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Ergonomic builder for DirectWrite canvas text calls (replaces 10-argument positional calls).
+#[derive(Debug, Clone)]
+pub struct CanvasText {
+    pub text: Expr,
+    pub rect: Rect,
+    pub color: Expr,
+    pub font_size: Expr,
+    pub bold: bool,
+    pub font_name: Expr,
+    pub align: Expr,
+}
+
+impl CanvasText {
+    pub fn new(text: impl Into<Expr>, rect: Rect, color: impl Into<Expr>) -> Self {
+        Self {
+            text: text.into(),
+            rect,
+            color: color.into(),
+            font_size: canvas_num(12.0),
+            bold: false,
+            font_name: Expr::str("Segoe UI"),
+            align: Expr::str("left"),
+        }
+    }
+
+    pub fn font(mut self, name: impl Into<Expr>, size: impl CanvasNum) -> Self {
+        self.font_name = name.into();
+        self.font_size = size.into_canvas_expr();
+        self
+    }
+
+    pub fn size(mut self, size: impl CanvasNum) -> Self {
+        self.font_size = size.into_canvas_expr();
+        self
+    }
+
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+
+    pub fn align(mut self, align: impl Into<Expr>) -> Self {
+        self.align = align.into();
+        self
     }
 }
 
@@ -610,7 +842,17 @@ impl ScriptBuilder {
         let bindings = HashMap::new();
         let (_, mut stmts, mut synth) =
             crate::sdk::compile_script_snippet(code, &[], &bindings, &globals, false)?;
-        crate::sdk::script::uniquify_synth_fns(&mut stmts, &mut synth, &mut self.next_synth_id);
+        let mut used_names_lc: HashSet<String> = self
+            .synth_fns
+            .iter()
+            .map(|f| f.name.to_ascii_lowercase())
+            .collect();
+        crate::sdk::script::uniquify_synth_fns(
+            &mut stmts,
+            &mut synth,
+            &mut self.next_synth_id,
+            &mut used_names_lc,
+        );
         self.stmts.extend(stmts);
         self.synth_fns.extend(synth);
         Ok(self)
@@ -803,6 +1045,12 @@ impl ScriptBuilder {
         self.raw(Stmt::Abort { message })
     }
 
+    pub fn abort_with(&mut self, message: impl Into<Expr>) -> &mut Self {
+        self.raw(Stmt::Abort {
+            message: Some(message.into()),
+        })
+    }
+
     pub fn quit(&mut self) -> &mut Self {
         self.raw(Stmt::Quit)
     }
@@ -944,9 +1192,15 @@ impl ScriptBuilder {
         root: RegRootSpec,
         subkey: impl Into<Expr>,
         name: impl Into<Expr>,
-        value: impl Into<Expr>,
+        value: impl IntoPathExpr,
     ) -> &mut Self {
-        self.reg_write(root, subkey, name, RegValueKindSpec::Sz, value)
+        self.reg_write(
+            root,
+            subkey,
+            name,
+            RegValueKindSpec::Sz,
+            value.into_path_expr(),
+        )
     }
 
     pub fn reg_write_dword(
@@ -1031,19 +1285,42 @@ impl ScriptBuilder {
     }
 
     pub fn create_shortcut(&mut self, shortcut: ShortcutSpec) -> &mut Self {
-        self.raw(Stmt::CreateShortcut { shortcut })
+        self.raw(Stmt::CreateShortcut {
+            shortcut,
+            link_expr: None,
+            target_expr: None,
+            parameters_expr: None,
+            icon_file_expr: None,
+            description_expr: None,
+        })
+    }
+
+    /// Create a `.lnk` shortcut using dynamic runtime [`Expr`] values for `link` and `target`.
+    pub fn create_shortcut_expr(
+        &mut self,
+        link: impl IntoPathExpr,
+        target: impl IntoPathExpr,
+    ) -> &mut Self {
+        self.raw(Stmt::CreateShortcut {
+            shortcut: ShortcutSpec::default(),
+            link_expr: Some(link.into_path_expr()),
+            target_expr: Some(target.into_path_expr()),
+            parameters_expr: None,
+            icon_file_expr: None,
+            description_expr: None,
+        })
     }
 
     pub fn env_set(
         &mut self,
         scope: EnvScopeSpec,
         name: impl Into<Expr>,
-        value: impl Into<Expr>,
+        value: impl IntoPathExpr,
     ) -> &mut Self {
         self.raw(Stmt::EnvSet {
             scope,
             name: name.into(),
-            value: value.into(),
+            value: value.into_path_expr(),
         })
     }
 
@@ -1078,32 +1355,42 @@ impl ScriptBuilder {
 
     pub fn exec(
         &mut self,
-        command: impl Into<Expr>,
+        command: impl IntoPathExpr,
         wait: bool,
         exit_code_var: Option<&str>,
     ) -> &mut Self {
         self.raw(Stmt::Exec {
-            command: command.into(),
+            command: command.into_path_expr(),
             wait,
             exit_code_var: exit_code_var.map(str::to_string),
         })
     }
 
+    /// Execute `command` synchronously (shorthand for `exec(command, true, None)`).
+    pub fn exec_wait(&mut self, command: impl IntoPathExpr) -> &mut Self {
+        self.exec(command, true, None)
+    }
+
     pub fn shell_exec(
         &mut self,
         verb: impl Into<Expr>,
-        file: impl Into<Expr>,
+        file: impl IntoPathExpr,
         params: Option<Expr>,
         show_cmd: ShowWindowCmdSpec,
         wait: bool,
     ) -> &mut Self {
         self.raw(Stmt::ShellExec {
             verb: verb.into(),
-            file: file.into(),
+            file: file.into_path_expr(),
             params,
             show_cmd,
             wait,
         })
+    }
+
+    /// Open a URL or file via `ShellExecuteEx("open", target)`.
+    pub fn open_url(&mut self, url: impl IntoPathExpr) -> &mut Self {
+        self.shell_exec("open", url, None, ShowWindowCmdSpec::ShowNormal, false)
     }
 
     pub fn process_kill(&mut self, name: impl Into<Expr>) -> &mut Self {
@@ -1153,40 +1440,40 @@ impl ScriptBuilder {
 
     pub fn ui_set_back_enabled(&mut self, enabled: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiWizardButton {
-            which: 1,
-            action: 0,
+            which: UiWizardButtonId::Back.to_u8(),
+            action: UiWizardButtonAction::SetEnabled.to_u8(),
             value: enabled.into(),
         })
     }
 
     pub fn ui_set_cancel_enabled(&mut self, enabled: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiWizardButton {
-            which: 2,
-            action: 0,
+            which: UiWizardButtonId::Cancel.to_u8(),
+            action: UiWizardButtonAction::SetEnabled.to_u8(),
             value: enabled.into(),
         })
     }
 
     pub fn ui_set_next_text(&mut self, text: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiWizardButton {
-            which: 0,
-            action: 2,
+            which: UiWizardButtonId::Next.to_u8(),
+            action: UiWizardButtonAction::SetText.to_u8(),
             value: text.into(),
         })
     }
 
     pub fn ui_set_back_text(&mut self, text: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiWizardButton {
-            which: 1,
-            action: 2,
+            which: UiWizardButtonId::Back.to_u8(),
+            action: UiWizardButtonAction::SetText.to_u8(),
             value: text.into(),
         })
     }
 
     pub fn ui_set_cancel_text(&mut self, text: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiWizardButton {
-            which: 2,
-            action: 2,
+            which: UiWizardButtonId::Cancel.to_u8(),
+            action: UiWizardButtonAction::SetText.to_u8(),
             value: text.into(),
         })
     }
@@ -1205,7 +1492,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 0,
+            action: UiControlAction::SetEnabled.to_u8(),
             args: vec![enabled.into()],
             result_var: None,
         })
@@ -1218,7 +1505,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 1,
+            action: UiControlAction::SetVisible.to_u8(),
             args: vec![visible.into()],
             result_var: None,
         })
@@ -1231,7 +1518,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 3,
+            action: UiControlAction::SetState.to_u8(),
             args: vec![checked.into()],
             result_var: None,
         })
@@ -1245,7 +1532,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 4,
+            action: UiControlAction::SetColors.to_u8(),
             args: vec![fg_rgb.into(), bg_rgb.into()],
             result_var: None,
         })
@@ -1260,7 +1547,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 5,
+            action: UiControlAction::SetFont.to_u8(),
             args: vec![face.into(), size_pt.into(), weight.into()],
             result_var: None,
         })
@@ -1273,7 +1560,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 6,
+            action: UiControlAction::AddItem.to_u8(),
             args: vec![text.into()],
             result_var: None,
         })
@@ -1282,12 +1569,12 @@ impl ScriptBuilder {
     pub fn ui_set_control_image(
         &mut self,
         target: impl Into<Expr>,
-        src: impl Into<Expr>,
+        src: impl IntoPathExpr,
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 8,
-            args: vec![src.into()],
+            action: UiControlAction::SetImage.to_u8(),
+            args: vec![src.into_path_expr()],
             result_var: None,
         })
     }
@@ -1299,7 +1586,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 10,
+            action: UiControlAction::SetText.to_u8(),
             args: vec![text.into()],
             result_var: None,
         })
@@ -1316,7 +1603,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 11,
+            action: UiControlAction::SetBounds.to_u8(),
             args: vec![x.into(), y.into(), w.into(), h.into(), Expr::bool(raw_px)],
             result_var: None,
         })
@@ -1329,7 +1616,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 12,
+            action: UiControlAction::SetPlaceholder.to_u8(),
             args: vec![text.into()],
             result_var: None,
         })
@@ -1347,7 +1634,7 @@ impl ScriptBuilder {
         }
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 13,
+            action: UiControlAction::SetProgress.to_u8(),
             args,
             result_var: None,
         })
@@ -1361,7 +1648,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 14,
+            action: UiControlAction::SetMarquee.to_u8(),
             args: vec![enabled.into(), speed_ms.into()],
             result_var: None,
         })
@@ -1374,7 +1661,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiControlState {
             target: target.into(),
-            action: 15,
+            action: UiControlAction::SetTooltip.to_u8(),
             args: vec![text.into()],
             result_var: None,
         })
@@ -1460,7 +1747,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 0,
+            op: UiCanvasAction::Clear.to_u8(),
             args: vec![color.into(), canvas_num(alpha)],
         })
     }
@@ -1479,7 +1766,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 1,
+            op: UiCanvasAction::FillRect.to_u8(),
             args: vec![
                 canvas_num(x),
                 canvas_num(y),
@@ -1507,7 +1794,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 2,
+            op: UiCanvasAction::StrokeRect.to_u8(),
             args: vec![
                 canvas_num(x),
                 canvas_num(y),
@@ -1536,7 +1823,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 3,
+            op: UiCanvasAction::FillGradient.to_u8(),
             args: vec![
                 canvas_num(x),
                 canvas_num(y),
@@ -1561,7 +1848,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 4,
+            op: UiCanvasAction::FillCircle.to_u8(),
             args: vec![
                 canvas_num(cx),
                 canvas_num(cy),
@@ -1585,7 +1872,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 5,
+            op: UiCanvasAction::StrokeCircle.to_u8(),
             args: vec![
                 canvas_num(cx),
                 canvas_num(cy),
@@ -1611,7 +1898,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 6,
+            op: UiCanvasAction::DrawLine.to_u8(),
             args: vec![
                 canvas_num(x1),
                 canvas_num(y1),
@@ -1641,7 +1928,7 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 7,
+            op: UiCanvasAction::DrawText.to_u8(),
             args: vec![
                 text.into(),
                 canvas_num(x),
@@ -1657,11 +1944,31 @@ impl ScriptBuilder {
         })
     }
 
+    /// Draw DirectWrite text using an ergonomic [`CanvasText`] spec (supports dynamic [`Expr`] geometry).
+    pub fn canvas_text(&mut self, target: impl Into<Expr>, text: CanvasText) -> &mut Self {
+        self.raw(Stmt::UiCanvas {
+            target: target.into(),
+            op: UiCanvasAction::DrawText.to_u8(),
+            args: vec![
+                text.text,
+                text.rect.x,
+                text.rect.y,
+                text.rect.w,
+                text.rect.h,
+                text.color,
+                text.font_size,
+                Expr::bool(text.bold),
+                text.font_name,
+                text.align,
+            ],
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn canvas_draw_image(
         &mut self,
         target: impl Into<Expr>,
-        src: impl Into<Expr>,
+        src: impl IntoPathExpr,
         x: f64,
         y: f64,
         w: f64,
@@ -1670,9 +1977,9 @@ impl ScriptBuilder {
     ) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 8,
+            op: UiCanvasAction::DrawImage.to_u8(),
             args: vec![
-                src.into(),
+                src.into_path_expr(),
                 canvas_num(x),
                 canvas_num(y),
                 canvas_num(w),
@@ -1685,7 +1992,7 @@ impl ScriptBuilder {
     pub fn canvas_flush(&mut self, target: impl Into<Expr>) -> &mut Self {
         self.raw(Stmt::UiCanvas {
             target: target.into(),
-            op: 9,
+            op: UiCanvasAction::Flush.to_u8(),
             args: Vec::new(),
         })
     }
@@ -1918,10 +2225,40 @@ impl CanvasBuilder<'_, '_> {
         self
     }
 
+    /// Draw DirectWrite text using an ergonomic [`CanvasText`] specification.
+    pub fn text(&mut self, text: CanvasText) -> &mut Self {
+        self.builder.canvas_text(self.target.clone(), text);
+        self
+    }
+
+    /// Fill a rectangle with dynamic [`Rect`] coordinates (`Rect::full()` fills the full canvas).
+    pub fn rect(
+        &mut self,
+        rect: Rect,
+        color: impl Into<Expr>,
+        radius: impl CanvasNum,
+        alpha: impl CanvasNum,
+    ) -> &mut Self {
+        self.builder.raw(Stmt::UiCanvas {
+            target: self.target.clone(),
+            op: UiCanvasAction::FillRect.to_u8(),
+            args: vec![
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                color.into(),
+                radius.into_canvas_expr(),
+                alpha.into_canvas_expr(),
+            ],
+        });
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image(
         &mut self,
-        src: impl Into<Expr>,
+        src: impl IntoPathExpr,
         x: f64,
         y: f64,
         w: f64,

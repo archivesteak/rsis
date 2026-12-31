@@ -49,6 +49,7 @@ pub struct NsiFrontend {
     safe_mode: bool,
     allowed_read_roots: Vec<PathBuf>,
     max_read_file_bytes: Option<u64>,
+    allow_host_env: Option<bool>,
 }
 
 impl NsiFrontend {
@@ -100,6 +101,12 @@ impl NsiFrontend {
         self
     }
 
+    /// Explicitly allow or disallow `$%ENVVAR%` host environment reads during preprocessing.
+    pub fn allow_host_env(mut self, allow: bool) -> Self {
+        self.allow_host_env = Some(allow);
+        self
+    }
+
     fn effective_options<'a>(
         &self,
         options: &'a FrontendOptions,
@@ -112,7 +119,9 @@ impl NsiFrontend {
             (None, b) => b,
         };
         let need_max = merged_max != options.max_read_file_bytes;
-        if !need_safe && !need_roots && !need_max {
+        let merged_env = self.allow_host_env.or(options.allow_host_env);
+        let need_env = merged_env != options.allow_host_env;
+        if !need_safe && !need_roots && !need_max && !need_env {
             return std::borrow::Cow::Borrowed(options);
         }
         let mut eff = options.clone();
@@ -129,6 +138,7 @@ impl NsiFrontend {
             }
         }
         eff.max_read_file_bytes = merged_max;
+        eff.allow_host_env = merged_env;
         std::borrow::Cow::Owned(eff)
     }
 
@@ -150,8 +160,10 @@ impl NsiFrontend {
                 return Some(PathBuf::from(val));
             }
         }
-        std::env::var_os("NSISDIR")
+        std::env::var_os("RSISDIR")
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("RSIS_DIR").filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var_os("NSISDIR").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
     }
 
@@ -263,10 +275,12 @@ impl InstallerFrontend for NsiFrontend {
     }
 }
 
-/// Parse and compile an in-memory `.nsi` script into a [`CompileResult`] using default
-/// [`FrontendOptions`].
+/// Parse and compile an in-memory `.nsi` script into a [`CompileResult`] using hermetic
+/// defaults (`no_config = true`, ignoring host `nsisconf.nsh`).
 pub fn parse_str(script: &str) -> Result<CompileResult> {
-    NsiFrontend::new().compile_str_detailed(script, "<memory>", &FrontendOptions::default())
+    NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(script, "<memory>", &FrontendOptions::default())
 }
 
 /// Parse and compile an `.nsi` file on disk into a [`CompileResult`] using default
@@ -276,9 +290,14 @@ pub fn parse_file(path: &Path) -> Result<CompileResult> {
 }
 
 /// Preprocess an in-memory `.nsi` script (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`)
-/// using default [`FrontendOptions`].
+/// using hermetic defaults (`no_config = true`, ignoring host `nsisconf.nsh`).
 pub fn preprocess_str(script: &str, safe_mode: bool) -> Result<String> {
-    NsiFrontend::new().preprocess_str(script, "<memory>", &FrontendOptions::default(), safe_mode)
+    NsiFrontend::new().no_config(true).preprocess_str(
+        script,
+        "<memory>",
+        &FrontendOptions::default(),
+        safe_mode,
+    )
 }
 
 /// Preprocess an `.nsi` file on disk (`/PPO` when `safe_mode == false`, `/SAFEPPO` when `true`)

@@ -123,6 +123,8 @@ export class ExprNode {
   strNe(rhs: ExprLike): ExprNode;
   strEqCi(rhs: ExprLike): ExprNode;
   strNeCi(rhs: ExprLike): ExprNode;
+  strictEq(rhs: ExprLike): ExprNode;
+  strictNe(rhs: ExprLike): ExprNode;
   and(rhs: ExprLike): ExprNode;
   or(rhs: ExprLike): ExprNode;
   not(): ExprNode;
@@ -179,7 +181,7 @@ export const expr: {
   raw(node: Expr): ExprNode;
   null_(): ExprNode;
   bool(value: boolean): ExprNode;
-  int(value: number): ExprNode;
+  int(value: number | bigint): ExprNode;
   str(value: string): ExprNode;
   template(value: string): ExprNode;
   /**
@@ -198,7 +200,7 @@ export const expr: {
     op:
       | "add" | "sub" | "mul" | "div" | "mod" | "bitAnd" | "bitOr" | "bitXor"
       | "shl" | "sar" | "shr" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-      | "strEq" | "strNe" | "strEqCi" | "strNeCi" | "and" | "or" | "concat",
+      | "strEq" | "strNe" | "strEqCi" | "strNeCi" | "strictEq" | "strictNe" | "and" | "or" | "concat",
     lhs: ExprLike,
     rhs: ExprLike,
   ): ExprNode;
@@ -363,7 +365,7 @@ export class ScriptBuilder {
     createShortcut(shortcut: ShortcutConfig): ScriptBuilder;
   };
   readonly reg: {
-    write(root: RegRoot, subkey: ExprLike, name: ExprLike, kind: RegValueKind, value: ExprLike): ScriptBuilder;
+    write(root: RegRoot, subkey: ExprLike, name: ExprLike, value: ExprLike, kind?: RegValueKind): ScriptBuilder;
     writeStr(root: RegRoot, subkey: ExprLike, name: ExprLike, value: ExprLike): ScriptBuilder;
     writeExpandStr(root: RegRoot, subkey: ExprLike, name: ExprLike, value: ExprLike): ScriptBuilder;
     writeDword(root: RegRoot, subkey: ExprLike, name: ExprLike, value: ExprLike): ScriptBuilder;
@@ -378,12 +380,13 @@ export class ScriptBuilder {
     flush(file: ExprLike): ScriptBuilder;
   };
   readonly env: {
-    set(scope: EnvScope, name: ExprLike, value: ExprLike): ScriptBuilder;
-    delete(scope: EnvScope, name: ExprLike): ScriptBuilder;
-    pathAdd(scope: EnvScope, dir: ExprLike, prepend?: boolean): ScriptBuilder;
-    addPath(scope: EnvScope, dir: ExprLike, prepend?: boolean): ScriptBuilder;
-    pathRemove(scope: EnvScope, dir: ExprLike): ScriptBuilder;
-    removePath(scope: EnvScope, dir: ExprLike): ScriptBuilder;
+    set(name: ExprLike, value: ExprLike, scope?: EnvScope | EnvScopeOptions): ScriptBuilder;
+    delete(name: ExprLike, scope?: EnvScope | EnvScopeOptions): ScriptBuilder;
+    remove(name: ExprLike, scope?: EnvScope | EnvScopeOptions): ScriptBuilder;
+    pathAdd(dir: ExprLike, options?: EnvPathOptions | EnvScope, prepend?: boolean): ScriptBuilder;
+    addPath(dir: ExprLike, options?: EnvPathOptions | EnvScope, prepend?: boolean): ScriptBuilder;
+    pathRemove(dir: ExprLike, scope?: EnvScope | EnvScopeOptions): ScriptBuilder;
+    removePath(dir: ExprLike, scope?: EnvScope | EnvScopeOptions): ScriptBuilder;
   };
   readonly process: {
     kill(name: ExprLike): ScriptBuilder;
@@ -625,6 +628,9 @@ export interface UiContext<TLangKey extends string = string, TVars extends RsisS
   setNextEnabled(enabled: boolean): void;
   setBackEnabled(enabled: boolean): void;
   setCancelEnabled(enabled: boolean): void;
+  setNextVisible(visible: boolean): void;
+  setBackVisible(visible: boolean): void;
+  setCancelVisible(visible: boolean): void;
   setNextText(text: string): void;
   setBackText(text: string): void;
   setCancelText(text: string): void;
@@ -962,10 +968,11 @@ export interface UiConfig<TLangKey extends string = string, TVars extends RsisSt
 
 export interface LanguageConfig { langId: number; name?: string; fontName?: string; fontSize?: number; rtl?: boolean; file?: string; strings?: RsisStringMap; }
 export interface FileEntryOptions { dest: string; overwrite?: OverwriteMode; reserve?: boolean; noCompress?: boolean; compressLevel?: number; attributes?: number; }
-export interface SourceFileEntryConfig extends FileEntryOptions { source: string; inlineBytes?: never; inlineText?: never; }
-export interface InlineBytesFileEntryConfig extends FileEntryOptions { inlineBytes: readonly number[]; source?: never; inlineText?: never; }
-export interface InlineTextFileEntryConfig extends FileEntryOptions { inlineText: string; source?: never; inlineBytes?: never; }
-export type FileEntryConfig = SourceFileEntryConfig | InlineBytesFileEntryConfig | InlineTextFileEntryConfig;
+export interface SourceFileEntryConfig extends FileEntryOptions { source: string; inlineBytes?: never; inlineText?: never; inlineBase64?: never; }
+export interface InlineBytesFileEntryConfig extends FileEntryOptions { inlineBytes: readonly number[]; source?: never; inlineText?: never; inlineBase64?: never; }
+export interface InlineTextFileEntryConfig extends FileEntryOptions { inlineText: string; source?: never; inlineBytes?: never; inlineBase64?: never; }
+export interface InlineBase64FileEntryConfig extends FileEntryOptions { inlineBase64: string; source?: never; inlineBytes?: never; inlineText?: never; }
+export type FileEntryConfig = SourceFileEntryConfig | InlineBytesFileEntryConfig | InlineTextFileEntryConfig | InlineBase64FileEntryConfig;
 export interface FileGlobConfig { baseDir: string; include?: readonly string[]; exclude?: readonly string[]; destDir?: string; preserveStructure?: boolean; failIfEmpty?: boolean; overwrite?: OverwriteMode; reserve?: boolean; noCompress?: boolean; }
 export interface RegEntryConfig { root: RegRoot; subkey: string; name?: string; kind?: RegValueKind; value?: string; removeOnUninstall?: boolean; }
 export interface IniEntryConfig { file: string; section: string; key: string; value: string; removeOnUninstall?: boolean; }
@@ -1040,6 +1047,8 @@ export interface CallbacksConfig<TLangKey extends string = string, TVars extends
   onSelChange?: CallbackRef<TLangKey, TVars>;
   onRebootFailed?: CallbackRef<TLangKey, TVars>;
 }
+
+export type CallbackSlotName = keyof CallbacksConfig;
 
 export interface InstallerConfig<TLangStrings extends RsisLangStringsMap = RsisLangStringsMap, TGlobalVars extends RsisStringMap = RsisStringMap> {
   schemaVersion?: 1;
@@ -1265,6 +1274,7 @@ export class SectionBuilder {
   file(source: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
   inlineText(text: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
   inlineBytes(bytes: readonly number[] | Uint8Array, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
+  inlineBase64(base64: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
   glob(config: FileGlobConfig): this;
   dir(path: string): this;
   reg(entry: RegEntryConfig): this;
@@ -1300,19 +1310,29 @@ export class Installer {
   showUninstDetails(mode: ShowDetailsMode): this;
   allowRootDir(value?: boolean): this;
   fileBufSizeMb(mb: number): this;
+  customInstallTypeText(value: string): this;
+  noCustomInstallType(value?: boolean): this;
+  componentsOnlyOnCustom(value?: boolean): this;
   compression(config: CompressionConfig): this;
   pe(config: PeConfig): this;
   ui(config: UiConfig): this;
   arp(config: ArpConfig): this;
   upgrade(config: UpgradeConfig): this;
   uninstall(config: UninstallConfig): this;
+  uninstallSteps(handler: ScriptBlockInput | ScriptBlock): this;
+  uninstallRun(handler: ScriptBlockInput | ScriptBlock): this;
+  uninstallRunScript(fnOrCode: string | Function, bindings?: Record<string, unknown>): this;
   autoUninstall(value?: boolean): this;
   variable(name: string, initialValue?: string): this;
   variables(map: Record<string, string>): this;
   language(lang: LanguageConfig): this;
   langString(key: string, langId: number, text: string): this;
+  licenseLangString(key: string, langId: number, text: string): this;
+  installType(displayName: string): this;
   file(source: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
   inlineText(text: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
+  inlineBytes(bytes: readonly number[] | Uint8Array, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
+  inlineBase64(base64: string, dest: string, options?: Omit<FileEntryOptions, "dest">): this;
   glob(config: FileGlobConfig): this;
   dir(path: string): this;
   reg(entry: RegEntryConfig): this;
@@ -1328,9 +1348,13 @@ export class Installer {
   fn(name: string, handler: ScriptBlockInput | ScriptBlock): this;
   fn(name: string, params: readonly string[], handler: ScriptBlockInput | ScriptBlock): this;
   fnScript(name: string, fnOrCode: string | Function, bindingsOrOptions?: Record<string, unknown> | { params?: readonly string[]; bindings?: Record<string, unknown> }): this;
-  callbacks(map: Record<string, ScriptBlockInput | ScriptBlock | string | null | undefined>): this;
-  callbacksScript(map: Record<string, Function | string | ScriptBlock | null | undefined>): this;
-  uninstallCallbacks(map: Record<string, ScriptBlockInput | ScriptBlock | string | null | undefined>): this;
+  uninstallFn(name: string, handler: ScriptBlockInput | ScriptBlock): this;
+  uninstallFn(name: string, params: readonly string[], handler: ScriptBlockInput | ScriptBlock): this;
+  uninstallFnScript(name: string, fnOrCode: string | Function, bindingsOrOptions?: Record<string, unknown> | { params?: readonly string[]; bindings?: Record<string, unknown> }): this;
+  callbacks(map: Partial<Record<CallbackSlotName, ScriptBlockInput | ScriptBlock | string | null | undefined>>): this;
+  callbacksScript(map: Partial<Record<CallbackSlotName, Function | string | ScriptBlock | null | undefined>>): this;
+  uninstallCallbacks(map: Partial<Record<CallbackSlotName, ScriptBlockInput | ScriptBlock | string | null | undefined>>): this;
+  uninstallCallbacksScript(map: Partial<Record<CallbackSlotName, Function | string | ScriptBlock | null | undefined>>): this;
   toSpec(): Record<string, any>;
   toRequest(options?: RsisCliOptions): SdkRequest;
   toJSON(): Record<string, any>;
@@ -1366,9 +1390,18 @@ export interface SdkBuildOptions {
   warningsAsErrors?: boolean;
 }
 
+export interface RsisAbortSignalLike {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener?(type: string, listener: (...args: any[]) => void, options?: any): void;
+  removeEventListener?(type: string, listener: (...args: any[]) => void, options?: any): void;
+}
+
 export interface RsisCliOptions extends SdkBuildOptions {
   rsisPath?: string;
   cwd?: string;
+  timeoutMs?: number;
+  signal?: RsisAbortSignalLike;
   sdkLanguage?: string;
   sdkVersion?: string;
 }
@@ -1401,12 +1434,16 @@ export interface BuildUnitStats {
   section_count: number;
   function_count: number;
   instruction_count: number;
+  const_count?: number;
+  code_target_count?: number;
+  ctl_colors_count?: number;
   lang_count: number;
   manifest_uncompressed_bytes: number;
 }
 
 export interface BuildJsonReport {
   ok: boolean;
+  protocol?: string;
   frontend: string;
   out_path: string;
   target: string;
@@ -1425,7 +1462,7 @@ export interface BuildJsonReport {
   install: BuildUnitStats;
   uninstall?: BuildUnitStats;
   warnings: string[];
-  echoes: string[];
+  echoes?: string[];
 }
 
 export interface DumpIrReport {
@@ -1441,10 +1478,22 @@ export interface DumpIrReport {
   uninstall_manifest?: Record<string, any>;
 }
 
+export interface DoctorCapabilities {
+  scriptBlocks: boolean;
+  inlineText: boolean;
+  inlineBase64: boolean;
+  camelCaseAst: boolean;
+  strictEq: boolean;
+  zstd: boolean;
+  lzma: boolean;
+}
+
 export interface DoctorReport {
   ok: boolean;
   version: string;
   protocol: string;
+  supportedProtocols?: string[];
+  capabilities?: DoctorCapabilities;
   executable: string;
   stubsDir: string | null;
   availableStubs: string[];
@@ -1480,10 +1529,13 @@ export function dumpIr(specOrInstaller: SpecOrInstaller, options: RsisDumpIrOpti
 export function dumpIr(specOrInstaller: SpecOrInstaller, options?: RsisDumpIrOptions & { disasm?: false }): Promise<DumpIrReport>;
 export function dumpIrSync(specOrInstaller: SpecOrInstaller, options: RsisDumpIrOptions & { disasm: true }): string;
 export function dumpIrSync(specOrInstaller: SpecOrInstaller, options?: RsisDumpIrOptions & { disasm?: false }): DumpIrReport;
-export function doctor(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd">): Promise<DoctorReport>;
-export function doctorSync(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd">): DoctorReport;
-export function schema(options?: Pick<RsisCliOptions, "rsisPath" | "cwd">): Promise<Record<string, any>>;
-export function schemaSync(options?: Pick<RsisCliOptions, "rsisPath" | "cwd">): Record<string, any>;
+export type DoctorCliOptions = Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd" | "timeoutMs" | "signal">;
+export type SchemaCliOptions = Pick<RsisCliOptions, "rsisPath" | "cwd" | "timeoutMs" | "signal">;
+
+export function doctor(options?: DoctorCliOptions): Promise<DoctorReport>;
+export function doctorSync(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd" | "timeoutMs">): DoctorReport;
+export function schema(options?: SchemaCliOptions): Promise<Record<string, any>>;
+export function schemaSync(options?: Pick<RsisCliOptions, "rsisPath" | "cwd" | "timeoutMs">): Record<string, any>;
 
 export class RsisCli {
   constructor(defaults?: RsisCliOptions);
@@ -1496,8 +1548,8 @@ export class RsisCli {
   dumpIr(specOrInstaller: SpecOrInstaller, options?: RsisDumpIrOptions & { disasm?: false }): Promise<DumpIrReport>;
   dumpIrSync(specOrInstaller: SpecOrInstaller, options: RsisDumpIrOptions & { disasm: true }): string;
   dumpIrSync(specOrInstaller: SpecOrInstaller, options?: RsisDumpIrOptions & { disasm?: false }): DumpIrReport;
-  doctor(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd">): Promise<DoctorReport>;
-  doctorSync(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd">): DoctorReport;
-  schema(options?: Pick<RsisCliOptions, "rsisPath" | "cwd">): Promise<Record<string, any>>;
-  schemaSync(options?: Pick<RsisCliOptions, "rsisPath" | "cwd">): Record<string, any>;
+  doctor(options?: DoctorCliOptions): Promise<DoctorReport>;
+  doctorSync(options?: Pick<RsisCliOptions, "rsisPath" | "stubDir" | "cwd" | "timeoutMs">): DoctorReport;
+  schema(options?: SchemaCliOptions): Promise<Record<string, any>>;
+  schemaSync(options?: Pick<RsisCliOptions, "rsisPath" | "cwd" | "timeoutMs">): Record<string, any>;
 }

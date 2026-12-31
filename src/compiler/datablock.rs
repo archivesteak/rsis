@@ -12,20 +12,23 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 use rsis_core::compress::{
     compress_chunk_with_policy, compress_raw, ChunkCompressPolicy, ChunkHeader, CompressOptions,
-    CompressionMethod, SolidStreamWriter, CHUNK_HEADER_SIZE,
+    CompressionMethod, SolidStreamWriter, StreamEncoder, CHUNK_HEADER_SIZE,
 };
-use nsi_rs::ir::{CompressMode, DatablockAsset, DatablockSource, InstallerConfig};
+use rsis_core::identity::RsisAppIdentity;
 use rsis_core::pak::{
-    encode_asset_table, AssetLocation, RsisPakHeader, RustSha256, Sha256Sink,
-    FLAG_MANIFEST_COMPRESSED, MAX_ASSET_COUNT, MAX_MANIFEST_LEN, RSISPAK_HEADER_HASHED_LEN,
+    encode_asset_table, encode_pak_metadata_identity, AssetLocation, RsisPakHeader, RustSha256,
+    Sha256Sink, StreamingPeChecksum, FLAG_HAS_METADATA_TLV, FLAG_MANIFEST_COMPRESSED,
+    MAX_ASSET_COUNT, MAX_MANIFEST_LEN, MAX_METADATA_LEN, RSISPAK_HEADER_HASHED_LEN,
     RSISPAK_HEADER_SIZE, RSISPAK_VERSION,
 };
 
+use crate::compiler::build_unit::{BuildConfig, CompressMode, DatablockAsset, DatablockSource};
 use crate::compiler::error::CompileError;
+use crate::compiler::hooks::{create_unique_temp_file, TempFileGuard};
 
 /// Hard upper bound on LZMA dictionary size in MiB (`256 MiB`).
 pub const MAX_LZMA_DICT_SIZE_MB: u32 = 256;
@@ -41,13 +44,14 @@ const MAX_BATCHED_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const IO_BUF_LEN: usize = 64 * 1024;
 
 /// Metrics and cryptographic digests produced by writing one `RSISPAK` v1 overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct OverlayWriteReport {
     pub overlay_size: u64,
     pub payload_size: u64,
     pub uncompressed_total_size: u64,
     pub body_sha256: [u8; 32],
     pub header_sha256: [u8; 32],
+    pub overlay_pe_checksum: StreamingPeChecksum,
     pub unique_assets: usize,
     pub deduplicated_assets: usize,
 }
@@ -75,7 +79,7 @@ pub(crate) struct DatablockPacker {
 impl DatablockPacker {
     /// Plan deterministic canonical ordering and SHA-256 deduplication for `assets`.
     pub(crate) fn plan(
-        config: &InstallerConfig,
+        config: &BuildConfig,
         assets: &[DatablockAsset],
         max_threads: Option<usize>,
     ) -> Result<Self, CompileError> {
@@ -183,11 +187,13 @@ impl DatablockPacker {
         })
     }
 
-    /// Stream an entire `RSISPAK` v1 overlay (header + body + trailing `AssetLocation` table)
-    /// into `out` in a single pass, then seek back once to write the authenticated 128-byte header.
+    /// Stream an entire `RSISPAK` v1 overlay (header + optional uncompressed TLV metadata + body +
+    /// trailing `AssetLocation` table) into `out` in a single pass, then seek back once to write
+    /// the authenticated 128-byte header.
     pub(crate) fn write_overlay<W: Write + Seek>(
-        config: &InstallerConfig,
+        config: &BuildConfig,
         manifest_bytes: &[u8],
+        identity: Option<&RsisAppIdentity>,
         assets: &[DatablockAsset],
         is_uninstall: bool,
         max_threads: Option<usize>,
@@ -205,6 +211,22 @@ impl DatablockPacker {
             )));
         }
 
+        let meta_tlv = match identity {
+            Some(id) if !id.is_empty() => encode_pak_metadata_identity(id)?,
+            _ => Vec::new(),
+        };
+        let metadata_len = u32::try_from(meta_tlv.len()).map_err(|_| {
+            CompileError::Overflow(format!(
+                "RSISPAK metadata TLV size ({}) exceeds u32::MAX",
+                meta_tlv.len()
+            ))
+        })?;
+        if metadata_len > MAX_METADATA_LEN {
+            return Err(CompileError::Overflow(format!(
+                "RSISPAK metadata TLV size ({metadata_len}) exceeds MAX_METADATA_LEN ({MAX_METADATA_LEN})"
+            )));
+        }
+
         let packer = Self::plan(config, assets, max_threads)?;
         let base_opts = effective_base_compress_options(config)?;
 
@@ -218,6 +240,12 @@ impl DatablockPacker {
 
         let mut flags = config.pak_flags(is_uninstall);
         let mut sha_writer = Sha256CountingWriter::new(&mut *out);
+        if !meta_tlv.is_empty() {
+            flags |= FLAG_HAS_METADATA_TLV;
+            sha_writer
+                .write_all(&meta_tlv)
+                .map_err(|err| CompileError::io("writing RSISPAK metadata TLV block", err))?;
+        }
         let mut unique_locations: Vec<AssetLocation> =
             Vec::with_capacity(packer.unique_entries.len());
 
@@ -274,8 +302,23 @@ impl DatablockPacker {
                                 )
                             }
                         })?;
-                        let reader = BufReader::with_capacity(IO_BUF_LEN, f);
-                        solid.write_entry_from_reader(reader, u.uncompressed_len)?
+                        let mut reader = BufReader::with_capacity(IO_BUF_LEN, f);
+                        let off = solid.write_entry_from_reader(&mut reader, u.uncompressed_len)?;
+                        let mut extra = [0u8; 1];
+                        let extra_n = reader.read(&mut extra).map_err(|err| {
+                            CompileError::io(
+                                format!("checking EOF on asset '{}' after solid stream", p.display()),
+                                err,
+                            )
+                        })?;
+                        if extra_n > 0 {
+                            return Err(CompileError::InvalidConfig(format!(
+                                "asset '{}' grew during streaming (expected {} bytes)",
+                                p.display(),
+                                u.uncompressed_len
+                            )));
+                        }
+                        off
                     }
                 };
                 unique_locations.push(AssetLocation {
@@ -340,7 +383,7 @@ impl DatablockPacker {
             .write_all(&table_bytes)
             .map_err(|err| CompileError::io("writing RSISPAK asset location table", err))?;
 
-        let (body_len, body_sha256) = sha_writer.finish();
+        let (body_len, body_sha256, body_pe_checksum) = sha_writer.finish()?;
         let overlay_size = (RSISPAK_HEADER_SIZE as u64)
             .checked_add(body_len)
             .ok_or_else(|| CompileError::Overflow("RSISPAK overlay_size overflow".into()))?;
@@ -355,6 +398,7 @@ impl DatablockPacker {
             manifest_stored_len,
             asset_table_offset,
             asset_count: asset_locations.len() as u32,
+            metadata_len,
             uncompressed_total_size,
             body_sha256,
             header_sha256: [0u8; 32],
@@ -362,6 +406,11 @@ impl DatablockPacker {
         let header_bytes = header.to_le_bytes()?;
         let mut header_sha256 = [0u8; 32];
         header_sha256.copy_from_slice(&header_bytes[RSISPAK_HEADER_HASHED_LEN..RSISPAK_HEADER_SIZE]);
+
+        // Combine finalized 128-byte (even) header with streamed body PE checksum.
+        let mut overlay_pe_checksum = StreamingPeChecksum::new(u64::MAX);
+        overlay_pe_checksum.update(&header_bytes);
+        overlay_pe_checksum.append_aligned(body_pe_checksum);
 
         let end_pos = out
             .stream_position()
@@ -381,6 +430,7 @@ impl DatablockPacker {
             uncompressed_total_size,
             body_sha256,
             header_sha256,
+            overlay_pe_checksum,
             unique_assets: packer.unique_entries.len(),
             deduplicated_assets: packer.deduplicated_count,
         })
@@ -388,8 +438,9 @@ impl DatablockPacker {
 
     /// Pack an `RSISPAK` v1 overlay into an in-memory `Vec<u8>` (used for embedded uninstaller overlays).
     pub(crate) fn pack_overlay_to_vec(
-        config: &InstallerConfig,
+        config: &BuildConfig,
         manifest_bytes: &[u8],
+        identity: Option<&RsisAppIdentity>,
         assets: &[DatablockAsset],
         is_uninstall: bool,
         max_threads: Option<usize>,
@@ -398,6 +449,7 @@ impl DatablockPacker {
         let report = Self::write_overlay(
             config,
             manifest_bytes,
+            identity,
             assets,
             is_uninstall,
             max_threads,
@@ -408,7 +460,7 @@ impl DatablockPacker {
 }
 
 fn effective_base_compress_options(
-    config: &InstallerConfig,
+    config: &BuildConfig,
 ) -> Result<CompressOptions, CompileError> {
     if config.compression == CompressionMethod::Lzma
         && (config.dict_size_mb == 0 || config.dict_size_mb > MAX_LZMA_DICT_SIZE_MB)
@@ -433,7 +485,7 @@ fn build_unique_plan(
     source_asset_idx: usize,
     uncompressed_len: u64,
     asset: &DatablockAsset,
-    config: &InstallerConfig,
+    config: &BuildConfig,
     base_opts: CompressOptions,
 ) -> UniqueAssetPlan {
     let mode = asset.effective_compress_mode(config.compress_mode);
@@ -520,7 +572,7 @@ fn hash_single_asset(asset: &DatablockAsset) -> Result<[u8; 32], CompileError> {
     let mut hasher = RustSha256::new();
     match &asset.source {
         DatablockSource::Bytes(b) => {
-            hasher.update(b);
+            hasher.update(b)?;
         }
         DatablockSource::FilePath(p) => {
             let mut file = File::open(p).map_err(|err| {
@@ -541,11 +593,11 @@ fn hash_single_asset(asset: &DatablockAsset) -> Result<[u8; 32], CompileError> {
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
+                hasher.update(&buf[..n])?;
             }
         }
     }
-    Ok(hasher.finalize())
+    Ok(hasher.finalize()?)
 }
 
 /// Stream non-solid chunks into `sha_writer`, batching small/medium compressible assets across
@@ -583,14 +635,16 @@ fn stream_non_solid_chunks<W: Write>(
         }
 
         if plan.uncompressed_len > MAX_BATCHED_ASSET_BYTES {
-            // Compress oversized file solo to keep memory footprint bounded.
-            let encoded = encode_single_chunk(assets, plan)?;
+            // Stream oversized file through a disk-backed temporary file to keep RAM bounded
+            // (O(64 KiB + codec window)) and support > 2 GiB single files in non-solid mode.
             let offset = *datablock_offset;
-            sha_writer
-                .write_all(&encoded)
-                .map_err(|err| CompileError::io("writing non-solid compressed chunk", err))?;
+            let chunk_bytes = write_large_compressed_chunk_streaming(
+                &assets[plan.source_asset_idx],
+                plan,
+                sha_writer,
+            )?;
             *datablock_offset = datablock_offset
-                .checked_add(encoded.len() as u64)
+                .checked_add(chunk_bytes)
                 .ok_or_else(|| CompileError::Overflow("datablock offset overflow".into()))?;
             unique_locations.push(AssetLocation {
                 offset,
@@ -671,7 +725,7 @@ fn write_raw_chunk_streaming<W: Write>(
             let mut remaining = uncompressed_len;
             let mut buf = [0u8; IO_BUF_LEN];
             while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
+                let want = remaining.min(buf.len() as u64) as usize;
                 let n = f.read(&mut buf[..want]).map_err(|err| {
                     CompileError::io(format!("reading asset '{}'", p.display()), err)
                 })?;
@@ -686,9 +740,154 @@ fn write_raw_chunk_streaming<W: Write>(
                     .map_err(|err| CompileError::io("streaming raw asset chunk", err))?;
                 remaining -= n as u64;
             }
+            let mut extra = [0u8; 1];
+            let extra_n = f.read(&mut extra).map_err(|err| {
+                CompileError::io(format!("checking EOF on asset '{}'", p.display()), err)
+            })?;
+            if extra_n > 0 {
+                return Err(CompileError::InvalidConfig(format!(
+                    "asset '{}' grew during streaming (expected {uncompressed_len} bytes)",
+                    p.display()
+                )));
+            }
         }
     }
     Ok(())
+}
+
+/// Streams a large (`> MAX_BATCHED_ASSET_BYTES`, including `> 2 GiB`) compressible asset through
+/// `StreamEncoder` into a unique temporary file so peak RAM remains O(64 KiB + codec window),
+/// honors `ChunkCompressPolicy::Auto` fallback to raw, and feeds the final framed chunk into
+/// `writer` in a single pass.
+fn write_large_compressed_chunk_streaming<W: Write>(
+    asset: &DatablockAsset,
+    plan: &UniqueAssetPlan,
+    writer: &mut W,
+) -> Result<u64, CompileError> {
+    let (tmp_path, tmp_file) =
+        create_unique_temp_file(&std::env::temp_dir(), "rsis_chunk", "tmp")
+            .map_err(|err| CompileError::io("creating temporary file for large chunk compression", err))?;
+    let tmp_guard = TempFileGuard::new(tmp_path);
+
+    let mut enc = StreamEncoder::with_size_hint(
+        BufWriter::with_capacity(IO_BUF_LEN, tmp_file),
+        &plan.compress_opts,
+        Some(plan.uncompressed_len),
+    )?;
+
+    match &asset.source {
+        DatablockSource::Bytes(b) => {
+            if b.len() as u64 != plan.uncompressed_len {
+                return Err(CompileError::InvalidConfig(
+                    "inline asset length mismatch during streaming".into(),
+                ));
+            }
+            for slice in b.chunks(IO_BUF_LEN) {
+                enc.write_all(slice)
+                    .map_err(|err| CompileError::io("compressing large inline asset", err))?;
+            }
+        }
+        DatablockSource::FilePath(p) => {
+            let mut src = File::open(p).map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    CompileError::MissingResourceFile {
+                        kind: "datablock asset",
+                        path: p.clone(),
+                    }
+                } else {
+                    CompileError::io(format!("opening large asset '{}'", p.display()), err)
+                }
+            })?;
+            let mut remaining = plan.uncompressed_len;
+            let mut buf = [0u8; IO_BUF_LEN];
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = src.read(&mut buf[..want]).map_err(|err| {
+                    CompileError::io(format!("reading large asset '{}'", p.display()), err)
+                })?;
+                if n == 0 {
+                    return Err(CompileError::InvalidConfig(format!(
+                        "asset '{}' shrank during streaming (expected {} bytes)",
+                        p.display(),
+                        plan.uncompressed_len
+                    )));
+                }
+                enc.write_all(&buf[..n])
+                    .map_err(|err| CompileError::io("compressing large asset chunk", err))?;
+                remaining -= n as u64;
+            }
+            let mut extra = [0u8; 1];
+            let extra_n = src.read(&mut extra).map_err(|err| {
+                CompileError::io(format!("checking EOF on large asset '{}'", p.display()), err)
+            })?;
+            if extra_n > 0 {
+                return Err(CompileError::InvalidConfig(format!(
+                    "asset '{}' grew during streaming (expected {} bytes)",
+                    p.display(),
+                    plan.uncompressed_len
+                )));
+            }
+        }
+    }
+
+    let mut tmp_writer = enc.finish()?;
+    tmp_writer
+        .flush()
+        .map_err(|err| CompileError::io("flushing temporary compressed chunk file", err))?;
+    let tmp_file = tmp_writer
+        .into_inner()
+        .map_err(|err| CompileError::io("finalizing temporary compressed chunk file", err.into_error()))?;
+    let compressed_len = tmp_file
+        .metadata()
+        .map_err(|err| CompileError::io("reading temporary compressed chunk metadata", err))?
+        .len();
+    drop(tmp_file);
+
+    let use_compressed =
+        plan.policy == ChunkCompressPolicy::Force || compressed_len < plan.uncompressed_len;
+    if !use_compressed {
+        drop(tmp_guard);
+        write_raw_chunk_streaming(asset, plan.uncompressed_len, writer)?;
+        return (CHUNK_HEADER_SIZE as u64)
+            .checked_add(plan.uncompressed_len)
+            .ok_or_else(|| CompileError::Overflow("chunk size overflow".into()));
+    }
+
+    let hdr = ChunkHeader {
+        uncompressed_len: plan.uncompressed_len,
+        stored_len: compressed_len,
+        compressed: true,
+    }
+    .to_le_bytes()?;
+    writer
+        .write_all(&hdr)
+        .map_err(|err| CompileError::io("writing large compressed chunk header", err))?;
+
+    let mut reader = File::open(tmp_guard.path())
+        .map_err(|err| CompileError::io("re-opening temporary compressed chunk file", err))?;
+    let mut remaining = compressed_len;
+    let mut buf = [0u8; IO_BUF_LEN];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = reader
+            .read(&mut buf[..want])
+            .map_err(|err| CompileError::io("reading temporary compressed chunk file", err))?;
+        if n == 0 {
+            return Err(CompileError::InvalidConfig(
+                "temporary compressed chunk truncated unexpectedly".into(),
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|err| CompileError::io("streaming compressed chunk payload", err))?;
+        remaining -= n as u64;
+    }
+    drop(reader);
+    drop(tmp_guard);
+
+    (CHUNK_HEADER_SIZE as u64)
+        .checked_add(compressed_len)
+        .ok_or_else(|| CompileError::Overflow("chunk size overflow".into()))
 }
 
 fn encode_single_chunk(
@@ -760,11 +959,12 @@ fn compress_chunk_batch_parallel(
     Ok(out)
 }
 
-/// Single-pass writer wrapper forwarding bytes to `inner` while computing `body_sha256`
-/// and counting exact emitted body length.
+/// Single-pass writer wrapper forwarding bytes to `inner` while computing `body_sha256`,
+/// streaming PE checksum contribution, and counting exact emitted body length.
 struct Sha256CountingWriter<W> {
     inner: W,
     hasher: RustSha256,
+    pe_checksum: StreamingPeChecksum,
     bytes_written: u64,
 }
 
@@ -773,6 +973,7 @@ impl<W> Sha256CountingWriter<W> {
         Self {
             inner,
             hasher: RustSha256::new(),
+            pe_checksum: StreamingPeChecksum::new(u64::MAX),
             bytes_written: 0,
         }
     }
@@ -782,8 +983,8 @@ impl<W> Sha256CountingWriter<W> {
         self.bytes_written
     }
 
-    fn finish(self) -> (u64, [u8; 32]) {
-        (self.bytes_written, self.hasher.finalize())
+    fn finish(self) -> Result<(u64, [u8; 32], StreamingPeChecksum), CompileError> {
+        Ok((self.bytes_written, self.hasher.finalize()?, self.pe_checksum))
     }
 }
 
@@ -791,7 +992,10 @@ impl<W: Write> Write for Sha256CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         if n > 0 {
-            self.hasher.update(&buf[..n]);
+            self.hasher
+                .update(&buf[..n])
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.pe_checksum.update(&buf[..n]);
             self.bytes_written += n as u64;
         }
         Ok(n)

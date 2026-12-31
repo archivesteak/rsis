@@ -171,6 +171,11 @@ pub fn plan_stub_builds(
 
         for &codec in &codecs {
             let feature = codec.cargo_feature();
+            let features_arg = if profile == "release-stub" {
+                format!("{feature},minimal-entry")
+            } else {
+                feature.to_string()
+            };
             let mut cargo_args = vec![
                 "build".to_string(),
                 "--manifest-path".to_string(),
@@ -189,7 +194,7 @@ pub fn plan_stub_builds(
                 triple.clone(),
                 "--no-default-features".to_string(),
                 "--features".to_string(),
-                feature.to_string(),
+                features_arg,
             ]);
 
             let built_exe = cargo_target_dir
@@ -549,14 +554,19 @@ pub(crate) fn select_target_triple(
 ) -> String {
     if arch == StubArch::Arm64 {
         let msvc = "aarch64-pc-windows-msvc".to_string();
-        if installed.is_empty() || installed.iter().any(|t| t == &msvc) {
-            return msvc;
-        }
         let gnullvm = "aarch64-pc-windows-gnullvm".to_string();
-        if preferred_env == "gnu" && installed.iter().any(|t| t == &gnullvm) {
-            return gnullvm;
+        let (primary, fallback) = if preferred_env == "gnu" {
+            (gnullvm, msvc)
+        } else {
+            (msvc, gnullvm)
+        };
+        if installed.is_empty() || installed.iter().any(|t| t == &primary) {
+            return primary;
         }
-        return msvc;
+        if installed.iter().any(|t| t == &fallback) {
+            return fallback;
+        }
+        return primary;
     }
 
     let cpu = match arch {
@@ -566,18 +576,16 @@ pub(crate) fn select_target_triple(
     };
     let msvc = format!("{cpu}-pc-windows-msvc");
     let gnu = format!("{cpu}-pc-windows-gnu");
-
-    if installed.iter().any(|t| t == &msvc) {
-        return msvc;
-    }
     let primary = format!("{cpu}-pc-windows-{preferred_env}");
+    let fallback = if preferred_env == "gnu" { msvc } else { gnu };
+
     if installed.is_empty() || installed.iter().any(|t| t == &primary) {
         return primary;
     }
-    if installed.iter().any(|t| t == &gnu) {
-        return gnu;
+    if installed.iter().any(|t| t == &fallback) {
+        return fallback;
     }
-    msvc
+    primary
 }
 
 fn find_default_uninst_icon(workspace_root: &Path) -> Option<PathBuf> {
@@ -716,5 +724,29 @@ mod tests {
         )
         .join(" ");
         assert!(!arm_flags.contains("disable_dispatch_"));
+    }
+
+    #[test]
+    fn select_target_triple_prefers_gnu_over_installed_msvc() {
+        let both_x64 = vec![
+            "x86_64-pc-windows-msvc".to_string(),
+            "x86_64-pc-windows-gnu".to_string(),
+        ];
+        assert_eq!(
+            select_target_triple(StubArch::X64, "gnu", &both_x64),
+            "x86_64-pc-windows-gnu"
+        );
+        assert_eq!(
+            select_target_triple(StubArch::X64, "msvc", &both_x64),
+            "x86_64-pc-windows-msvc"
+        );
+        let both_arm64 = vec![
+            "aarch64-pc-windows-msvc".to_string(),
+            "aarch64-pc-windows-gnullvm".to_string(),
+        ];
+        assert_eq!(
+            select_target_triple(StubArch::Arm64, "gnu", &both_arm64),
+            "aarch64-pc-windows-gnullvm"
+        );
     }
 }

@@ -4,6 +4,7 @@ members = [
     ".",
     "crates/pe-rs",
     "crates/rsis-core",
+    "crates/rsis-win32-sec",
     "crates/nsi-rs",
     "crates/rsis-stub",
     "crates/rsis-updater",
@@ -19,8 +20,9 @@ repository = "https://github.com/archivesteak/rsis"
 [workspace.dependencies]
 pe-rs = { version = "0.1.0", path = "crates/pe-rs" }
 rsis-core = { version = "0.1.0", path = "crates/rsis-core", default-features = false }
+rsis-win32-sec = { version = "0.1.0", path = "crates/rsis-win32-sec" }
 nsi-rs = { version = "0.1.0", path = "crates/nsi-rs" }
-rsis-updater = { version = "0.1.0", path = "crates/rsis-updater" }
+rsis-updater = { version = "0.1.0", path = "crates/rsis-updater", default-features = false }
 
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -42,40 +44,7 @@ clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 chrono = "0.4"
 sha2 = "0.10"
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Memory",
-    "Win32_System_Threading",
-    "Win32_System_Registry",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_SystemInformation",
-    "Win32_System_SystemServices",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Ole",
-    "Win32_System_Environment",
-    "Win32_System_Pipes",
-    "Win32_System_IO",
-    "Win32_System_WindowsProgramming",
-    "Win32_System_Shutdown",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Diagnostics_ToolHelp",
-    "Win32_System_Console",
-    "Win32_System_Variant",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Controls",
-    "Win32_UI_Controls_Dialogs",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
-    "Win32_UI_Shell_PropertiesSystem",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_Graphics_Gdi",
-    "Win32_Globalization",
-] }
+windows-sys = "0.59"
 
 [package]
 name = "rsis"
@@ -97,16 +66,15 @@ required-features = ["cli"]
 
 [features]
 default = ["full", "cli"]
-stub-core = []
 codec-zstd = ["rsis-core/codec-zstd"]
 codec-lzma = ["rsis-core/codec-lzma"]
 encode = ["rsis-core/encode"]
 sha2 = ["rsis-core/sha2", "dep:sha2"]
-serde = ["rsis-core/serde", "dep:serde"]
+serde = ["rsis-core/serde", "pe-rs?/serde", "dep:serde"]
 encoding = ["dep:encoding_rs"]
-pe = ["serde", "dep:pe-rs"]
+pe = ["serde", "dep:pe-rs", "pe-rs/serde", "pe-rs/mui2"]
 lang = ["serde", "encoding", "dep:nsi-rs"]
-ir = ["stub-core", "serde", "pe", "lang", "dep:nsi-rs"]
+ir = ["serde", "pe", "lang", "dep:nsi-rs"]
 spec = [
     "ir",
     "dep:globset",
@@ -140,10 +108,10 @@ compiler = [
     "dep:thiserror",
 ]
 full = ["compiler", "nsi", "schema", "ts", "cpack"]
+updater = ["rsis-core/update", "dep:rsis-updater"]
 cli = [
     "full",
-    "rsis-core/update",
-    "dep:rsis-updater",
+    "updater",
     "dep:clap",
     "dep:indexmap",
     "dep:serde",
@@ -185,7 +153,14 @@ sha2.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Workaround for upstream `mzstd 0.2.17` 32-bit (`i686`) debug overflow in
 # `compressor/core/mem.rs` (`src.get(at..at + 8)` where wrapping `u32` stale

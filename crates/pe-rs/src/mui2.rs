@@ -227,13 +227,13 @@ pub fn build_mui2_dialogs_with_options(
     let dy = h - 222;
     vec![
         (IDD_INST, build_idd_inst(header_mode, dx, dy, resizable)),
-        (IDD_LICENSE, build_idd_license()),
-        (IDD_LICENSE_FSRB, build_idd_license_fsrb()),
-        (IDD_LICENSE_FSCB, build_idd_license_fscb()),
-        (IDD_DIR, build_idd_dir()),
-        (IDD_SELCOM, build_idd_selcom()),
-        (IDD_INSTFILES, build_idd_instfiles()),
-        (IDD_UNINST, build_idd_uninst()),
+        (IDD_LICENSE, build_idd_license(dx, dy)),
+        (IDD_LICENSE_FSRB, build_idd_license_fsrb(dx, dy)),
+        (IDD_LICENSE_FSCB, build_idd_license_fscb(dx, dy)),
+        (IDD_DIR, build_idd_dir(dx, dy)),
+        (IDD_SELCOM, build_idd_selcom(dx, dy)),
+        (IDD_INSTFILES, build_idd_instfiles(dx, dy)),
+        (IDD_UNINST, build_idd_uninst(dx, dy)),
         (IDD_VERIFY, build_idd_verify()),
         (IDD_MUI2_WELCOME, build_idd_welcome(dx, dy)),
         (IDD_MUI2_FINISH, build_idd_finish(dx, dy)),
@@ -362,53 +362,53 @@ fn build_idd_inst(header_mode: Mui2HeaderMode, dx: i16, dy: i16, resizable: bool
     base_dialog(style, 331 + dx, 222 + dy, items)
 }
 
-fn build_idd_license() -> DialogTemplate {
+fn build_idd_license(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD | WS_CAPTION,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
-            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300, 15, 0),
+            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300 + dx, 15, 0),
             item_class(
                 "RichEdit20W",
                 IDC_EDIT1,
                 WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_READONLY | ES_MULTILINE,
                 0,
                 15,
-                300,
-                93,
+                300 + dx,
+                93 + dy,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_INTROTEXT, 0, 113, 300, 26, 0),
+            ltext(IDC_INTROTEXT, 0, 113 + dy, 300 + dx, 26, 0),
         ],
     )
 }
 
-fn build_idd_license_fsrb() -> DialogTemplate {
+fn build_idd_license_fsrb(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD | WS_CAPTION,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
-            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300, 15, 0),
+            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300 + dx, 15, 0),
             item_class(
                 "RichEdit20W",
                 IDC_EDIT1,
                 WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_READONLY | ES_MULTILINE,
                 0,
                 15,
-                300,
-                73,
+                300 + dx,
+                73 + dy,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_INTROTEXT, 0, 93, 300, 26, 0),
+            ltext(IDC_INTROTEXT, 0, 93 + dy, 300 + dx, 26, 0),
             item_atom(
                 ATOM_CLASS_BUTTON,
                 IDC_LICENSEAGREE,
                 WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
                 0,
-                120,
-                300,
+                120 + dy,
+                300 + dx,
                 9,
                 DialogStringOrId::None,
             ),
@@ -417,8 +417,8 @@ fn build_idd_license_fsrb() -> DialogTemplate {
                 IDC_LICENSEDISAGREE,
                 WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
                 0,
-                130,
-                300,
+                130 + dy,
+                300 + dx,
                 9,
                 DialogStringOrId::None,
             ),
@@ -426,31 +426,31 @@ fn build_idd_license_fsrb() -> DialogTemplate {
     )
 }
 
-fn build_idd_license_fscb() -> DialogTemplate {
+fn build_idd_license_fscb(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD | WS_CAPTION,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
-            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300, 15, 0),
+            ltext(IDC_MUI_LICENSE_TOP, 0, 0, 300 + dx, 15, 0),
             item_class(
                 "RichEdit20W",
                 IDC_EDIT1,
                 WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_READONLY | ES_MULTILINE,
                 0,
                 15,
-                300,
-                83,
+                300 + dx,
+                83 + dy,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_INTROTEXT, 0, 103, 300, 26, 0),
+            ltext(IDC_INTROTEXT, 0, 103 + dy, 300 + dx, 26, 0),
             item_atom(
                 ATOM_CLASS_BUTTON,
                 IDC_LICENSEAGREE,
                 WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
                 0,
-                130,
-                300,
+                130 + dy,
+                300 + dx,
                 9,
                 DialogStringOrId::None,
             ),
@@ -458,30 +458,30 @@ fn build_idd_license_fscb() -> DialogTemplate {
     )
 }
 
-fn build_idd_dir() -> DialogTemplate {
+fn build_idd_dir(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
             item_atom(
                 ATOM_CLASS_EDIT,
                 IDC_DIR,
                 WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                 10,
-                85,
-                210,
+                85 + dy,
+                210 + dx,
                 12,
                 DialogStringOrId::None,
             ),
-            pushbutton(IDC_BROWSE, 228, 83, 60, 15, 0),
+            pushbutton(IDC_BROWSE, 228 + dx, 83 + dy, 60, 15, 0),
             item_atom(
                 ATOM_CLASS_STATIC,
                 IDC_SPACEAVAILABLE,
                 WS_VISIBLE | SS_LEFTNOWORDWRAP,
                 0,
-                125,
-                150,
+                125 + dy,
+                150 + dx / 2,
                 8,
                 DialogStringOrId::None,
             ),
@@ -489,8 +489,8 @@ fn build_idd_dir() -> DialogTemplate {
                 ATOM_CLASS_BUTTON,
                 IDC_CHECK1,
                 BS_AUTOCHECKBOX | WS_TABSTOP,
-                180,
-                110,
+                180 + dx,
+                110 + dy,
                 118,
                 10,
                 DialogStringOrId::None,
@@ -500,19 +500,19 @@ fn build_idd_dir() -> DialogTemplate {
                 IDC_SPACEREQUIRED,
                 WS_VISIBLE | SS_LEFTNOWORDWRAP,
                 0,
-                115,
-                150,
+                115 + dy,
+                150 + dx / 2,
                 8,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_INTROTEXT, 0, 0, 300, 60, 0),
+            ltext(IDC_INTROTEXT, 0, 0, 300 + dx, 60 + dy, 0),
             item_atom(
                 ATOM_CLASS_BUTTON,
                 IDC_SELDIRTEXT,
                 WS_VISIBLE | BS_GROUPBOX,
                 0,
-                70,
-                300,
+                70 + dy,
+                300 + dx,
                 35,
                 DialogStringOrId::None,
             ),
@@ -520,13 +520,15 @@ fn build_idd_dir() -> DialogTemplate {
     )
 }
 
-fn build_idd_selcom() -> DialogTemplate {
+fn build_idd_selcom(dx: i16, dy: i16) -> DialogTemplate {
+    let tree_dx = dx / 2;
+    let desc_dx = dx - tree_dx;
     base_dialog(
         DS_CONTROL | WS_CHILD,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
-            ltext(IDC_INTROTEXT, 0, 0, 300, 25, 0),
+            ltext(IDC_INTROTEXT, 0, 0, 300 + dx, 25, 0),
             item_atom(
                 ATOM_CLASS_STATIC,
                 IDC_TEXT1,
@@ -543,12 +545,12 @@ fn build_idd_selcom() -> DialogTemplate {
                 CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                 102,
                 25,
-                98,
-                107,
+                98 + tree_dx,
+                107 + dy,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_TEXT2, 0, 40, 95, 65, 0),
-            ltext(IDC_SPACEREQUIRED, 0, 115, 100, 18, 0),
+            ltext(IDC_TEXT2, 0, 40, 95, 65 + dy, 0),
+            ltext(IDC_SPACEREQUIRED, 0, 115 + dy, 100, 18, 0),
             item_class(
                 "SysTreeView32",
                 IDC_TREE1,
@@ -561,30 +563,30 @@ fn build_idd_selcom() -> DialogTemplate {
                     | WS_TABSTOP,
                 102,
                 40,
-                98,
-                95,
+                98 + tree_dx,
+                95 + dy,
                 DialogStringOrId::None,
             ),
             item_atom(
                 ATOM_CLASS_BUTTON,
                 IDC_MUI_DESC_FRAME,
                 WS_VISIBLE | BS_GROUPBOX,
-                210,
+                210 + tree_dx,
                 36,
-                89,
-                99,
+                89 + desc_dx,
+                99 + dy,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_MUI_DESC_TEXT, 215, 46, 78, 84, 0),
+            ltext(IDC_MUI_DESC_TEXT, 215 + tree_dx, 46, 78 + desc_dx, 84 + dy, 0),
         ],
     )
 }
 
-fn build_idd_instfiles() -> DialogTemplate {
+fn build_idd_instfiles(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
             item_atom(
                 ATOM_CLASS_BUTTON,
@@ -602,7 +604,7 @@ fn build_idd_instfiles() -> DialogTemplate {
                 WS_VISIBLE | WS_BORDER,
                 0,
                 10,
-                300,
+                300 + dx,
                 11,
                 DialogStringOrId::None,
             ),
@@ -612,7 +614,7 @@ fn build_idd_instfiles() -> DialogTemplate {
                 WS_VISIBLE | SS_LEFTNOWORDWRAP | SS_NOPREFIX,
                 0,
                 0,
-                300,
+                300 + dx,
                 10,
                 DialogStringOrId::None,
             ),
@@ -622,19 +624,19 @@ fn build_idd_instfiles() -> DialogTemplate {
                 LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP,
                 0,
                 25,
-                300,
-                110,
+                300 + dx,
+                110 + dy,
                 DialogStringOrId::None,
             ),
         ],
     )
 }
 
-fn build_idd_uninst() -> DialogTemplate {
+fn build_idd_uninst(dx: i16, dy: i16) -> DialogTemplate {
     base_dialog(
         DS_CONTROL | WS_CHILD,
-        300,
-        140,
+        300 + dx,
+        140 + dy,
         vec![
             ltext(IDC_UNINSTFROM, 0, 42, 60, 8, 0),
             item_atom(
@@ -643,11 +645,11 @@ fn build_idd_uninst() -> DialogTemplate {
                 WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY,
                 65,
                 40,
-                234,
+                234 + dx,
                 12,
                 DialogStringOrId::None,
             ),
-            ltext(IDC_INTROTEXT, 0, 0, 300, 30, 0),
+            ltext(IDC_INTROTEXT, 0, 0, 300 + dx, 30, 0),
         ],
     )
 }
@@ -787,7 +789,7 @@ mod tests {
             let dialogs = build_mui2_dialogs(mode);
             assert_eq!(dialogs.len(), 12);
             for (id, tpl) in dialogs {
-                let bytes = tpl.to_bytes();
+                let bytes = tpl.to_bytes().expect("serialize MUI2 dialog");
                 let parsed = DialogTemplate::parse(&bytes)
                     .unwrap_or_else(|e| panic!("failed to parse MUI2 dialog {id}: {e}"));
                 assert_eq!(parsed, tpl, "dialog {id} round-trip mismatch");

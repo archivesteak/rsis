@@ -20,9 +20,21 @@ pub(super) const RSIS_HELPERS: [&str; 5] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ScopeId(usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SetBindingResult {
+    Updated,
+    NotFound,
+    IsConst,
+}
+
+struct BindingEntry<'a> {
+    value: EvalValue<'a>,
+    is_const: bool,
+}
+
 struct Scope<'a> {
     parent: Option<ScopeId>,
-    names: IndexMap<String, EvalValue<'a>>,
+    names: IndexMap<String, BindingEntry<'a>>,
 }
 
 #[derive(Default)]
@@ -41,6 +53,7 @@ impl<'a> Bindings<'a> {
             ("Number", BuiltinHelper::NumberCtor),
             ("Boolean", BuiltinHelper::BooleanCtor),
             ("parseInt", BuiltinHelper::ParseInt),
+            ("Error", BuiltinHelper::ErrorCtor),
         ] {
             self.define(scope, name, EvalValue::Builtin(helper));
         }
@@ -62,7 +75,19 @@ impl<'a> Bindings<'a> {
     }
 
     pub(super) fn define(&mut self, scope: ScopeId, name: impl Into<String>, value: EvalValue<'a>) {
-        self.scopes[scope.0].names.insert(name.into(), value);
+        self.define_with_kind(scope, name, value, false);
+    }
+
+    pub(super) fn define_with_kind(
+        &mut self,
+        scope: ScopeId,
+        name: impl Into<String>,
+        value: EvalValue<'a>,
+        is_const: bool,
+    ) {
+        self.scopes[scope.0]
+            .names
+            .insert(name.into(), BindingEntry { value, is_const });
     }
 
     fn owner(&self, scope: ScopeId, name: &str) -> Option<ScopeId> {
@@ -76,21 +101,37 @@ impl<'a> Bindings<'a> {
 
     pub(super) fn get(&self, scope: ScopeId, name: &str) -> Option<&EvalValue<'a>> {
         let id = self.owner(scope, name)?;
-        self.scopes[id.0].names.get(name)
+        self.scopes[id.0].names.get(name).map(|e| &e.value)
     }
 
-    /// Assign into an existing lexical binding, returning `false` if `name` is undeclared.
+    pub(super) fn is_const(&self, scope: ScopeId, name: &str) -> bool {
+        let Some(id) = self.owner(scope, name) else {
+            return false;
+        };
+        self.scopes[id.0]
+            .names
+            .get(name)
+            .is_some_and(|e| e.is_const)
+    }
+
+    /// Assign into an existing mutable lexical binding, rejecting `const` reassignment.
     pub(super) fn set_existing(
         &mut self,
         scope: ScopeId,
         name: &str,
         value: EvalValue<'a>,
-    ) -> bool {
+    ) -> SetBindingResult {
         let Some(id) = self.owner(scope, name) else {
-            return false;
+            return SetBindingResult::NotFound;
         };
-        self.define(id, name, value);
-        true
+        if let Some(entry) = self.scopes[id.0].names.get_mut(name) {
+            if entry.is_const {
+                return SetBindingResult::IsConst;
+            }
+            entry.value = value;
+            return SetBindingResult::Updated;
+        }
+        SetBindingResult::NotFound
     }
 
     /// Iteratively snapshot pure JSON-convertible constants visible from `scope`
@@ -105,8 +146,8 @@ impl<'a> Bindings<'a> {
 
         let mut captures = HashMap::new();
         for id in chain.into_iter().rev() {
-            for (key, value) in &self.scopes[id.0].names {
-                if let Some(json) = value.to_pure_json_bounded(MAX_JSON_DEPTH) {
+            for (key, entry) in &self.scopes[id.0].names {
+                if let Some(json) = entry.value.to_pure_json_bounded(MAX_JSON_DEPTH) {
                     captures.insert(key.clone(), json);
                 } else {
                     captures.remove(key);

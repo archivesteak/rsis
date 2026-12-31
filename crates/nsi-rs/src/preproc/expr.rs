@@ -121,7 +121,19 @@ impl PreprocState {
 
         // Case 1: single token (`!if val`)
         if slice.len() == 1 {
-            let tok = slice[0].0;
+            let (tok, quoted) = slice[0];
+            if !quoted
+                && (tok.starts_with('(')
+                    || tok.starts_with('~')
+                    || (allow_logic_neg && tok.starts_with('!')))
+            {
+                let val = eval_general_expr(slice, self, allow_logic_neg, span)?;
+                return Ok(if logic_neg {
+                    !val.as_bool()
+                } else {
+                    val.as_bool()
+                });
+            }
             let is_true = if let Some(i) = parse_int64(tok) {
                 i != 0
             } else if let Some(n) = parse_number(tok) {
@@ -154,8 +166,9 @@ impl PreprocState {
         }
 
         // Case 4: exact NSIS 3-token form `lhs op rhs` (operator must be unquoted).
-        // When an unquoted operand for a numeric/bitwise operator is parenthesized (e.g.
-        // `(0x7FFFFFFFFFFFFFFF) = (0x7FFFFFFFFFFFFFFE)`), defer to the general expression parser.
+        // When an unquoted operand carries grouping parens or unary prefix ops
+        // (e.g. `(0x7FFFFFFFFFFFFFFF) = (0x7FFFFFFFFFFFFFFE)`, `~0 = -1`, `!(1 == 2)`),
+        // defer to the general expression parser.
         if slice.len() == 3 && !slice[1].1 {
             let lhs = slice[0].0;
             let op = slice[1].0;
@@ -164,10 +177,19 @@ impl PreprocState {
                 op,
                 "=" | "<>" | "<=" | "<" | ">" | ">=" | "&" | "&&" | "|" | "||"
             );
-            let has_paren_operand = is_numeric_op
-                && ((!slice[0].1 && lhs.starts_with('(') && lhs.ends_with(')'))
-                    || (!slice[2].1 && rhs.starts_with('(') && rhs.ends_with(')')));
-            if !has_paren_operand {
+            let is_compound = |s: &str, quoted: bool| {
+                !quoted
+                    && (s.starts_with('(')
+                        || s.ends_with(')')
+                        || (is_numeric_op && s.starts_with('~'))
+                        || (allow_logic_neg
+                            && (s.starts_with("!(")
+                                || s.starts_with("~(")
+                                || (is_numeric_op && s.starts_with('!')))))
+            };
+            let has_compound_operand =
+                is_compound(lhs, slice[0].1) || is_compound(rhs, slice[2].1);
+            if !has_compound_operand {
                 if let Some(res) = self.eval_nsis_binary_cmp(lhs, op, rhs, span)? {
                     return Ok(if logic_neg { !res } else { res });
                 }
@@ -322,6 +344,18 @@ enum ExprTok {
     Atom { val: String, quoted: bool },
 }
 
+impl std::fmt::Display for ExprTok {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LParen => f.write_str("("),
+            Self::RParen => f.write_str(")"),
+            Self::Op(op) => f.write_str(op),
+            Self::Atom { val, quoted: true } => write!(f, "\"{val}\""),
+            Self::Atom { val, quoted: false } => f.write_str(val),
+        }
+    }
+}
+
 fn tokenize_expr(args: &[(&str, bool)], allow_logic_neg: bool) -> Vec<ExprTok> {
     const OPS: &[&str] = &[
         "S==", "S!=", "s==", "s!=", ">>>", "<<", ">>", "==", "!=", "<=", ">=", "<>", "&&", "||",
@@ -362,25 +396,29 @@ fn tokenize_expr(args: &[(&str, bool)], allow_logic_neg: bool) -> Vec<ExprTok> {
             continue;
         }
 
-        // Split leading/trailing parens or prefix `~`/`!` attached to an unquoted atom.
+        // Split leading/trailing parens and prefix `~`/`!` interchangeably attached to an unquoted atom
+        // (e.g. `!(1`, `~(1`, `(!1`, `((!~0))`).
         let mut s = arg;
-        while let Some(rest) = s.strip_prefix('(') {
-            out.push(ExprTok::LParen);
-            s = rest;
-        }
         let mut trailing_rparen = 0usize;
         while let Some(rest) = s.strip_suffix(')') {
             trailing_rparen += 1;
             s = rest;
         }
-        while let Some(first) = s.as_bytes().first().copied() {
-            let is_prefix_op = first == b'~' || (allow_logic_neg && first == b'!');
-            if is_prefix_op && s.len() > 1 {
-                out.push(ExprTok::Op((first as char).to_string()));
-                s = &s[1..];
-            } else {
-                break;
+        loop {
+            if let Some(rest) = s.strip_prefix('(') {
+                out.push(ExprTok::LParen);
+                s = rest;
+                continue;
             }
+            if let Some(first) = s.as_bytes().first().copied() {
+                let is_prefix_op = first == b'~' || (allow_logic_neg && first == b'!');
+                if is_prefix_op && s.len() > 1 {
+                    out.push(ExprTok::Op((first as char).to_string()));
+                    s = &s[1..];
+                    continue;
+                }
+            }
+            break;
         }
         if !s.is_empty() {
             out.push(ExprTok::Atom {
@@ -432,7 +470,7 @@ fn eval_general_expr(
         return Err(NsiError::preproc(
             span.clone(),
             format!(
-                "unexpected token '{:?}' in !if expression",
+                "unexpected token '{}' in !if expression",
                 parser.tokens[parser.pos]
             ),
         ));
@@ -724,9 +762,13 @@ impl<'a> ExprParser<'a> {
                     Ok(ExprVal::Str(val))
                 }
             }
-            other => Err(NsiError::preproc(
+            Some(tok) => Err(NsiError::preproc(
                 self.span.clone(),
-                format!("unexpected token '{other:?}' in !if expression"),
+                format!("unexpected token '{tok}' in !if expression"),
+            )),
+            None => Err(NsiError::preproc(
+                self.span.clone(),
+                "unexpected end of !if expression",
             )),
         }
     }

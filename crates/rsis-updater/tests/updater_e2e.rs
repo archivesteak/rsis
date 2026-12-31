@@ -6,24 +6,29 @@
 //! - Handle-locked `VerifiedInstaller` preventing concurrent write/delete/rename across launch
 //! - C ABI (`rsis_updater_*` and `rsis_updater_*_ex`) roundtrip, canonical JSON, and exact error codes
 
+#[cfg(feature = "ffi")]
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::Path;
+#[cfg(feature = "ffi")]
 use std::ptr::{null, null_mut};
 
 use rsis_core::compress::{CompressOptions, CompressionMethod};
 use rsis_core::identity::RsisAppIdentity;
 use rsis_core::pak::{
-    align_up_512, encode_asset_table, AssetLocation, RsisPakHeader, RustSha256, Sha256Sink,
-    FLAG_SOLID, RSISPAK_HEADER_SIZE, RSISPAK_VERSION,
+    align_up_512, encode_asset_table, encode_pak_metadata_identity, AssetLocation, RsisPakHeader,
+    RustSha256, Sha256Sink, FLAG_HAS_METADATA_TLV, FLAG_SOLID, RSISPAK_HEADER_SIZE,
+    RSISPAK_VERSION,
 };
 use rsis_core::update::{
     sign_envelope, ReleaseArtifact, ReleaseMetadata, RootMetadata, UPDATE_METADATA_SPEC_VERSION,
 };
 use rsis_core::vm::RsisManifest;
+#[cfg(feature = "ffi")]
 use rsis_updater::ffi::{
-    rsis_updater_free_string, rsis_updater_inspect_installer, rsis_updater_launch_verified,
-    rsis_updater_verify_installer_file, rsis_updater_verify_installer_file_ex,
+    rsis_updater_free_string, rsis_updater_free_verified, rsis_updater_inspect_installer,
+    rsis_updater_launch_handle, rsis_updater_launch_verified, rsis_updater_verify_installer_file,
+    rsis_updater_verify_installer_file_ex, rsis_updater_verify_installer_handle,
     rsis_updater_verify_release_json, rsis_updater_verify_release_json_ex, RSIS_UPDATER_ERR_APP_ID,
     RSIS_UPDATER_ERR_AUTHENTICODE, RSIS_UPDATER_ERR_CHANNEL, RSIS_UPDATER_ERR_DOWNGRADE,
     RSIS_UPDATER_ERR_HASH_MISMATCH, RSIS_UPDATER_ERR_INVALID_ARG, RSIS_UPDATER_ERR_JSON,
@@ -37,45 +42,75 @@ use rsis_updater::{
 use rsis_updater::{
     download_verified_file, download_verified_file_with_options, generate_random_seed,
     hash_file_sha256, inspect_installer_file, inspect_installer_identity, write_file_atomic,
-    DownloadOptions, Ed25519SigningKey, RsisUpdater, UpdaterError,
+    DownloadOptions, Ed25519SigningKey, RsisUpdater, UpdaterError, VerifiedInstallerSummary,
 };
 use tempfile::TempDir;
 
-/// Synthesize a valid PE-prefixed `RSISPAK` v1 executable carrying `identity` inside `RsisManifest`
+/// Build a minimal valid 512-byte PE32+ (AMD64) prefix with 1 section covering bytes `0..512`.
+fn make_minimal_pe_prefix(machine: u16) -> Vec<u8> {
+    let mut exe = vec![0u8; 512];
+    exe[0..2].copy_from_slice(b"MZ");
+    let e_lfanew: usize = 0x80;
+    exe[60..64].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+    exe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+    exe[e_lfanew + 4..e_lfanew + 6].copy_from_slice(&machine.to_le_bytes());
+    exe[e_lfanew + 6..e_lfanew + 8].copy_from_slice(&1u16.to_le_bytes());
+    exe[e_lfanew + 20..e_lfanew + 22].copy_from_slice(&0u16.to_le_bytes());
+    let sec = e_lfanew + 24;
+    exe[sec..sec + 5].copy_from_slice(b".text");
+    exe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+    exe[sec + 20..sec + 24].copy_from_slice(&0x100u32.to_le_bytes());
+    exe
+}
+
+/// Synthesize a valid PE-prefixed `RSISPAK` v1 executable carrying `identity` in BOTH the
+/// uncompressed pre-manifest TLV metadata block (`FLAG_HAS_METADATA_TLV`) and `RsisManifest`
 /// (with real `header_sha256` and `body_sha256`) for isolated `rsis-updater` testing.
 fn make_synthetic_rsis_exe(path: &Path, identity: Option<RsisAppIdentity>) {
+    let meta_tlv = match identity.as_ref().filter(|id| !id.is_empty()) {
+        Some(id) => encode_pak_metadata_identity(id).expect("encode identity TLV"),
+        None => Vec::new(),
+    };
     let manifest = RsisManifest {
         identity,
         ..RsisManifest::default()
     };
-    let manifest_bytes = manifest.encode();
+    let manifest_bytes = manifest.encode().expect("encode manifest");
 
-    let mut exe = vec![0u8; 512];
-    exe[0..2].copy_from_slice(b"MZ");
+    let mut exe = make_minimal_pe_prefix(0x8664);
 
     let overlay_offset = align_up_512(exe.len() as u64).unwrap();
     exe.resize(overlay_offset as usize, 0);
 
     let asset_table = encode_asset_table(&[] as &[AssetLocation]);
     let manifest_len = manifest_bytes.len() as u32;
-    let asset_table_offset = (RSISPAK_HEADER_SIZE as u64) + (manifest_bytes.len() as u64);
+    let flags = if meta_tlv.is_empty() {
+        0
+    } else {
+        FLAG_HAS_METADATA_TLV
+    };
+    let asset_table_offset = (RSISPAK_HEADER_SIZE as u64)
+        + (meta_tlv.len() as u64)
+        + (manifest_bytes.len() as u64);
     let overlay_size = asset_table_offset + (asset_table.len() as u64);
 
     let mut body_hasher = RustSha256::new();
-    body_hasher.update(&manifest_bytes);
-    body_hasher.update(&asset_table);
-    let body_sha256 = body_hasher.finalize();
+    body_hasher.update(&meta_tlv).unwrap();
+    body_hasher.update(&manifest_bytes).unwrap();
+    body_hasher.update(&asset_table).unwrap();
+    let body_sha256 = body_hasher.finalize().unwrap();
 
     let hdr = RsisPakHeader {
         version: RSISPAK_VERSION,
         header_size: RSISPAK_HEADER_SIZE as u16,
-        flags: 0,
+        flags,
         codec: CompressionMethod::None,
         manifest_uncompressed_len: manifest_len,
         overlay_size,
         manifest_stored_len: manifest_bytes.len() as u64,
         asset_table_offset,
         asset_count: 0,
+        metadata_len: meta_tlv.len() as u32,
         uncompressed_total_size: manifest_bytes.len() as u64,
         body_sha256,
         header_sha256: [0u8; 32],
@@ -83,65 +118,84 @@ fn make_synthetic_rsis_exe(path: &Path, identity: Option<RsisAppIdentity>) {
     let hdr_bytes = hdr.to_le_bytes_with_hasher(RustSha256::new()).unwrap();
 
     exe.extend_from_slice(&hdr_bytes);
+    exe.extend_from_slice(&meta_tlv);
     exe.extend_from_slice(&manifest_bytes);
     exe.extend_from_slice(&asset_table);
 
     fs::write(path, &exe).expect("write synthetic RSIS exe");
 }
 
-/// Synthesize a valid PE-prefixed **solid** `RSISPAK` v1 executable (Zstd-compressed solid stream).
-fn make_synthetic_solid_rsis_exe(
+/// Synthesize a valid PE-prefixed **solid** `RSISPAK` v1 executable (Zstd or LZMA compressed
+/// solid stream) with uncompressed pre-manifest `FLAG_HAS_METADATA_TLV` identity block.
+fn make_synthetic_solid_rsis_exe_with_codec(
     path: &Path,
+    codec: CompressionMethod,
     identity: Option<RsisAppIdentity>,
-    override_entry0_len: Option<u64>,
+    override_meta_tlv: Option<Vec<u8>>,
 ) {
     use std::io::Write;
+    let meta_tlv = override_meta_tlv.unwrap_or_else(|| {
+        match identity.as_ref().filter(|id| !id.is_empty()) {
+            Some(id) => encode_pak_metadata_identity(id).expect("encode identity TLV"),
+            None => Vec::new(),
+        }
+    });
     let manifest = RsisManifest {
         identity,
         ..RsisManifest::default()
     };
-    let manifest_bytes = manifest.encode();
+    let manifest_bytes = manifest.encode().expect("encode manifest");
 
     let mut solid_payload = Vec::new();
-    let entry0_len = override_entry0_len.unwrap_or(manifest_bytes.len() as u64);
-    solid_payload.extend_from_slice(&entry0_len.to_le_bytes());
+    solid_payload.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
     solid_payload.extend_from_slice(&manifest_bytes);
 
     let mut compressed = Vec::new();
     {
-        let opts = CompressOptions::zstd(1);
-        let mut enc =
-            rsis_core::compress::StreamEncoder::new(&mut compressed, &opts).expect("zstd solid encoder");
+        let opts = match codec {
+            CompressionMethod::Zstd => CompressOptions::zstd(1),
+            CompressionMethod::Lzma => CompressOptions::lzma(1, 1024 * 1024),
+            CompressionMethod::None => CompressOptions::none(),
+        };
+        let mut enc = rsis_core::compress::StreamEncoder::new(&mut compressed, &opts)
+            .expect("solid encoder");
         enc.write_all(&solid_payload).unwrap();
         enc.finish().unwrap();
     }
 
-    let mut exe = vec![0u8; 512];
-    exe[0..2].copy_from_slice(b"MZ");
+    let mut exe = make_minimal_pe_prefix(0x8664);
 
     let overlay_offset = align_up_512(exe.len() as u64).unwrap();
     exe.resize(overlay_offset as usize, 0);
 
     let asset_table = encode_asset_table(&[] as &[AssetLocation]);
     let manifest_len = manifest_bytes.len() as u32;
-    let asset_table_offset = (RSISPAK_HEADER_SIZE as u64) + (compressed.len() as u64);
+    let mut flags = FLAG_SOLID;
+    if !meta_tlv.is_empty() {
+        flags |= FLAG_HAS_METADATA_TLV;
+    }
+    let asset_table_offset = (RSISPAK_HEADER_SIZE as u64)
+        + (meta_tlv.len() as u64)
+        + (compressed.len() as u64);
     let overlay_size = asset_table_offset + (asset_table.len() as u64);
 
     let mut body_hasher = RustSha256::new();
-    body_hasher.update(&compressed);
-    body_hasher.update(&asset_table);
-    let body_sha256 = body_hasher.finalize();
+    body_hasher.update(&meta_tlv).unwrap();
+    body_hasher.update(&compressed).unwrap();
+    body_hasher.update(&asset_table).unwrap();
+    let body_sha256 = body_hasher.finalize().unwrap();
 
     let hdr = RsisPakHeader {
         version: RSISPAK_VERSION,
         header_size: RSISPAK_HEADER_SIZE as u16,
-        flags: FLAG_SOLID,
-        codec: CompressionMethod::Zstd,
+        flags,
+        codec,
         manifest_uncompressed_len: manifest_len,
         overlay_size,
         manifest_stored_len: 0,
         asset_table_offset,
         asset_count: 0,
+        metadata_len: meta_tlv.len() as u32,
         uncompressed_total_size: manifest_bytes.len() as u64,
         body_sha256,
         header_sha256: [0u8; 32],
@@ -149,6 +203,7 @@ fn make_synthetic_solid_rsis_exe(
     let hdr_bytes = hdr.to_le_bytes_with_hasher(RustSha256::new()).unwrap();
 
     exe.extend_from_slice(&hdr_bytes);
+    exe.extend_from_slice(&meta_tlv);
     exe.extend_from_slice(&compressed);
     exe.extend_from_slice(&asset_table);
 
@@ -281,17 +336,21 @@ fn updater_rust_api_full_tuf_rotation_download_and_security_rejections() {
     let verified_rel = updater.verify_signed_release(&signed_rel).unwrap();
     let dl_dir = tmp.path().join("downloads");
     let verified = updater.download_and_verify(&verified_rel, &dl_dir).unwrap();
-    assert_eq!(verified.app_id, "org.prismlauncher.PrismLauncher");
-    assert_eq!(verified.version, "10.1.0");
-    assert_eq!(verified.sha256, v2_sha256);
-    assert!(verified.path.is_file());
+    assert_eq!(verified.app_id(), "org.prismlauncher.PrismLauncher");
+    assert_eq!(verified.version(), "10.1.0");
+    assert_eq!(verified.sha256(), v2_sha256);
+    assert!(verified.path().is_file());
+    // Summary DTO roundtrips JSON independently while VerifiedInstaller stays sealed.
+    let summary_json = serde_json::to_string(&verified).unwrap();
+    let parsed_summary: VerifiedInstallerSummary = serde_json::from_str(&summary_json).unwrap();
+    assert_eq!(parsed_summary, verified.summary());
 
     // On Windows, VerifiedInstaller holds a FILE_SHARE_READ lock preventing write/delete/rename.
     #[cfg(windows)]
     {
-        assert!(fs::OpenOptions::new().write(true).open(&verified.path).is_err());
-        assert!(fs::remove_file(&verified.path).is_err());
-        assert!(fs::rename(&verified.path, dl_dir.join("renamed.exe")).is_err());
+        assert!(fs::OpenOptions::new().write(true).open(verified.path()).is_err());
+        assert!(fs::remove_file(verified.path()).is_err());
+        assert!(fs::rename(verified.path(), dl_dir.join("renamed.exe")).is_err());
     }
     drop(verified);
 
@@ -299,22 +358,30 @@ fn updater_rust_api_full_tuf_rotation_download_and_security_rejections() {
     let strict_updater = RsisUpdater::new(root_v1.clone(), "10.0.0", "x64")
         .unwrap()
         .with_now_unix(1_700_000_000);
+    let signed_rel_v1 = sign_envelope(rel.clone(), &[&rel_k1]).unwrap();
+    let strict_vrel = strict_updater.verify_signed_release(&signed_rel_v1).unwrap();
     assert!(matches!(
-        strict_updater.download_and_verify(&rel, &dl_dir),
+        strict_updater.download_and_verify(&strict_vrel, &dl_dir),
         Err(UpdaterError::Download(_))
     ));
     let mut http_rel = rel.clone();
     http_rel.artifacts[0].url = "http://insecure.example.invalid/setup.exe".into();
+    let http_vrel = updater
+        .verify_signed_release(&sign_envelope(http_rel, &[&rel_k2]).unwrap())
+        .unwrap();
     assert!(matches!(
-        updater.download_and_verify(&http_rel, &dl_dir),
+        updater.download_and_verify(&http_vrel, &dl_dir),
         Err(UpdaterError::Download(_))
     ));
 
     // 4. Authenticode required on unsigned installer MUST fail cleanly.
     let mut signed_req_rel = rel.clone();
     signed_req_rel.artifacts[0].authenticode_required = true;
+    let signed_req_vrel = updater
+        .verify_signed_release(&sign_envelope(signed_req_rel, &[&rel_k2]).unwrap())
+        .unwrap();
     assert!(matches!(
-        updater.verify_installer_file(&signed_req_rel, &exe_v2),
+        updater.verify_installer_file(&signed_req_vrel, &exe_v2),
         Err(UpdaterError::AuthenticodeFailed { .. })
     ));
 
@@ -334,8 +401,11 @@ fn updater_rust_api_full_tuf_rotation_download_and_security_rejections() {
     let mut wa_rel = rel.clone();
     wa_rel.artifacts[0].size = wa_size;
     wa_rel.artifacts[0].sha256 = wa_hash;
+    let wa_vrel = updater
+        .verify_signed_release(&sign_envelope(wa_rel, &[&rel_k2]).unwrap())
+        .unwrap();
     assert!(matches!(
-        updater.verify_installer_file(&wa_rel, &wrong_app_exe),
+        updater.verify_installer_file(&wa_vrel, &wrong_app_exe),
         Err(UpdaterError::AppIdMismatch { .. })
     ));
 
@@ -355,50 +425,62 @@ fn updater_rust_api_full_tuf_rotation_download_and_security_rejections() {
     let mut wv_rel = rel.clone();
     wv_rel.artifacts[0].size = wv_size;
     wv_rel.artifacts[0].sha256 = wv_hash;
+    let wv_vrel = updater
+        .verify_signed_release(&sign_envelope(wv_rel, &[&rel_k2]).unwrap())
+        .unwrap();
     assert!(matches!(
-        updater.verify_installer_file(&wv_rel, &wrong_ver_exe),
+        updater.verify_installer_file(&wv_vrel, &wrong_ver_exe),
         Err(UpdaterError::VersionMismatch { .. })
     ));
 
-    // 7. verify_installer_file defensively re-checks expiration, min_metadata_version, and channel.
+    // 7. verify_signed_release rejects expired metadata, metadata_version rollback, and wrong channel.
     let mut exp_rel = rel.clone();
     exp_rel.expires_unix = 1_600_000_000;
     assert!(matches!(
-        updater.verify_installer_file(&exp_rel, &exe_v2),
+        updater.verify_signed_release(&sign_envelope(exp_rel, &[&rel_k2]).unwrap()),
         Err(UpdaterError::Metadata(_))
     ));
     let mut low_meta_rel = rel.clone();
     low_meta_rel.metadata_version = 1;
     assert!(matches!(
-        updater.verify_installer_file(&low_meta_rel, &exe_v2),
+        updater.verify_signed_release(&sign_envelope(low_meta_rel, &[&rel_k2]).unwrap()),
         Err(UpdaterError::Metadata(_))
     ));
     let mut wrong_ch_rel = rel.clone();
     wrong_ch_rel.channel = "beta".into();
     assert!(matches!(
-        updater.verify_installer_file(&wrong_ch_rel, &exe_v2),
+        updater.verify_signed_release(&sign_envelope(wrong_ch_rel, &[&rel_k2]).unwrap()),
         Err(UpdaterError::Metadata(_))
     ));
 
-    // 8. Solid RSISPAK container inspection works and rejects lying entry0 length.
-    let solid_ok = tmp.path().join("solid_ok.exe");
-    make_synthetic_solid_rsis_exe(
-        &solid_ok,
-        Some(RsisAppIdentity {
-            app_id: "org.prismlauncher.PrismLauncher".into(),
-            version: "10.1.0".into(),
-            authorized_spki_sha256: vec![],
-            min_upgrade_version: None,
-            allow_downgrade: false,
-        }),
-        None,
-    );
-    let solid_id = inspect_installer_identity(&solid_ok).unwrap().unwrap();
-    assert_eq!(solid_id.app_id, "org.prismlauncher.PrismLauncher");
-    assert_eq!(solid_id.version, "10.1.0");
+    // 8. Codec-agnostic O(1) TLV identity probe works across Zstd AND LZMA solid containers
+    //    WITHOUT bundling Zstd/LZMA into rsis-updater, and rejects corrupt/critical TLVs.
+    let expected_id = RsisAppIdentity {
+        app_id: "org.prismlauncher.PrismLauncher".into(),
+        version: "10.1.0".into(),
+        authorized_spki_sha256: vec![],
+        min_upgrade_version: None,
+        allow_downgrade: false,
+    };
+    for (name, codec) in [
+        ("solid_zstd.exe", CompressionMethod::Zstd),
+        ("solid_lzma.exe", CompressionMethod::Lzma),
+    ] {
+        let solid_ok = tmp.path().join(name);
+        make_synthetic_solid_rsis_exe_with_codec(&solid_ok, codec, Some(expected_id.clone()), None);
+        let solid_id = inspect_installer_identity(&solid_ok).unwrap().unwrap();
+        assert_eq!(solid_id.app_id, "org.prismlauncher.PrismLauncher");
+        assert_eq!(solid_id.version, "10.1.0");
+    }
 
+    // Corrupt TLV payload must be rejected with Container error.
     let solid_bad = tmp.path().join("solid_bad.exe");
-    make_synthetic_solid_rsis_exe(&solid_bad, Some(solid_id), Some(99999));
+    make_synthetic_solid_rsis_exe_with_codec(
+        &solid_bad,
+        CompressionMethod::Zstd,
+        Some(expected_id),
+        Some(b"CRIT\x01\x00\x02\x00\x00\x00\xAA\xBB".to_vec()),
+    );
     assert!(matches!(
         inspect_installer_identity(&solid_bad),
         Err(UpdaterError::Container(_))
@@ -416,6 +498,7 @@ fn download_atomic_preserves_existing_file_and_self_copy() {
     let opts = DownloadOptions {
         allow_local_files: true,
         allow_unc_paths: false,
+        allow_private_hosts: false,
         timeout_ms: 5_000,
     };
     let url = format!("file:///{}", src.display().to_string().replace('\\', "/"));
@@ -454,6 +537,7 @@ fn download_atomic_preserves_existing_file_and_self_copy() {
     }
 }
 
+#[cfg(feature = "ffi")]
 #[test]
 fn updater_c_abi_ffi_roundtrip_rotation_and_exact_error_codes() {
     let tmp = TempDir::new().unwrap();
@@ -867,6 +951,48 @@ fn updater_c_abi_ffi_roundtrip_rotation_and_exact_error_codes() {
         );
         assert_eq!(rc_app, RSIS_UPDATER_ERR_APP_ID);
         rsis_updater_free_string(err_ptr);
+
+        // 17. Opaque handle C ABI retains FILE_SHARE_READ lock until rsis_updater_free_verified.
+        let mut handle_ptr = null_mut();
+        let rc_h = rsis_updater_verify_installer_handle(
+            root_v2_c.as_ptr(),
+            rel_v2_c.as_ptr(),
+            exe_c.as_ptr(),
+            ver_ok.as_ptr(),
+            arch_c.as_ptr(),
+            ch_stable.as_ptr(),
+            5,
+            1_700_000_000,
+            RSIS_UPDATER_FLAG_ALLOW_UNSIGNED,
+            &mut handle_ptr,
+            &mut verified_ptr,
+            &mut err_ptr,
+        );
+        assert_eq!(rc_h, RSIS_UPDATER_OK);
+        assert!(!handle_ptr.is_null());
+        assert!(!verified_ptr.is_null());
+        rsis_updater_free_string(verified_ptr);
+        #[cfg(windows)]
+        {
+            assert!(
+                fs::OpenOptions::new().write(true).open(&exe).is_err(),
+                "opaque handle must keep FILE_SHARE_READ lock alive"
+            );
+        }
+        // Null handle rejected cleanly by launch_handle.
+        assert_eq!(
+            rsis_updater_launch_handle(null(), 0, 0, null_mut(), &mut err_ptr),
+            RSIS_UPDATER_ERR_INVALID_ARG
+        );
+        rsis_updater_free_string(err_ptr);
+        rsis_updater_free_verified(handle_ptr);
+        #[cfg(windows)]
+        {
+            assert!(
+                fs::OpenOptions::new().write(true).open(&exe).is_ok(),
+                "lock must be released after rsis_updater_free_verified"
+            );
+        }
     }
 }
 
@@ -938,9 +1064,11 @@ fn updater_authenticode_winverifytrust_spki_pinning_and_launch_verified() {
         .unwrap()
         .with_now_unix(1_700_000_000)
         .with_offline_revocation_cache_only(true);
+    let signed_rel = sign_envelope(rel, &[&rel_k]).unwrap();
+    let vrel_match = up_match.verify_signed_release(&signed_rel).unwrap();
     // Matching SPKI passes Authenticode + SPKI pinning and proceeds to RSISPAK container check.
     assert!(matches!(
-        up_match.verify_installer_file(&rel, Path::new(&path)),
+        up_match.verify_installer_file(&vrel_match, Path::new(&path)),
         Err(UpdaterError::Container(_))
     ));
 
@@ -949,64 +1077,68 @@ fn updater_authenticode_winverifytrust_spki_pinning_and_launch_verified() {
         .unwrap()
         .with_now_unix(1_700_000_000)
         .with_offline_revocation_cache_only(true);
+    let vrel_mismatch = up_mismatch.verify_signed_release(&signed_rel).unwrap();
     assert!(matches!(
-        up_mismatch.verify_installer_file(&rel, Path::new(&path)),
+        up_mismatch.verify_installer_file(&vrel_mismatch, Path::new(&path)),
         Err(UpdaterError::PublisherUnauthorized { .. })
     ));
 
     // Real rsis_updater_launch_verified on a benign signed Windows utility (`hostname.exe`)
     // verifies SHA-256 on a FILE_SHARE_READ handle and executes while holding the lock.
-    let hostname_path = Path::new(r"C:\Windows\System32\hostname.exe");
-    if hostname_path.is_file() {
-        let (_, hn_sha) = hash_file_sha256(hostname_path).unwrap();
-        let hn_c = CString::new(hostname_path.display().to_string()).unwrap();
-        let sha_c = CString::new(hn_sha.clone()).unwrap();
-        let bare_c = CString::new("hostname.exe").unwrap();
-        let wrong_sha_c = CString::new("00".repeat(32)).unwrap();
-        let mut exit_code: u32 = 999;
-        let mut err_ptr = null_mut();
-        unsafe {
-            assert_eq!(
-                rsis_updater_launch_verified(
-                    hn_c.as_ptr(),
-                    sha_c.as_ptr(),
-                    0,
-                    1,
-                    &mut exit_code,
-                    &mut err_ptr
-                ),
-                RSIS_UPDATER_OK
-            );
-            assert_eq!(exit_code, 0);
-            assert!(err_ptr.is_null());
+    #[cfg(feature = "ffi")]
+    {
+        let hostname_path = Path::new(r"C:\Windows\System32\hostname.exe");
+        if hostname_path.is_file() {
+            let (_, hn_sha) = hash_file_sha256(hostname_path).unwrap();
+            let hn_c = CString::new(hostname_path.display().to_string()).unwrap();
+            let sha_c = CString::new(hn_sha.clone()).unwrap();
+            let bare_c = CString::new("hostname.exe").unwrap();
+            let wrong_sha_c = CString::new("00".repeat(32)).unwrap();
+            let mut exit_code: u32 = 999;
+            let mut err_ptr = null_mut();
+            unsafe {
+                assert_eq!(
+                    rsis_updater_launch_verified(
+                        hn_c.as_ptr(),
+                        sha_c.as_ptr(),
+                        0,
+                        1,
+                        &mut exit_code,
+                        &mut err_ptr
+                    ),
+                    RSIS_UPDATER_OK
+                );
+                assert_eq!(exit_code, 0);
+                assert!(err_ptr.is_null());
 
-            // Bare relative filename rejected
-            assert_eq!(
-                rsis_updater_launch_verified(
-                    bare_c.as_ptr(),
-                    sha_c.as_ptr(),
-                    0,
-                    1,
-                    &mut exit_code,
-                    &mut err_ptr
-                ),
-                RSIS_UPDATER_ERR_INVALID_ARG
-            );
-            rsis_updater_free_string(err_ptr);
+                // Bare relative filename rejected
+                assert_eq!(
+                    rsis_updater_launch_verified(
+                        bare_c.as_ptr(),
+                        sha_c.as_ptr(),
+                        0,
+                        1,
+                        &mut exit_code,
+                        &mut err_ptr
+                    ),
+                    RSIS_UPDATER_ERR_INVALID_ARG
+                );
+                rsis_updater_free_string(err_ptr);
 
-            // Wrong SHA-256 rejected
-            assert_eq!(
-                rsis_updater_launch_verified(
-                    hn_c.as_ptr(),
-                    wrong_sha_c.as_ptr(),
-                    0,
-                    1,
-                    &mut exit_code,
-                    &mut err_ptr
-                ),
-                RSIS_UPDATER_ERR_HASH_MISMATCH
-            );
-            rsis_updater_free_string(err_ptr);
+                // Wrong SHA-256 rejected
+                assert_eq!(
+                    rsis_updater_launch_verified(
+                        hn_c.as_ptr(),
+                        wrong_sha_c.as_ptr(),
+                        0,
+                        1,
+                        &mut exit_code,
+                        &mut err_ptr
+                    ),
+                    RSIS_UPDATER_ERR_HASH_MISMATCH
+                );
+                rsis_updater_free_string(err_ptr);
+            }
         }
     }
 }
@@ -1062,13 +1194,23 @@ fn repro_security_findings_all_fixed() {
             spki_sha256: vec![],
         }],
     };
-    // Even with with_require_authenticode(false), pinned root SPKI forces Authenticode rejection.
+    // Even with with_require_authenticode(false), pinned root SPKI rejects authenticode_required=false
+    // immediately at signed-release verification AND rejects unsigned binaries at file verification.
     let updater_pinned = RsisUpdater::new(pinned_root.clone(), "0.9.0", "x64")
         .unwrap()
         .with_now_unix(1_700_000_000)
         .with_require_authenticode(false);
+    assert!(updater_pinned
+        .verify_signed_release(&sign_envelope(rel_disable_auth.clone(), &[&rel_k]).unwrap())
+        .is_err());
+
+    let mut rel_require_auth = rel_disable_auth.clone();
+    rel_require_auth.artifacts[0].authenticode_required = true;
+    let vrel_require_auth = updater_pinned
+        .verify_signed_release(&sign_envelope(rel_require_auth, &[&rel_k]).unwrap())
+        .unwrap();
     assert!(matches!(
-        updater_pinned.verify_installer_file(&rel_disable_auth, &exe),
+        updater_pinned.verify_installer_file(&vrel_require_auth, &exe),
         Err(UpdaterError::AuthenticodeFailed { .. })
     ));
 
@@ -1118,7 +1260,10 @@ fn repro_security_findings_all_fixed() {
     let mut ei_rel = rel_disable_auth.clone();
     ei_rel.artifacts[0].size = ei_size;
     ei_rel.artifacts[0].sha256 = ei_sha;
-    assert!(updater_stable.verify_installer_file(&ei_rel, &empty_id_exe).is_err());
+    let ei_vrel = updater_stable
+        .verify_signed_release(&sign_envelope(ei_rel, &[&rel_k]).unwrap())
+        .unwrap();
+    assert!(updater_stable.verify_installer_file(&ei_vrel, &empty_id_exe).is_err());
 
     let empty_ver_exe = tmp.path().join("empty_ver.exe");
     make_synthetic_rsis_exe(
@@ -1135,33 +1280,179 @@ fn repro_security_findings_all_fixed() {
     let mut ev_rel = rel_disable_auth.clone();
     ev_rel.artifacts[0].size = ev_size;
     ev_rel.artifacts[0].sha256 = ev_sha;
-    assert!(updater_stable.verify_installer_file(&ev_rel, &empty_ver_exe).is_err());
+    let ev_vrel = updater_stable
+        .verify_signed_release(&sign_envelope(ev_rel, &[&rel_k]).unwrap())
+        .unwrap();
+    assert!(updater_stable.verify_installer_file(&ev_vrel, &empty_ver_exe).is_err());
 
     // Medium #13: unknown architecture and traversal arch rejected.
     assert!(RsisUpdater::new(unpinned_root.clone(), "0.9.0", "win64").is_err());
     assert!(RsisUpdater::new(unpinned_root, "0.9.0", "../../evil").is_err());
 
     // Low #18: rsis_updater_launch_verified rejects non-strict hex containing colons.
-    let colon_sha = exe_sha
-        .as_bytes()
-        .chunks(2)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect::<Vec<_>>()
-        .join(":");
-    let exe_c = CString::new(exe.display().to_string()).unwrap();
-    let colon_c = CString::new(colon_sha).unwrap();
-    let mut err_ptr = null_mut();
-    unsafe {
-        let rc = rsis_updater_launch_verified(
-            exe_c.as_ptr(),
-            colon_c.as_ptr(),
-            0,
-            0,
-            null_mut(),
-            &mut err_ptr,
-        );
-        assert_eq!(rc, RSIS_UPDATER_ERR_INVALID_ARG);
-        assert!(!err_ptr.is_null());
-        rsis_updater_free_string(err_ptr);
+    #[cfg(feature = "ffi")]
+    {
+        let colon_sha = exe_sha
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        let exe_c = CString::new(exe.display().to_string()).unwrap();
+        let colon_c = CString::new(colon_sha).unwrap();
+        let mut err_ptr = null_mut();
+        unsafe {
+            let rc = rsis_updater_launch_verified(
+                exe_c.as_ptr(),
+                colon_c.as_ptr(),
+                0,
+                0,
+                null_mut(),
+                &mut err_ptr,
+            );
+            assert_eq!(rc, RSIS_UPDATER_ERR_INVALID_ARG);
+            assert!(!err_ptr.is_null());
+            rsis_updater_free_string(err_ptr);
+        }
     }
+}
+
+#[test]
+fn audit_regressions_upd_001_002_003_004_cli_008() {
+    use rsis_updater::{
+        open_pinned_read_file, validate_artifact_url,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // UPD-001: SSRF filter blocks non-canonical IPv4 literals (hex/octal/integer/short),
+    // IPv6 NAT64 / IPv4-compatible / loopback / ULA / link-local, and enforces on initial URL.
+    let ssrf_dest = tmp.path().join("ssrf_blocked.exe");
+    let dummy_sha = "00".repeat(32);
+    for blocked in [
+        "https://0x7f000001/setup.exe",
+        "https://2130706433/setup.exe",
+        "https://0177.0.0.1/setup.exe",
+        "https://127.1/setup.exe",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/setup.exe",
+        "https://100.64.0.1/setup.exe",
+        "https://[::1]/setup.exe",
+        "https://[::ffff:127.0.0.1]/setup.exe",
+        "https://[::127.0.0.1]/setup.exe",
+        "https://[64:ff9b::169.254.169.254]/setup.exe",
+        "https://[fe80::1]/setup.exe",
+        "https://[fc00::1]/setup.exe",
+        "https://localhost/setup.exe",
+    ] {
+        assert!(
+            matches!(
+                download_verified_file(blocked, &ssrf_dest, 1024, &dummy_sha),
+                Err(UpdaterError::Download(_))
+            ),
+            "UPD-001: SSRF host must be blocked by default before network/FS access: {blocked}"
+        );
+    }
+
+    // UPD-002: Multi-byte UTF-8 URL shorter than/straddling byte 7 must NEVER panic!
+    let utf8_url = "https://пример.рф/обновление.exe";
+    let _ = validate_artifact_url(utf8_url, false);
+    let short_utf8 = "🎉🚀🔥";
+    assert!(
+        download_verified_file_with_options(
+            short_utf8,
+            &tmp.path().join("out.exe"),
+            10,
+            &dummy_sha,
+            &DownloadOptions {
+                allow_local_files: true,
+                allow_unc_paths: false,
+                allow_private_hosts: false,
+                timeout_ms: 1000,
+            },
+        )
+        .is_err()
+    );
+
+    // UPD-003: Non-PE file (even with embedded RSISPAK bytes) rejected by inspect_installer_file
+    // and require_pinned_spki enforced during verify_signed_release.
+    let non_pe = tmp.path().join("fake_not_pe.exe");
+    fs::write(&non_pe, b"NOT_A_PE_HEADER_AT_ALL_0123456789").unwrap();
+    assert!(
+        inspect_installer_file(&non_pe).is_err(),
+        "UPD-003: non-PE binary must be rejected by inspect_installer_file"
+    );
+
+    let root_k = Ed25519SigningKey::from_seed([91u8; 32]);
+    let rel_k = Ed25519SigningKey::from_seed([92u8; 32]);
+    let unpinned_root = RootMetadata {
+        spec_version: UPDATE_METADATA_SPEC_VERSION,
+        app_id: "com.acme.Upd003".into(),
+        version: 1,
+        expires_unix: 2_000_000_000,
+        root_threshold: 1,
+        root_keys: vec![root_k.public_key().to_hex()],
+        release_threshold: 1,
+        release_keys: vec![rel_k.public_key().to_hex()],
+        authorized_authenticode_spki_sha256: vec![],
+    };
+    let rel = ReleaseMetadata {
+        spec_version: UPDATE_METADATA_SPEC_VERSION,
+        app_id: "com.acme.Upd003".into(),
+        channel: "stable".into(),
+        metadata_version: 1,
+        version: "2.0.0".into(),
+        expires_unix: 2_000_000_000,
+        min_from_version: None,
+        allow_downgrade: false,
+        notes: None,
+        artifacts: vec![ReleaseArtifact {
+            arch: "x64".into(),
+            url: "https://downloads.example.com/app.exe".into(),
+            size: 1024,
+            sha256: "22".repeat(32),
+            authenticode_required: true,
+            spki_sha256: vec![],
+        }],
+    };
+    let env = sign_envelope(rel, &[&rel_k]).unwrap();
+    let updater_pin_req = RsisUpdater::new(unpinned_root, "1.0.0", "x64")
+        .unwrap()
+        .with_now_unix(1_700_000_100)
+        .with_require_pinned_spki(true);
+    assert!(
+        matches!(
+            updater_pin_req.verify_signed_release(&env),
+            Err(UpdaterError::InvalidConfig(_))
+        ),
+        "UPD-003: require_pinned_spki must reject empty root SPKI in verify_signed_release"
+    );
+
+    // UPD-004 & CLI-008: open_pinned_read_file accepts canonical `\\?\<drive>:\...` paths on Windows,
+    // and InstallerInspection exposes `pe_machine` and `pe_arch` from the pinned handle.
+    let valid_exe = tmp.path().join("arch_x64.exe");
+    make_synthetic_rsis_exe(
+        &valid_exe,
+        Some(RsisAppIdentity {
+            app_id: "com.acme.Cli008".into(),
+            version: "1.0.0".into(),
+            authorized_spki_sha256: vec![],
+            min_upgrade_version: None,
+            allow_downgrade: false,
+        }),
+    );
+    #[cfg(windows)]
+    {
+        let canon = fs::canonicalize(&valid_exe).unwrap();
+        assert!(
+            canon.to_string_lossy().starts_with(r"\\?\"),
+            "std::fs::canonicalize returns \\\\?\\ prefix on Windows"
+        );
+        let (_f, opened_canon) =
+            open_pinned_read_file(&canon).expect("UPD-004: \\\\?\\drive:\\ path must be accepted");
+        assert!(opened_canon.is_absolute());
+    }
+    let insp = inspect_installer_file(&valid_exe).expect("inspect valid x64 PE");
+    assert_eq!(insp.pe_machine, 0x8664, "CLI-008: AMD64 PE machine word");
+    assert_eq!(insp.pe_arch.as_deref(), Some("x64"), "CLI-008: canonical pe_arch");
 }

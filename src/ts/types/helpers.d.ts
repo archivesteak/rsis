@@ -12,26 +12,33 @@ declare global {
   ): InstallerConfig<TLangStrings, TGlobalVars>;
 
   function defineSection<
-    TLangKey extends string = string,
+    TLangKey extends string = never,
     TVars extends RsisStringMap = RsisStringMap,
+    const TSection extends SectionConfig<TLangKey, TVars> = SectionConfig<TLangKey, TVars>,
   >(
-    section: SectionConfig<TLangKey, TVars>,
-  ): SectionConfig<TLangKey, TVars>;
+    section: TSection,
+  ): TSection;
 
   function definePage<
-    TLangKey extends string = string,
+    TLangKey extends string = never,
     TVars extends RsisStringMap = RsisStringMap,
+    const TPage extends UiPageConfig<TLangKey, TVars> = UiPageConfig<TLangKey, TVars>,
   >(
-    page: UiPageConfig<TLangKey, TVars>,
-  ): UiPageConfig<TLangKey, TVars>;
+    page: TPage,
+  ): TPage;
 
-  /** Define a programmable wizard screen (declarative `controls` or imperative `ctx.nsDialogs` in `onCreate`). */
+  /** Define a programmable wizard screen (declarative `controls`/`layout` or imperative `ctx.nsDialogs` in `onCreate`). */
   function defineScreen<
-    TLangKey extends string = string,
+    TLangKey extends string = never,
     TVars extends RsisStringMap = RsisStringMap,
+    const TScreen extends ScreenConfig<TLangKey, TVars> = ScreenConfig<TLangKey, TVars>,
   >(
-    screen: ScreenConfig<TLangKey, TVars>,
-  ): UiPageConfig<TLangKey, TVars>;
+    screen: TScreen,
+  ): TScreen & {
+    readonly kind: TScreen extends { readonly kind: infer K extends PageKind }
+      ? K
+      : "nativeCustom";
+  };
 
   function defineLanguage(language: LanguageConfig): LanguageConfig;
 }
@@ -45,25 +52,32 @@ export function defineInstaller<
 ): InstallerConfig<TLangStrings, TGlobalVars>;
 
 export function defineSection<
-  TLangKey extends string = string,
+  TLangKey extends string = never,
   TVars extends RsisStringMap = RsisStringMap,
+  const TSection extends SectionConfig<TLangKey, TVars> = SectionConfig<TLangKey, TVars>,
 >(
-  section: SectionConfig<TLangKey, TVars>,
-): SectionConfig<TLangKey, TVars>;
+  section: TSection,
+): TSection;
 
 export function definePage<
-  TLangKey extends string = string,
+  TLangKey extends string = never,
   TVars extends RsisStringMap = RsisStringMap,
+  const TPage extends UiPageConfig<TLangKey, TVars> = UiPageConfig<TLangKey, TVars>,
 >(
-  page: UiPageConfig<TLangKey, TVars>,
-): UiPageConfig<TLangKey, TVars>;
+  page: TPage,
+): TPage;
 
-/** Define a programmable wizard screen (declarative `controls` or imperative `ctx.nsDialogs` in `onCreate`). */
+/** Define a programmable wizard screen (declarative `controls`/`layout` or imperative `ctx.nsDialogs` in `onCreate`). */
 export function defineScreen<
-  TLangKey extends string = string,
+  TLangKey extends string = never,
   TVars extends RsisStringMap = RsisStringMap,
+  const TScreen extends ScreenConfig<TLangKey, TVars> = ScreenConfig<TLangKey, TVars>,
 >(
-  screen: ScreenConfig<TLangKey, TVars>,
-): UiPageConfig<TLangKey, TVars>;
+  screen: TScreen,
+): TScreen & {
+  readonly kind: TScreen extends { readonly kind: infer K extends PageKind }
+    ? K
+    : "nativeCustom";
+};
 
 export function defineLanguage(language: LanguageConfig): LanguageConfig;

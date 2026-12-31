@@ -53,6 +53,7 @@ export interface FsContext {
   setOutDir(path: string): void;
   createDir(path: string): void;
   mkdir(path: string): void;
+  /** Extract a host file (`source` must be a compile-time constant path) to `dest`. */
   extractFile(source: string, dest: string, options?: ExtractFileOptions): void;
   deleteFile(path: string, options?: DeleteFileOptions | boolean): void;
   delete(path: string, options?: DeleteFileOptions | boolean): void;
@@ -60,6 +61,7 @@ export interface FsContext {
   rmdir(path: string, options?: RmDirOptions): void;
   rename(source: string, dest: string, options?: DeleteFileOptions | boolean): void;
   copyFiles(source: string, dest: string, options?: CopyFilesOptions): void;
+  /** Set Win32 file attributes (`attributes` must be a compile-time integer constant). */
   setFileAttributes(path: string, attributes: number): void;
   readTextFile(path: string): string;
   writeTextFile(path: string, content: string): void;
@@ -123,6 +125,9 @@ export interface ProcessContext {
   isRunning(name: string): boolean;
   running(name: string): boolean;
   kill(name: string): void;
+  exec(command: string, options?: ExecOptions): number;
+  shellExec(verb: string, file: string, params?: string, options?: ShellExecOptions): void;
+  sleep(ms: number): void;
 }
 
 export interface VerifySignatureOptions {
@@ -160,6 +165,8 @@ export interface OsContext {
   getSignerThumbprint(path: string): string;
   /** Inspect an RSIS executable's build-time application identity and Authenticode signature status. */
   getInstallerIdentity(path: string): InstallerIdentityInfo;
+  regDll(path: string): void;
+  unregDll(path: string): void;
 }
 
 export interface UiThemeUpdateOptions {
@@ -177,8 +184,43 @@ export interface CanvasTextOptions {
   align?: "left" | "center" | "right";
 }
 
-/** Retained OS Direct2D / DirectWrite / WIC vector drawing API for `kind: "canvas"` controls. */
+/** Scoped Direct2D drawing surface passed to `ctx.ui.canvas.draw(id, (c) => { ... })`. */
+export interface ScopedUiCanvasContext {
+  clear(colorRgb: number, alpha?: number): void;
+  /** Draw a filled rectangle (`w <= 0` / `h <= 0` stretches to canvas width/height minus inset). */
+  fillRect(x: number, y: number, w: number, h: number, colorRgb: number, radius?: number, alpha?: number): void;
+  /** Draw a stroked rectangle (`w <= 0` / `h <= 0` stretches to canvas width/height minus inset). */
+  strokeRect(x: number, y: number, w: number, h: number, colorRgb: number, strokeWidth?: number, radius?: number, alpha?: number): void;
+  /** Draw a linear gradient rectangle (`w <= 0` / `h <= 0` fills full canvas dimensions). */
+  fillGradient(x: number, y: number, w: number, h: number, fromRgb: number, toRgb: number, angleDeg?: number, radius?: number): void;
+  fillCircle(cx: number, cy: number, r: number, colorRgb: number, alpha?: number): void;
+  strokeCircle(cx: number, cy: number, r: number, colorRgb: number, strokeWidth?: number, alpha?: number): void;
+  drawLine(x1: number, y1: number, x2: number, y2: number, colorRgb: number, strokeWidth?: number, alpha?: number): void;
+  drawText(
+    text: string,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    colorRgb: number,
+    optionsOrSize?: CanvasTextOptions | number,
+    bold?: boolean,
+    fontName?: string,
+    align?: "left" | "center" | "right",
+  ): void;
+  drawImage(pathOrAssetId: string | number, x: number, y: number, w: number, h: number, opacity?: number): void;
+  flush(): void;
+}
+
+/**
+ * Retained OS Direct2D / DirectWrite / WIC vector drawing API for `kind: "canvas"` controls.
+ *
+ * Geometry sentinel note: passing `w <= 0` or `h <= 0` to `fillRect` / `strokeRect` /
+ * `fillGradient` uses the full canvas width/height (`0` = full size, negative `-k` = inset by `k`).
+ */
 export interface UiCanvasContext {
+  /** Scoped drawing helper avoiding repeated canvas IDs across draw calls. */
+  draw(id: string | number, fn: (c: ScopedUiCanvasContext) => void): void;
   clear(id: string | number, colorRgb: number, alpha?: number): void;
   fillRect(id: string | number, x: number, y: number, w: number, h: number, colorRgb: number, radius?: number, alpha?: number): void;
   strokeRect(id: string | number, x: number, y: number, w: number, h: number, colorRgb: number, strokeWidth?: number, radius?: number, alpha?: number): void;
@@ -209,17 +251,17 @@ export interface UiContext<
 > {
   detailPrint(text: string): void;
   messageBox(text: string, options?: MessageBoxOptions | number): number;
-  getControl(id: string): string;
-  setControl(id: string, value: string | boolean | number): void;
-  getControlState(id: string): boolean;
-  setControlState(id: string, checked: boolean): void;
-  getControlSelection(id: string): string;
-  setControlEnabled(id: string, enabled: boolean): void;
-  setControlVisible(id: string, visible: boolean): void;
-  setControlColors(id: string, fgRgb: number, bgRgb?: number | "transparent"): void;
-  setControlFont(id: string, faceName: string, sizePt: number, weight?: number): void;
-  addControlItem(id: string, text: string): void;
-  setControlImage(id: string, resourceOrPath: string): boolean;
+  getControl(id: string | number): string;
+  setControl(id: string | number, value: string | boolean | number): void;
+  getControlState(id: string | number): boolean;
+  setControlState(id: string | number, checked: boolean): void;
+  getControlSelection(id: string | number): string;
+  setControlEnabled(id: string | number, enabled: boolean): void;
+  setControlVisible(id: string | number, visible: boolean): void;
+  setControlColors(id: string | number, fgRgb: number, bgRgb?: number | "transparent"): void;
+  setControlFont(id: string | number, faceName: string, sizePt: number, weight?: number): void;
+  addControlItem(id: string | number, text: string): void;
+  setControlImage(id: string | number, resourceOrPath: string): boolean;
   setControlBounds(id: string | number, x: number, y: number, w: number, h: number, rawPx?: boolean): void;
   setControlPlaceholder(id: string | number, text: string): void;
   setControlProgress(id: string | number, value: number, max?: number): void;
@@ -331,7 +373,17 @@ export type KnownFoldersMap = {
   readonly [K in KnownFolder]: string;
 };
 
-/** Runtime VM execution context passed into section, page, and lifecycle callbacks. */
+/**
+ * Runtime VM execution context passed into section, page, and lifecycle callbacks.
+ *
+ * Runtime VM subset notes:
+ * - Numbers are 64-bit signed integers (`i64`); floats are only accepted by `ctx.ui.canvas.*`.
+ * - Unlike declarative config strings (`files[].dest`), runtime strings do **not** auto-expand
+ *   `"$INSTDIR\\..."`; use template literals `` `${ctx.instDir}\\...` `` or `ctx.template(...)`.
+ * - In VM truthiness/stringification, `"0"` is falsy and booleans format as `"1"`/`"0"`.
+ * - Higher-order array methods (`.map`, `.filter`, `.reduce`) run only at compile time; inside
+ *   callbacks use `for (const x of arr)` loops with `.push()`.
+ */
 export interface InstallContext<
   TLangKey extends string = string,
   TVars extends RsisStringMap = RsisStringMap,
@@ -394,6 +446,7 @@ export interface InstallContext<
   setOutDir(path: string): void;
   createDir(path: string): void;
   mkdir(path: string): void;
+  /** Extract a host file (`source` must be a compile-time constant path) to `dest`. */
   extractFile(source: string, dest: string, options?: ExtractFileOptions): void;
   deleteFile(path: string, options?: DeleteFileOptions | boolean): void;
   delete(path: string, options?: DeleteFileOptions | boolean): void;
@@ -401,6 +454,7 @@ export interface InstallContext<
   rmdir(path: string, options?: RmDirOptions): void;
   rename(source: string, dest: string, options?: DeleteFileOptions | boolean): void;
   copyFiles(source: string, dest: string, options?: CopyFilesOptions): void;
+  /** Set Win32 file attributes (`attributes` must be a compile-time integer constant). */
   setFileAttributes(path: string, attributes: number): void;
   readTextFile(path: string): string;
   writeTextFile(path: string, content: string): void;

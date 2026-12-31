@@ -6,30 +6,29 @@
 //!
 //! Pure Unicode RSIS pipeline: zero `.ndata` patching, zero ANSI codepaths, zero `Nullsoft` branding.
 
-use nsi_rs::ir::{
-    AddResourceMode, BrandingTrimMode, CrcCheckMode, InstallerConfig, LayoutUnit, ResourceConfig,
-    ResourcePatch, ResourcePatchData, ResourcePatchId, UiDialogTarget,
+use rsis_core::common::{
+    IDB_BITMAP1, IDC_BRANDIMAGE, IDC_DIR, IDC_PROGRESS, IDC_VERSTR, IDD_CUSTOM_HOST, IDD_DIR,
+    IDD_FINISH, IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB, IDD_LICENSE_FSRB,
+    IDD_SELCOM, IDD_UNINST, IDD_VERIFY, IDD_WELCOME, IDI_ICON2,
 };
 use rsis_core::pak::OVERLAY_ALIGNMENT;
+use rsis_core::vm::DEFAULT_BRANDING_VERSION;
 use pe_rs::{
     apply_font_to_dialogs, build_mui2_dialogs_with_options, copy_ui_dialogs_with_options,
-    BitmapEditor,
-    BrandingPosition, DialogTemplate, IconEditor, IconGroup, PeError, PeFile, ResourceEditor,
-    ResourceId, ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, DEFAULT_LANG_ID, ES_CENTER,
-    ES_RIGHT, IDB_BITMAP1, IDC_BRANDIMAGE, IDC_DIR, IDC_PROGRESS, IDC_VERSTR, IDD_DIR, IDD_INST,
-    IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB, IDD_LICENSE_FSRB, IDD_SELCOM, IDD_UNINST,
-    IDD_VERIFY, IDI_ICON2, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE,
+    BitmapEditor, BrandingPosition, DialogTemplate, IconEditor, IconGroup, PeError,
+    ResourceEditor, ResourceId, ALL_LANG_ID, ALL_UI_DIALOG_MAPPINGS, ANY_LANG_ID, DEFAULT_LANG_ID,
+    ES_CENTER, ES_RIGHT, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE,
     IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA, IMAGE_DLLCHARACTERISTICS_NO_SEH,
     IMAGE_DLLCHARACTERISTICS_NX_COMPAT, IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE, RT_BITMAP,
     RT_DIALOG, RT_GROUP_ICON, RT_MANIFEST, RT_MANIFEST_ID, RT_VERSION, VS_VERSION_INFO_ID,
     WS_EX_LEFTSCROLLBAR, WS_EX_RTLREADING,
 };
-use crate::spec::{
-    Mui2PePreset, PlannedLanguageInfo, UsedDialogs, IDD_NATIVE_CUSTOM, IDD_NATIVE_FINISH,
-    IDD_NATIVE_WELCOME,
-};
-use rsis_core::vm::DEFAULT_BRANDING_VERSION;
 
+use crate::compiler::build_unit::{
+    AddResourceMode, BrandingTrimMode, BuildConfig, CrcCheckMode, LayoutUnit, Mui2PePreset,
+    PeResourcePlan, PlannedLanguageInfo, ResourcePatch, ResourcePatchData, ResourcePatchId,
+    UiDialogTarget, UsedDialogs,
+};
 use crate::compiler::error::CompileError;
 use crate::compiler::options::{resolve_default_uninst_icon, resolve_ui_path, CompileOptions};
 
@@ -56,9 +55,9 @@ const STANDARD_DIALOG_IDS: [u16; 12] = [
     IDD_INSTFILES,
     IDD_INST,
     IDD_VERIFY,
-    IDD_NATIVE_WELCOME as u16,
-    IDD_NATIVE_FINISH as u16,
-    IDD_NATIVE_CUSTOM as u16,
+    IDD_WELCOME,
+    IDD_FINISH,
+    IDD_CUSTOM_HOST,
 ];
 
 /// Output of patching the stub PE image.
@@ -81,8 +80,8 @@ pub(crate) struct PePatchResult {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn patch_stub_pe(
     stub_bytes: &[u8],
-    config: &InstallerConfig,
-    resources: &ResourceConfig,
+    config: &BuildConfig,
+    resources: &PeResourcePlan,
     mui2_preset: Option<Mui2PePreset>,
     opts: &CompileOptions,
     used_dialogs: UsedDialogs,
@@ -113,7 +112,7 @@ pub(crate) fn patch_stub_pe(
         for (dlg_id, tpl) in
             build_mui2_dialogs_with_options(mui2.header_mode, mui2.window_size, mui2.resizable)
         {
-            editor.update_resource(RT_DIALOG, dlg_id, DEFAULT_LANG_ID, tpl.to_bytes());
+            editor.try_update_resource(RT_DIALOG, dlg_id, DEFAULT_LANG_ID, tpl.try_to_bytes()?)?;
         }
     }
 
@@ -180,8 +179,8 @@ pub(crate) fn patch_stub_pe(
                 let pad_dlu = i16::try_from(spec.padding.unwrap_or(2)).unwrap_or(2);
                 dlg.add_branding_image(spec.position, size_dlu, pad_dlu);
             }
-            editor.update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, dlg.to_bytes());
-            branding_image_id = Some(IDC_BRANDIMAGE);
+            editor.try_update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, dlg.try_to_bytes()?)?;
+            branding_image_id = Some(IDC_BRANDIMAGE as u16);
         }
     }
 
@@ -199,7 +198,7 @@ pub(crate) fn patch_stub_pe(
             let (text_w_dlu, text_h_dlu) = estimate_string_size_dlu(&dlg, &branding_str);
             let new_w = text_w_dlu.saturating_add(4);
             let new_h = text_h_dlu.saturating_add(2);
-            if let Some(item) = dlg.get_item_mut(IDC_VERSTR) {
+            if let Some(item) = dlg.get_item_mut(IDC_VERSTR as u16) {
                 let old_w = item.width;
                 match config.branding_text_trim {
                     BrandingTrimMode::None => {}
@@ -223,7 +222,12 @@ pub(crate) fn patch_stub_pe(
                         "BrandingText: \"{branding_str}\" is too long, trimming has expanded the label"
                     ));
                 }
-                editor.update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, dlg.to_bytes());
+                editor.try_update_resource(
+                    RT_DIALOG,
+                    IDD_INST,
+                    DEFAULT_LANG_ID,
+                    dlg.try_to_bytes()?,
+                )?;
             }
         }
     }
@@ -235,9 +239,14 @@ pub(crate) fn patch_stub_pe(
             .map(ToOwned::to_owned)
         {
             let mut dlg = DialogTemplate::parse(&raw_dlg)?;
-            if let Some(prog) = dlg.get_item_mut(IDC_PROGRESS) {
+            if let Some(prog) = dlg.get_item_mut(IDC_PROGRESS as u16) {
                 prog.style |= PBS_SMOOTH;
-                editor.update_resource(RT_DIALOG, IDD_INSTFILES, DEFAULT_LANG_ID, dlg.to_bytes());
+                editor.try_update_resource(
+                    RT_DIALOG,
+                    IDD_INSTFILES,
+                    DEFAULT_LANG_ID,
+                    dlg.try_to_bytes()?,
+                )?;
             }
         }
     }
@@ -252,9 +261,9 @@ pub(crate) fn patch_stub_pe(
         (IDD_UNINST, used_dialogs.uninstconfirm, true),
         (IDD_INSTFILES, used_dialogs.instlog, true),
         (IDD_INST, used_dialogs.main, false),
-        (IDD_NATIVE_WELCOME as u16, used_dialogs.welcome, true),
-        (IDD_NATIVE_FINISH as u16, used_dialogs.finish, true),
-        (IDD_NATIVE_CUSTOM as u16, used_dialogs.native_custom, true),
+        (IDD_WELCOME, used_dialogs.welcome, true),
+        (IDD_FINISH, used_dialogs.finish, true),
+        (IDD_CUSTOM_HOST, used_dialogs.native_custom, true),
     ];
 
     for (dlg_id, is_used, can_remove_window_icon) in dialog_usage {
@@ -267,7 +276,12 @@ pub(crate) fn patch_stub_pe(
             {
                 let mut dlg = DialogTemplate::parse(&raw_dlg)?;
                 if dlg.remove_window_icon() {
-                    editor.update_resource(RT_DIALOG, dlg_id, DEFAULT_LANG_ID, dlg.to_bytes());
+                    editor.try_update_resource(
+                        RT_DIALOG,
+                        dlg_id,
+                        DEFAULT_LANG_ID,
+                        dlg.try_to_bytes()?,
+                    )?;
                 }
             }
         }
@@ -320,7 +334,7 @@ pub(crate) fn patch_stub_pe(
                 dlg.convert_to_rtl();
                 // Keep directory edit box LTR in RTL dialogs.
                 if dlg_id == IDD_DIR {
-                    if let Some(dir_ctrl) = dlg.get_item_mut(IDC_DIR) {
+                    if let Some(dir_ctrl) = dlg.get_item_mut(IDC_DIR as u16) {
                         if (dir_ctrl.style & ES_CENTER) == 0 {
                             dir_ctrl.style ^= ES_RIGHT;
                         }
@@ -334,7 +348,12 @@ pub(crate) fn patch_stub_pe(
                     "cloned language dialog resource ID {target_dlg_id} out of u16 range"
                 ))
             })?;
-            editor.update_resource(RT_DIALOG, target_u16, DEFAULT_LANG_ID, dlg.to_bytes());
+            editor.try_update_resource(
+                RT_DIALOG,
+                target_u16,
+                DEFAULT_LANG_ID,
+                dlg.try_to_bytes()?,
+            )?;
         }
     }
 
@@ -347,26 +366,26 @@ pub(crate) fn patch_stub_pe(
     }
 
     // 7. VersionInfo (`RT_VERSION`, ID `1`)
-    if let Some(ref vi_spec) = resources.version_info {
-        let builder = vi_spec.to_builder()?;
-        if builder.tables().is_empty() {
-            if vi_spec.product_version.is_some()
-                || vi_spec.file_version.is_some()
-                || vi_spec.fixed_info.is_some()
-            {
-                let blob = builder.export_fixed_only();
-                editor.update_resource(RT_VERSION, VS_VERSION_INFO_ID, DEFAULT_LANG_ID, blob);
+    if let Some(ref vi_plan) = resources.version_info {
+        if vi_plan.builder.tables().is_empty() {
+            if vi_plan.has_fixed_fields {
+                let blob = vi_plan.builder.export_fixed_only();
+                editor.try_update_resource(
+                    RT_VERSION,
+                    VS_VERSION_INFO_ID,
+                    DEFAULT_LANG_ID,
+                    blob,
+                )?;
             }
         } else {
-            builder.apply_to_pe(&mut editor);
+            vi_plan.builder.try_apply_to_pe(&mut editor)?;
         }
     }
 
     // 8. Manifest (`RT_MANIFEST`, ID `1`)
-    let mut manifest_spec = resources.manifest.clone();
-    manifest_spec.xp_style = config.xp_style || resources.manifest.xp_style;
-    let manifest_builder = manifest_spec.to_builder()?;
-    if !manifest_builder.apply_to_pe_default_lang(&mut editor) {
+    let mut manifest_builder = resources.manifest.clone();
+    manifest_builder.xp_style = config.xp_style || resources.manifest.xp_style;
+    if !manifest_builder.apply_to_pe_default_lang(&mut editor)? {
         editor.delete_resource(RT_MANIFEST, RT_MANIFEST_ID, ALL_LANG_ID);
     }
 
@@ -376,15 +395,10 @@ pub(crate) fn patch_stub_pe(
         Some(IconGroup::from_ico_bytes(&bytes)?)
     } else if mui2_preset.is_some() {
         Some(IconGroup::from_ico_bytes(RSIS_DEFAULT_INSTALL_ICO)?)
-    } else if editor
-        .resource_exists(RT_GROUP_ICON, IDI_ICON2, DEFAULT_LANG_ID)
-        .is_some()
+    } else if let Some(found_lang) =
+        editor.resource_exists(RT_GROUP_ICON, IDI_ICON2, ANY_LANG_ID)
     {
-        Some(IconEditor::load_from_pe(
-            &editor,
-            IDI_ICON2,
-            DEFAULT_LANG_ID,
-        )?)
+        Some(IconEditor::load_from_pe(&editor, IDI_ICON2, found_lang)?)
     } else {
         None
     };
@@ -420,12 +434,12 @@ pub(crate) fn patch_stub_pe(
         && (used_dialogs.welcome || used_dialogs.finish || used_dialogs.native_custom)
     {
         let dib = BitmapEditor::bmp_to_resource(MUI2_DEFAULT_WIZARD_BMP)?;
-        editor.update_resource(
+        editor.try_update_resource(
             ResourceId::Id(RT_BITMAP),
             ResourceId::Name("MUI_WELCOME".to_string()),
             DEFAULT_LANG_ID,
             dib,
-        );
+        )?;
     }
 
     // 10. General ResourcePatches (`PEAddResource`, `PERemoveResource`, custom `DialogTemplate`, MUI2 bitmaps)
@@ -470,7 +484,7 @@ pub(crate) fn patch_stub_pe(
                         CompileError::read_file_bytes("PE resource patch file", p)?
                     }
                 };
-                editor.update_resource(rt, rn, target_lang, bytes);
+                editor.try_update_resource(rt, rn, target_lang, bytes)?;
             }
             ResourcePatch::Remove {
                 res_type,
@@ -495,7 +509,12 @@ pub(crate) fn patch_stub_pe(
                 lang_id,
                 template,
             } => {
-                editor.update_resource(RT_DIALOG, *dlg_id, *lang_id, template.to_bytes());
+                editor.try_update_resource(
+                    RT_DIALOG,
+                    *dlg_id,
+                    *lang_id,
+                    template.try_to_bytes()?,
+                )?;
             }
         }
     }
@@ -514,7 +533,7 @@ pub(crate) fn patch_stub_pe(
             hardened_dc |= IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA;
         }
     }
-    if PeFile::parse(stub_bytes).is_ok_and(|pe| pe.has_safe_seh_handlers()) {
+    if editor.has_safe_seh_handlers() {
         hardened_dc &= !IMAGE_DLLCHARACTERISTICS_NO_SEH;
     }
     let dll_characteristics = Some(

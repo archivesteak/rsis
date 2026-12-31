@@ -9,9 +9,13 @@ use crate::spec::ast::{Expr, Stmt};
 use crate::spec::error::{SpecError, ValidationDiagnostic};
 use crate::spec::model::{
     CallbackAction, CompressionCodecSpec, EnvVarSpec, FileEntrySpec, FileGlobSpec, IniEntrySpec,
-    InstallerSpec, PageKindSpec, RegEntrySpec, ShortcutSpec, SpecCallbacks, SpecCustomControl,
-    SpecFunction, SpecLayoutNode, SpecPage, SpecSection, SupportedOsListSpec, TargetArchSpec,
-    UpgradeModeSpec, MAX_DICT_SIZE_MB, SPEC_SCHEMA_VERSION,
+    InstallerSpec, PageKindSpec, RegEntrySpec, RegValueKindSpec, ShortcutSpec, SpecCallbacks,
+    SpecCustomControl, SpecFunction, SpecInstallColors, SpecLayoutNode, SpecLicenseBg, SpecPage,
+    SpecSection, SupportedOsListSpec, TargetArchSpec, UpgradeModeSpec, MAX_DICT_SIZE_MB,
+    SPEC_SCHEMA_VERSION,
+};
+use rsis_core::vm::{
+    UiCanvasAction, UiControlAction, UiWizardButtonAction, UiWizardButtonId,
 };
 
 const MAX_FILE_BUF_SIZE_MB: u32 = 64;
@@ -94,7 +98,16 @@ impl InstallerSpec {
                         ));
                     }
                 }
-                CompressionCodecSpec::None => {}
+                CompressionCodecSpec::None => {
+                    if level != 0 {
+                        diags.push(ValidationDiagnostic::new(
+                            "compression.level",
+                            format!(
+                                "compression.level ({level}) is invalid when compression.codec is 'none'"
+                            ),
+                        ));
+                    }
+                }
             }
         }
 
@@ -169,6 +182,14 @@ impl InstallerSpec {
                     format!("duplicate language ID {}", lang.lang_id),
                 ));
             }
+            for key in lang.strings.keys() {
+                if key.starts_with('^') && nsi_rs::lang::BuiltinStringId::from_lang_string_name(key).is_none() {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("languages[{i}].strings.{key}"),
+                        format!("unknown built-in language string key '{key}'"),
+                    ));
+                }
+            }
         }
 
         // Install types checks
@@ -207,6 +228,7 @@ impl InstallerSpec {
         );
 
         // Pages checks
+        validate_ui_colors(&self.ui, &mut diags);
         validate_pages(&self.ui.pages, "ui.pages", &inst_fn_names, &mut diags);
 
         // Sections checks
@@ -312,6 +334,14 @@ impl InstallerSpec {
         }
 
         // Uninstaller checks
+        if self.auto_uninstall == Some(true)
+            && self.uninstall.as_ref().is_some_and(|u| !u.enabled)
+        {
+            diags.push(ValidationDiagnostic::new(
+                "uninstall.enabled",
+                "conflicting configuration: `autoUninstall = true` cannot be combined with `uninstall.enabled = false`",
+            ));
+        }
         if let Some(ref u) = self.uninstall {
             if u.enabled {
                 let fname = u.filename.trim();
@@ -477,6 +507,13 @@ fn validate_pages(
             diags,
         );
         validate_stmts(
+            &page.on_show,
+            &format!("{ppath}.onShow"),
+            false,
+            fn_names,
+            diags,
+        );
+        validate_stmts(
             &page.on_leave,
             &format!("{ppath}.onLeave"),
             false,
@@ -546,6 +583,54 @@ fn validate_control(
             ));
         }
     }
+    check_opt_rgb(ctrl.color, &format!("{cpath}.color"), diags);
+    check_opt_rgb(ctrl.bg_color, &format!("{cpath}.bgColor"), diags);
+    check_opt_rgb(ctrl.border_color, &format!("{cpath}.borderColor"), diags);
+    check_opt_rgb(ctrl.gradient_to, &format!("{cpath}.gradientTo"), diags);
+}
+
+fn check_rgb(rgb: u32, path: &str, diags: &mut Vec<ValidationDiagnostic>) {
+    if rgb > 0x00FF_FFFF {
+        diags.push(ValidationDiagnostic::new(
+            path,
+            format!("RGB color 0x{rgb:X} exceeds 24-bit maximum 0xFFFFFF"),
+        ));
+    }
+}
+
+fn check_opt_rgb(rgb: Option<u32>, path: &str, diags: &mut Vec<ValidationDiagnostic>) {
+    if let Some(v) = rgb {
+        check_rgb(v, path, diags);
+    }
+}
+
+fn validate_ui_colors(ui: &crate::spec::model::UiSpec, diags: &mut Vec<ValidationDiagnostic>) {
+    check_opt_rgb(ui.bg_color, "ui.bgColor", diags);
+    check_opt_rgb(ui.text_color, "ui.textColor", diags);
+    check_opt_rgb(ui.accent_color, "ui.accentColor", diags);
+    if let Some(bg) = ui.bg_gradient {
+        check_rgb(bg.top_rgb, "ui.bgGradient.topRgb", diags);
+        check_rgb(bg.bottom_rgb, "ui.bgGradient.bottomRgb", diags);
+        check_opt_rgb(bg.text_rgb, "ui.bgGradient.textRgb", diags);
+    }
+    if let Some(SpecInstallColors::Custom {
+        foreground_rgb,
+        background_rgb,
+    }) = ui.install_colors
+    {
+        check_rgb(foreground_rgb, "ui.installColors.foregroundRgb", diags);
+        check_rgb(background_rgb, "ui.installColors.backgroundRgb", diags);
+    }
+    if let Some(SpecLicenseBg::Rgb(rgb)) = ui.license_bg {
+        check_rgb(rgb, "ui.licenseBg", diags);
+    }
+}
+
+/// Maximum recursion depth for nested layouts, section trees, statements, and expressions.
+pub const MAX_SPEC_DEPTH: usize = 64;
+
+fn has_parent_traversal(path: &str) -> bool {
+    path.trim().split(['\\', '/']).any(|seg| seg == "..")
 }
 
 fn validate_layout_node(
@@ -555,6 +640,24 @@ fn validate_layout_node(
     seen_ctrls: &mut HashSet<String>,
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
+    validate_layout_node_depth(node, path, fn_names, seen_ctrls, diags, 0);
+}
+
+fn validate_layout_node_depth(
+    node: &SpecLayoutNode,
+    path: &str,
+    fn_names: &HashSet<String>,
+    seen_ctrls: &mut HashSet<String>,
+    diags: &mut Vec<ValidationDiagnostic>,
+    depth: usize,
+) {
+    if depth >= MAX_SPEC_DEPTH {
+        diags.push(ValidationDiagnostic::new(
+            path,
+            format!("layout nesting depth exceeds maximum ({MAX_SPEC_DEPTH})"),
+        ));
+        return;
+    }
     match node {
         SpecLayoutNode::Container(c) => {
             if let Some(ref id) = c.id {
@@ -570,13 +673,17 @@ fn validate_layout_node(
                     ));
                 }
             }
+            check_opt_rgb(c.bg_color, &format!("{path}.bgColor"), diags);
+            check_opt_rgb(c.border_color, &format!("{path}.borderColor"), diags);
+            check_opt_rgb(c.gradient_to, &format!("{path}.gradientTo"), diags);
             for (i, ch) in c.children.iter().enumerate() {
-                validate_layout_node(
+                validate_layout_node_depth(
                     ch,
                     &format!("{path}.children[{i}]"),
                     fn_names,
                     seen_ctrls,
                     diags,
+                    depth + 1,
                 );
             }
         }
@@ -597,6 +704,38 @@ fn validate_sections(
     seen_ids: &mut HashSet<String>,
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
+    validate_sections_depth(
+        sections,
+        prefix,
+        install_type_count,
+        codec,
+        is_uninstall,
+        fn_names,
+        seen_ids,
+        diags,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_sections_depth(
+    sections: &[SpecSection],
+    prefix: &str,
+    install_type_count: usize,
+    codec: CompressionCodecSpec,
+    is_uninstall: bool,
+    fn_names: &HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+    diags: &mut Vec<ValidationDiagnostic>,
+    depth: usize,
+) {
+    if depth >= MAX_SPEC_DEPTH {
+        diags.push(ValidationDiagnostic::new(
+            prefix,
+            format!("section nesting depth exceeds maximum ({MAX_SPEC_DEPTH})"),
+        ));
+        return;
+    }
     for (i, sec) in sections.iter().enumerate() {
         let spath = format!("{prefix}[{i}]");
         if let Some(ref id) = sec.id {
@@ -665,7 +804,7 @@ fn validate_sections(
         validate_stmts(&sec.steps, &format!("{spath}.steps"), false, fn_names, diags);
 
         if !sec.children.is_empty() {
-            validate_sections(
+            validate_sections_depth(
                 &sec.children,
                 &format!("{spath}.children"),
                 install_type_count,
@@ -674,6 +813,7 @@ fn validate_sections(
                 fn_names,
                 seen_ids,
                 diags,
+                depth + 1,
             );
         }
     }
@@ -687,22 +827,29 @@ fn validate_files(
 ) {
     for (i, f) in files.iter().enumerate() {
         let fpath = format!("{prefix}[{i}]");
-        if f.source.is_none() && f.inline_bytes.is_none() {
+        let payload_kinds = usize::from(f.source.is_some())
+            + usize::from(f.inline_bytes.is_some())
+            + usize::from(f.inline_text.is_some());
+        if payload_kinds == 0 {
             diags.push(ValidationDiagnostic::new(
                 fpath.clone(),
-                "file entry must specify either 'source' or 'inlineBytes'",
+                "file entry must specify one of 'source', 'inlineBytes', or 'inlineText'",
             ));
-        }
-        if f.source.is_some() && f.inline_bytes.is_some() {
+        } else if payload_kinds > 1 {
             diags.push(ValidationDiagnostic::new(
                 fpath.clone(),
-                "file entry cannot specify both 'source' and 'inlineBytes'",
+                "file entry cannot specify more than one of 'source', 'inlineBytes', and 'inlineText'",
             ));
         }
         if f.dest.trim().is_empty() {
             diags.push(ValidationDiagnostic::new(
                 format!("{fpath}.dest"),
                 "destination path must not be empty",
+            ));
+        } else if has_parent_traversal(&f.dest) {
+            diags.push(ValidationDiagnostic::new(
+                format!("{fpath}.dest"),
+                format!("destination path '{}' must not contain '..' traversal segments", f.dest),
             ));
         }
         if let Some(level) = f.compress_level {
@@ -732,6 +879,11 @@ fn validate_dirs(dirs: &[String], prefix: &str, diags: &mut Vec<ValidationDiagno
                 format!("{prefix}[{i}]"),
                 "directory path must not be empty",
             ));
+        } else if has_parent_traversal(d) {
+            diags.push(ValidationDiagnostic::new(
+                format!("{prefix}[{i}]"),
+                format!("directory path '{d}' must not contain '..' traversal segments"),
+            ));
         }
     }
 }
@@ -748,6 +900,39 @@ fn validate_registry(
                 "registry subkey must not be empty",
             ));
         }
+        if matches!(r.kind, RegValueKindSpec::Binary | RegValueKindSpec::None) {
+            let cleaned: String = r.value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            if cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+                diags.push(ValidationDiagnostic::new(
+                    format!("{prefix}[{i}].value"),
+                    format!(
+                        "invalid REG_BINARY/REG_NONE hex value '{}' (expected even number of hex digits)",
+                        r.value
+                    ),
+                ));
+            }
+        } else if matches!(r.kind, RegValueKindSpec::Dword | RegValueKindSpec::Qword) {
+            let trimmed = r.value.trim();
+            if !trimmed.contains('$') {
+                let parsed_ok = if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16).is_ok()
+                } else {
+                    trimmed.parse::<i64>().is_ok() || trimmed.parse::<u64>().is_ok()
+                };
+                if !parsed_ok {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{prefix}[{i}].value"),
+                        format!(
+                            "invalid {:?} integer value '{}' (expected decimal, '0x...' hex, or template string)",
+                            r.kind, r.value
+                        ),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -757,6 +942,11 @@ fn validate_ini(entries: &[IniEntrySpec], prefix: &str, diags: &mut Vec<Validati
             diags.push(ValidationDiagnostic::new(
                 format!("{prefix}[{i}].file"),
                 "INI file path must not be empty",
+            ));
+        } else if has_parent_traversal(&e.file) {
+            diags.push(ValidationDiagnostic::new(
+                format!("{prefix}[{i}].file"),
+                format!("INI file path '{}' must not contain '..' traversal segments", e.file),
             ));
         }
         if e.section.trim().is_empty() {
@@ -780,10 +970,23 @@ fn validate_env_vars(
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
     for (i, ev) in entries.iter().enumerate() {
+        let epath = format!("{prefix}[{i}]");
         if ev.name.trim().is_empty() {
             diags.push(ValidationDiagnostic::new(
-                format!("{prefix}[{i}].name"),
+                format!("{epath}.name"),
                 "environment variable name must not be empty",
+            ));
+        }
+        if ev.append_path && ev.prepend_path {
+            diags.push(ValidationDiagnostic::new(
+                epath.clone(),
+                "environment entry cannot set both `appendPath` and `prependPath`",
+            ));
+        }
+        if ev.name.trim().eq_ignore_ascii_case("PATH") && !ev.append_path && !ev.prepend_path {
+            diags.push(ValidationDiagnostic::new(
+                epath,
+                "setting `PATH` directly would overwrite the entire system/user PATH; set `appendPath = true` or `prependPath = true`",
             ));
         }
     }
@@ -802,6 +1005,14 @@ fn validate_globs(globs: &[FileGlobSpec], prefix: &str, diags: &mut Vec<Validati
             diags.push(ValidationDiagnostic::new(
                 format!("{gpath}.destDir"),
                 "glob destDir must not be empty",
+            ));
+        } else if has_parent_traversal(&g.dest_dir) {
+            diags.push(ValidationDiagnostic::new(
+                format!("{gpath}.destDir"),
+                format!(
+                    "glob destDir '{}' must not contain '..' traversal segments",
+                    g.dest_dir
+                ),
             ));
         }
         for (pi, pat) in g.include.iter().enumerate() {
@@ -837,6 +1048,14 @@ fn validate_shortcuts(
                 format!("{spath}.link"),
                 "shortcut link path must not be empty",
             ));
+        } else if has_parent_traversal(&sc.link) {
+            diags.push(ValidationDiagnostic::new(
+                format!("{spath}.link"),
+                format!(
+                    "shortcut link path '{}' must not contain '..' traversal segments",
+                    sc.link
+                ),
+            ));
         }
         if sc.target.trim().is_empty() {
             diags.push(ValidationDiagnostic::new(
@@ -863,6 +1082,24 @@ fn validate_stmts(
     fn_names: &HashSet<String>,
     diags: &mut Vec<ValidationDiagnostic>,
 ) {
+    validate_stmts_depth(stmts, prefix, in_loop, fn_names, diags, 0);
+}
+
+fn validate_stmts_depth(
+    stmts: &[Stmt],
+    prefix: &str,
+    in_loop: bool,
+    fn_names: &HashSet<String>,
+    diags: &mut Vec<ValidationDiagnostic>,
+    depth: usize,
+) {
+    if depth >= MAX_SPEC_DEPTH {
+        diags.push(ValidationDiagnostic::new(
+            prefix,
+            format!("statement nesting depth exceeds maximum ({MAX_SPEC_DEPTH})"),
+        ));
+        return;
+    }
     for (i, stmt) in stmts.iter().enumerate() {
         let spath = format!("{prefix}[{i}]");
         match stmt {
@@ -877,20 +1114,22 @@ fn validate_stmts(
                 then_body,
                 else_body,
             } => {
-                validate_expr(cond, &spath, fn_names, diags);
-                validate_stmts(
+                validate_expr_depth(cond, &spath, fn_names, diags, depth + 1);
+                validate_stmts_depth(
                     then_body,
                     &format!("{spath}.thenBody"),
                     in_loop,
                     fn_names,
                     diags,
+                    depth + 1,
                 );
-                validate_stmts(
+                validate_stmts_depth(
                     else_body,
                     &format!("{spath}.elseBody"),
                     in_loop,
                     fn_names,
                     diags,
+                    depth + 1,
                 );
             }
             Stmt::ForEach {
@@ -904,31 +1143,33 @@ fn validate_stmts(
                         "forEach itemVar must not be empty",
                     ));
                 }
-                validate_expr(iterable, &spath, fn_names, diags);
-                validate_stmts(body, &format!("{spath}.body"), true, fn_names, diags);
+                validate_expr_depth(iterable, &spath, fn_names, diags, depth + 1);
+                validate_stmts_depth(body, &format!("{spath}.body"), true, fn_names, diags, depth + 1);
             }
             Stmt::While { cond, body } => {
-                validate_expr(cond, &spath, fn_names, diags);
-                validate_stmts(body, &format!("{spath}.body"), true, fn_names, diags);
+                validate_expr_depth(cond, &spath, fn_names, diags, depth + 1);
+                validate_stmts_depth(body, &format!("{spath}.body"), true, fn_names, diags, depth + 1);
             }
             Stmt::Try {
                 try_body,
                 catch_body,
                 ..
             } => {
-                validate_stmts(
+                validate_stmts_depth(
                     try_body,
                     &format!("{spath}.tryBody"),
                     in_loop,
                     fn_names,
                     diags,
+                    depth + 1,
                 );
-                validate_stmts(
+                validate_stmts_depth(
                     catch_body,
                     &format!("{spath}.catchBody"),
                     in_loop,
                     fn_names,
                     diags,
+                    depth + 1,
                 );
             }
             Stmt::Let { name, value } | Stmt::Set { name, value } => {
@@ -938,11 +1179,13 @@ fn validate_stmts(
                         "variable name must not be empty",
                     ));
                 }
-                validate_expr(value, &spath, fn_names, diags);
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::Expr { expr } => validate_expr(expr, &spath, fn_names, diags),
-            Stmt::Throw { value } => validate_expr(value, &spath, fn_names, diags),
-            Stmt::Return { value: Some(v) } => validate_expr(v, &spath, fn_names, diags),
+            Stmt::Expr { expr } => validate_expr_depth(expr, &spath, fn_names, diags, depth + 1),
+            Stmt::Throw { value } => validate_expr_depth(value, &spath, fn_names, diags, depth + 1),
+            Stmt::Return { value: Some(v) } => {
+                validate_expr_depth(v, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::ExtractFile { source, dest, .. } => {
                 if source.trim().is_empty() {
                     diags.push(ValidationDiagnostic::new(
@@ -950,7 +1193,7 @@ fn validate_stmts(
                         "extractFile source must not be empty",
                     ));
                 }
-                validate_expr(dest, &spath, fn_names, diags);
+                validate_expr_depth(dest, &spath, fn_names, diags, depth + 1);
             }
             Stmt::UiRunAsync {
                 task_func,
@@ -971,18 +1214,48 @@ fn validate_stmts(
                     }
                 }
             }
-            Stmt::CreateShortcut { shortcut } if (shortcut.icon_index as u32) > CS_II_MAX => {
-                diags.push(ValidationDiagnostic::new(
-                    format!("{spath}.shortcut.iconIndex"),
-                    format!(
-                        "shortcut iconIndex {} exceeds maximum ({CS_II_MAX})",
-                        shortcut.icon_index
-                    ),
-                ));
+            Stmt::CreateShortcut {
+                shortcut,
+                link_expr,
+                target_expr,
+                parameters_expr,
+                icon_file_expr,
+                description_expr,
+            } => {
+                if link_expr.is_none() && has_parent_traversal(&shortcut.link) {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.shortcut.link"),
+                        format!(
+                            "shortcut link path '{}' must not contain '..' traversal segments",
+                            shortcut.link
+                        ),
+                    ));
+                }
+                if (shortcut.icon_index as u32) > CS_II_MAX {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.shortcut.iconIndex"),
+                        format!(
+                            "shortcut iconIndex {} exceeds maximum ({CS_II_MAX})",
+                            shortcut.icon_index
+                        ),
+                    ));
+                }
+                for e in [
+                    link_expr.as_ref(),
+                    target_expr.as_ref(),
+                    parameters_expr.as_ref(),
+                    icon_file_expr.as_ref(),
+                    description_expr.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    validate_expr_depth(e, &spath, fn_names, diags, depth + 1);
+                }
             }
             Stmt::Assert { cond, message } => {
-                validate_expr(cond, &spath, fn_names, diags);
-                validate_expr(message, &spath, fn_names, diags);
+                validate_expr_depth(cond, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(message, &spath, fn_names, diags, depth + 1);
             }
             Stmt::SetOutDir { path }
             | Stmt::CreateDir { path }
@@ -990,14 +1263,16 @@ fn validate_stmts(
             | Stmt::RmDir { path, .. }
             | Stmt::SetFileAttributes { path, .. }
             | Stmt::RegDll { path, .. }
-            | Stmt::WriteUninstaller { path } => validate_expr(path, &spath, fn_names, diags),
+            | Stmt::WriteUninstaller { path } => {
+                validate_expr_depth(path, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::Rename { source, dest, .. } | Stmt::CopyFiles { source, dest, .. } => {
-                validate_expr(source, &spath, fn_names, diags);
-                validate_expr(dest, &spath, fn_names, diags);
+                validate_expr_depth(source, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(dest, &spath, fn_names, diags, depth + 1);
             }
             Stmt::WriteTextFile { path, content } => {
-                validate_expr(path, &spath, fn_names, diags);
-                validate_expr(content, &spath, fn_names, diags);
+                validate_expr_depth(path, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(content, &spath, fn_names, diags, depth + 1);
             }
             Stmt::RegWrite {
                 subkey,
@@ -1005,86 +1280,141 @@ fn validate_stmts(
                 value,
                 ..
             } => {
-                validate_expr(subkey, &spath, fn_names, diags);
-                validate_expr(name, &spath, fn_names, diags);
-                validate_expr(value, &spath, fn_names, diags);
+                validate_expr_depth(subkey, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(name, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
             }
             Stmt::RegDeleteValue { subkey, name, .. } => {
-                validate_expr(subkey, &spath, fn_names, diags);
-                validate_expr(name, &spath, fn_names, diags);
+                validate_expr_depth(subkey, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(name, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::RegDeleteKey { subkey, .. } => validate_expr(subkey, &spath, fn_names, diags),
+            Stmt::RegDeleteKey { subkey, .. } => {
+                validate_expr_depth(subkey, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::IniWrite {
                 file,
                 section,
                 key,
                 value,
             } => {
-                validate_expr(file, &spath, fn_names, diags);
-                validate_expr(section, &spath, fn_names, diags);
-                validate_expr(key, &spath, fn_names, diags);
-                validate_expr(value, &spath, fn_names, diags);
+                validate_expr_depth(file, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(section, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(key, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
             }
             Stmt::IniDeleteKey { file, section, key } => {
-                validate_expr(file, &spath, fn_names, diags);
-                validate_expr(section, &spath, fn_names, diags);
-                validate_expr(key, &spath, fn_names, diags);
+                validate_expr_depth(file, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(section, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(key, &spath, fn_names, diags, depth + 1);
             }
             Stmt::IniDeleteSection { file, section } => {
-                validate_expr(file, &spath, fn_names, diags);
-                validate_expr(section, &spath, fn_names, diags);
+                validate_expr_depth(file, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(section, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::IniFlush { file } => validate_expr(file, &spath, fn_names, diags),
+            Stmt::IniFlush { file } => {
+                validate_expr_depth(file, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::EnvSet { name, value, .. } => {
-                validate_expr(name, &spath, fn_names, diags);
-                validate_expr(value, &spath, fn_names, diags);
+                validate_expr_depth(name, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::EnvDelete { name, .. } => validate_expr(name, &spath, fn_names, diags),
+            Stmt::EnvDelete { name, .. } => {
+                validate_expr_depth(name, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::EnvPathAdd { dir, .. } | Stmt::EnvPathRemove { dir, .. } => {
-                validate_expr(dir, &spath, fn_names, diags);
+                validate_expr_depth(dir, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::Exec { command, .. } => validate_expr(command, &spath, fn_names, diags),
+            Stmt::Exec { command, .. } => {
+                validate_expr_depth(command, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::ShellExec {
                 verb, file, params, ..
             } => {
-                validate_expr(verb, &spath, fn_names, diags);
-                validate_expr(file, &spath, fn_names, diags);
+                validate_expr_depth(verb, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(file, &spath, fn_names, diags, depth + 1);
                 if let Some(p) = params {
-                    validate_expr(p, &spath, fn_names, diags);
+                    validate_expr_depth(p, &spath, fn_names, diags, depth + 1);
                 }
             }
-            Stmt::ProcessKill { name } => validate_expr(name, &spath, fn_names, diags),
-            Stmt::Sleep { ms } => validate_expr(ms, &spath, fn_names, diags),
+            Stmt::ProcessKill { name } => {
+                validate_expr_depth(name, &spath, fn_names, diags, depth + 1)
+            }
+            Stmt::Sleep { ms } => validate_expr_depth(ms, &spath, fn_names, diags, depth + 1),
             Stmt::DetailPrint { text } | Stmt::SetBrandingText { text } => {
-                validate_expr(text, &spath, fn_names, diags);
+                validate_expr_depth(text, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::MessageBox { text, .. } => validate_expr(text, &spath, fn_names, diags),
+            Stmt::MessageBox { text, .. } => {
+                validate_expr_depth(text, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::UiSetControl { id, value } => {
-                validate_expr(id, &spath, fn_names, diags);
-                validate_expr(value, &spath, fn_names, diags);
+                validate_expr_depth(id, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::UiSetNextEnabled { enabled } => validate_expr(enabled, &spath, fn_names, diags),
+            Stmt::UiSetNextEnabled { enabled } => {
+                validate_expr_depth(enabled, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::UiSetHeader { title, subtitle } => {
-                validate_expr(title, &spath, fn_names, diags);
-                validate_expr(subtitle, &spath, fn_names, diags);
+                validate_expr_depth(title, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(subtitle, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::UiControlState { target, args, .. } | Stmt::UiCanvas { target, args, .. } => {
-                validate_expr(target, &spath, fn_names, diags);
+            Stmt::UiControlState {
+                target,
+                action,
+                args,
+                ..
+            } => {
+                if UiControlAction::from_u8(*action).is_none() {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.action"),
+                        format!("unknown uiControlState action code {action}"),
+                    ));
+                }
+                validate_expr_depth(target, &spath, fn_names, diags, depth + 1);
                 for a in args {
-                    validate_expr(a, &spath, fn_names, diags);
+                    validate_expr_depth(a, &spath, fn_names, diags, depth + 1);
                 }
             }
-            Stmt::UiWizardButton { value, .. } => validate_expr(value, &spath, fn_names, diags),
+            Stmt::UiCanvas { target, op, args } => {
+                if UiCanvasAction::from_u8(*op).is_none() {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.op"),
+                        format!("unknown uiCanvas op code {op}"),
+                    ));
+                }
+                validate_expr_depth(target, &spath, fn_names, diags, depth + 1);
+                for a in args {
+                    validate_expr_depth(a, &spath, fn_names, diags, depth + 1);
+                }
+            }
+            Stmt::UiWizardButton {
+                which,
+                action,
+                value,
+            } => {
+                if UiWizardButtonId::from_u8(*which).is_none() {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.which"),
+                        format!("unknown uiWizardButton id {which} (expected 0=next, 1=back, 2=cancel)"),
+                    ));
+                }
+                if UiWizardButtonAction::from_u8(*action).is_none() {
+                    diags.push(ValidationDiagnostic::new(
+                        format!("{spath}.action"),
+                        format!("unknown uiWizardButton action {action} (expected 0=enabled, 1=visible, 2=text)"),
+                    ));
+                }
+                validate_expr_depth(value, &spath, fn_names, diags, depth + 1);
+            }
             Stmt::UiSetTheme {
                 color_scheme,
                 backdrop,
                 corner,
                 accent_color,
             } => {
-                validate_expr(color_scheme, &spath, fn_names, diags);
-                validate_expr(backdrop, &spath, fn_names, diags);
-                validate_expr(corner, &spath, fn_names, diags);
-                validate_expr(accent_color, &spath, fn_names, diags);
+                validate_expr_depth(color_scheme, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(backdrop, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(corner, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(accent_color, &spath, fn_names, diags, depth + 1);
             }
             Stmt::UiSendMessage {
                 target,
@@ -1093,24 +1423,27 @@ fn validate_stmts(
                 l_param,
                 ..
             } => {
-                validate_expr(target, &spath, fn_names, diags);
-                validate_expr(msg, &spath, fn_names, diags);
-                validate_expr(w_param, &spath, fn_names, diags);
-                validate_expr(l_param, &spath, fn_names, diags);
+                validate_expr_depth(target, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(msg, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(w_param, &spath, fn_names, diags, depth + 1);
+                validate_expr_depth(l_param, &spath, fn_names, diags, depth + 1);
             }
-            Stmt::SetWindowTitle { title } => validate_expr(title, &spath, fn_names, diags),
+            Stmt::SetWindowTitle { title } => {
+                validate_expr_depth(title, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::NsDialog { args, .. }
             | Stmt::StartMenu { args, .. }
             | Stmt::LangDialog { args, .. } => {
                 for a in args {
-                    validate_expr(a, &spath, fn_names, diags);
+                    validate_expr_depth(a, &spath, fn_names, diags, depth + 1);
                 }
             }
-            Stmt::Abort { message: Some(m) } => validate_expr(m, &spath, fn_names, diags),
+            Stmt::Abort { message: Some(m) } => {
+                validate_expr_depth(m, &spath, fn_names, diags, depth + 1)
+            }
             Stmt::Return { value: None }
             | Stmt::Break
             | Stmt::Continue
-            | Stmt::CreateShortcut { .. }
             | Stmt::UserInfo { .. }
             | Stmt::Abort { message: None }
             | Stmt::Quit
@@ -1119,12 +1452,20 @@ fn validate_stmts(
     }
 }
 
-fn validate_expr(
+fn validate_expr_depth(
     expr: &Expr,
     path: &str,
     fn_names: &HashSet<String>,
     diags: &mut Vec<ValidationDiagnostic>,
+    depth: usize,
 ) {
+    if depth >= MAX_SPEC_DEPTH {
+        diags.push(ValidationDiagnostic::new(
+            path,
+            format!("expression nesting depth exceeds maximum ({MAX_SPEC_DEPTH})"),
+        ));
+        return;
+    }
     match expr {
         Expr::Call { func, args } => {
             if !fn_names.contains(&func.to_ascii_lowercase()) {
@@ -1134,7 +1475,7 @@ fn validate_expr(
                 ));
             }
             for a in args {
-                validate_expr(a, path, fn_names, diags);
+                validate_expr_depth(a, path, fn_names, diags, depth + 1);
             }
         }
         Expr::VerifySignature {
@@ -1142,43 +1483,53 @@ fn validate_expr(
             match_self,
             spki_sha256,
             thumbprints,
+            spki_sha256_list,
+            thumbprints_list,
             ..
         } => {
-            let modes = usize::from(*match_self)
-                + usize::from(!spki_sha256.is_empty())
-                + usize::from(!thumbprints.is_empty());
+            let has_spki = !spki_sha256.is_empty() || spki_sha256_list.is_some();
+            let has_thumb = !thumbprints.is_empty() || thumbprints_list.is_some();
+            let modes = usize::from(*match_self) + usize::from(has_spki) + usize::from(has_thumb);
             if modes > 1 {
                 diags.push(ValidationDiagnostic::new(
                     path,
                     "verifySignature options matchSelf, spkiSha256, and thumbprints are mutually exclusive",
                 ));
             }
-            validate_expr(sig_path, path, fn_names, diags);
+            validate_expr_depth(sig_path, path, fn_names, diags, depth + 1);
             for k in spki_sha256 {
-                validate_expr(k, path, fn_names, diags);
+                validate_expr_depth(k, path, fn_names, diags, depth + 1);
             }
             for k in thumbprints {
-                validate_expr(k, path, fn_names, diags);
+                validate_expr_depth(k, path, fn_names, diags, depth + 1);
+            }
+            if let Some(list) = spki_sha256_list {
+                validate_expr_depth(list, path, fn_names, diags, depth + 1);
+            }
+            if let Some(list) = thumbprints_list {
+                validate_expr_depth(list, path, fn_names, diags, depth + 1);
             }
         }
         Expr::List { items } | Expr::StrOp { args: items, .. } | Expr::ListOp { args: items, .. } => {
             for a in items {
-                validate_expr(a, path, fn_names, diags);
+                validate_expr_depth(a, path, fn_names, diags, depth + 1);
             }
         }
         Expr::Map { entries } => {
             for v in entries.values() {
-                validate_expr(v, path, fn_names, diags);
+                validate_expr_depth(v, path, fn_names, diags, depth + 1);
             }
         }
-        Expr::Unary { expr: inner, .. } => validate_expr(inner, path, fn_names, diags),
+        Expr::Unary { expr: inner, .. } => {
+            validate_expr_depth(inner, path, fn_names, diags, depth + 1);
+        }
         Expr::Binary { lhs, rhs, .. } => {
-            validate_expr(lhs, path, fn_names, diags);
-            validate_expr(rhs, path, fn_names, diags);
+            validate_expr_depth(lhs, path, fn_names, diags, depth + 1);
+            validate_expr_depth(rhs, path, fn_names, diags, depth + 1);
         }
         Expr::Index { target, index } => {
-            validate_expr(target, path, fn_names, diags);
-            validate_expr(index, path, fn_names, diags);
+            validate_expr_depth(target, path, fn_names, diags, depth + 1);
+            validate_expr_depth(index, path, fn_names, diags, depth + 1);
         }
         Expr::FileExists { path: p }
         | Expr::DirExists { path: p }
@@ -1188,25 +1539,37 @@ fn validate_expr(
         | Expr::ReadDir { path: p }
         | Expr::GetSignerPublicKeyHash { path: p }
         | Expr::GetSignerThumbprint { path: p }
-        | Expr::GetInstallerIdentity { path: p } => validate_expr(p, path, fn_names, diags),
-        Expr::GetEnv { name } | Expr::ProcessRunning { name } => {
-            validate_expr(name, path, fn_names, diags);
+        | Expr::GetInstallerIdentity { path: p } => {
+            validate_expr_depth(p, path, fn_names, diags, depth + 1);
         }
-        Expr::ExpandEnv { input } => validate_expr(input, path, fn_names, diags),
+        Expr::GetEnv { name } | Expr::ProcessRunning { name } => {
+            validate_expr_depth(name, path, fn_names, diags, depth + 1);
+        }
+        Expr::ExpandEnv { input } => validate_expr_depth(input, path, fn_names, diags, depth + 1),
         Expr::RegRead { subkey, name, .. } => {
-            validate_expr(subkey, path, fn_names, diags);
-            validate_expr(name, path, fn_names, diags);
+            validate_expr_depth(subkey, path, fn_names, diags, depth + 1);
+            validate_expr_depth(name, path, fn_names, diags, depth + 1);
         }
         Expr::IniRead { file, section, key } => {
-            validate_expr(file, path, fn_names, diags);
-            validate_expr(section, path, fn_names, diags);
-            validate_expr(key, path, fn_names, diags);
+            validate_expr_depth(file, path, fn_names, diags, depth + 1);
+            validate_expr_depth(section, path, fn_names, diags, depth + 1);
+            validate_expr_depth(key, path, fn_names, diags, depth + 1);
         }
-        Expr::UiGetControl { id } => validate_expr(id, path, fn_names, diags),
-        Expr::UiControlState { target, args, .. } => {
-            validate_expr(target, path, fn_names, diags);
+        Expr::UiGetControl { id } => validate_expr_depth(id, path, fn_names, diags, depth + 1),
+        Expr::UiControlState {
+            target,
+            action,
+            args,
+        } => {
+            if UiControlAction::from_u8(*action).is_none() {
+                diags.push(ValidationDiagnostic::new(
+                    path,
+                    format!("unknown uiControlState action code {action}"),
+                ));
+            }
+            validate_expr_depth(target, path, fn_names, diags, depth + 1);
             for a in args {
-                validate_expr(a, path, fn_names, diags);
+                validate_expr_depth(a, path, fn_names, diags, depth + 1);
             }
         }
         Expr::UiSendMessage {
@@ -1215,10 +1578,10 @@ fn validate_expr(
             w_param,
             l_param,
         } => {
-            validate_expr(target, path, fn_names, diags);
-            validate_expr(msg, path, fn_names, diags);
-            validate_expr(w_param, path, fn_names, diags);
-            validate_expr(l_param, path, fn_names, diags);
+            validate_expr_depth(target, path, fn_names, diags, depth + 1);
+            validate_expr_depth(msg, path, fn_names, diags, depth + 1);
+            validate_expr_depth(w_param, path, fn_names, diags, depth + 1);
+            validate_expr_depth(l_param, path, fn_names, diags, depth + 1);
         }
         Expr::Null
         | Expr::Bool { .. }

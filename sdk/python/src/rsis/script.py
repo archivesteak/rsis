@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, Sequence, Union, overload
 
 from .enums import (
+    ACCENT_SYSTEM,
     ACCENT_UNCHANGED,
     Backdrop,
     COLOR_DEFAULT,
@@ -63,6 +64,37 @@ def _fold_ascii(name: str) -> str:
     return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in name)
 
 
+_STMT_BODY_KEYS = frozenset(
+    (
+        "then_body",
+        "thenBody",
+        "else_body",
+        "elseBody",
+        "body",
+        "try_body",
+        "tryBody",
+        "catch_body",
+        "catchBody",
+    )
+)
+
+
+def _rewrite_func_refs_in_expr(node: Any, rename_map: Mapping[str, str]) -> Any:
+    if isinstance(node, list):
+        return [_rewrite_func_refs_in_expr(item, rename_map) for item in node]
+    if isinstance(node, dict):
+        cloned = {
+            k: _rewrite_func_refs_in_expr(v, rename_map)
+            for k, v in node.items()
+        }
+        if cloned.get("type") == "call":
+            func_name = cloned.get("func")
+            if isinstance(func_name, str) and func_name in rename_map:
+                cloned["func"] = rename_map[func_name]
+        return cloned
+    return node
+
+
 def _rewrite_func_refs_in_stmts(stmts: Any, rename_map: Mapping[str, str]) -> Any:
     if not rename_map or not isinstance(stmts, list):
         return stmts
@@ -71,7 +103,12 @@ def _rewrite_func_refs_in_stmts(stmts: Any, rename_map: Mapping[str, str]) -> An
         if not isinstance(stmt, dict):
             out.append(stmt)
             continue
-        cloned = dict(stmt)
+        cloned: dict[str, Any] = {}
+        for k, v in stmt.items():
+            if k in _STMT_BODY_KEYS:
+                cloned[k] = _rewrite_func_refs_in_stmts(v, rename_map)
+            else:
+                cloned[k] = _rewrite_func_refs_in_expr(v, rename_map)
         st = cloned.get("type")
         if st == "uiRunAsync":
             for k in ("task_func", "taskFunc", "on_done_func", "onDoneFunc"):
@@ -92,9 +129,6 @@ def _rewrite_func_refs_in_stmts(stmts: Any, rename_map: Mapping[str, str]) -> An
                     if isinstance(arg, dict) and arg.get("type") == "str" and arg.get("value") in rename_map:
                         new_args[0] = {**arg, "value": rename_map[arg["value"]]}
                 cloned["args"] = new_args
-        for body_key in ("then_body", "thenBody", "else_body", "elseBody", "body", "try_body", "tryBody", "catch_body", "catchBody"):
-            if body_key in cloned:
-                cloned[body_key] = _rewrite_func_refs_in_stmts(cloned[body_key], rename_map)
         out.append(cloned)
     return out
 
@@ -524,7 +558,7 @@ class _UiNamespace:
             "args": [_expr_dict(a) for a in args],
         }
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
     # All 16 UiControlState actions (0..=15)
@@ -660,16 +694,25 @@ class _UiNamespace:
         color_scheme: ColorScheme | str | ExprLike = "",
         backdrop: Backdrop | str | ExprLike = "",
         corner: CornerPreference | str | ExprLike = "",
-        accent_color: ExprLike = ACCENT_UNCHANGED,
+        accent_color: ExprLike | None = ACCENT_UNCHANGED,
+        reset_accent: bool = False,
     ) -> ScriptBuilder:
         """Apply live window theme updates (`-2` keeps accent unchanged, `-1` resets to system)."""
+        if reset_accent:
+            if accent_color not in (None, ACCENT_UNCHANGED, ACCENT_SYSTEM):
+                raise ValueError("Cannot pass both reset_accent=True and an explicit accent_color")
+            resolved_accent: ExprLike = ACCENT_SYSTEM
+        elif accent_color is None:
+            resolved_accent = ACCENT_UNCHANGED
+        else:
+            resolved_accent = accent_color
         return self._s._emit(
             {
                 "type": "uiSetTheme",
-                "color_scheme": _expr_dict(_enum_val(color_scheme)),
+                "colorScheme": _expr_dict(_enum_val(color_scheme)),
                 "backdrop": _expr_dict(_enum_val(backdrop)),
                 "corner": _expr_dict(_enum_val(corner)),
-                "accent_color": _expr_dict(accent_color),
+                "accentColor": _expr_dict(resolved_accent),
             }
         )
 
@@ -686,11 +729,11 @@ class _UiNamespace:
             "type": "uiSendMessage",
             "target": _expr_dict(target),
             "msg": _expr_dict(msg),
-            "w_param": _expr_dict(w_param),
-            "l_param": _expr_dict(l_param),
+            "wParam": _expr_dict(w_param),
+            "lParam": _expr_dict(l_param),
         }
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
     def run_background(
@@ -700,9 +743,9 @@ class _UiNamespace:
     ) -> ScriptBuilder:
         """Schedule a background task function with an optional completion callback."""
         task_name = self._s._registry.register_callback("async_task", task)
-        stmt: dict[str, Any] = {"type": "uiRunAsync", "task_func": task_name}
+        stmt: dict[str, Any] = {"type": "uiRunAsync", "taskFunc": task_name}
         if on_done is not None:
-            stmt["on_done_func"] = self._s._registry.register_callback("async_done", on_done)
+            stmt["onDoneFunc"] = self._s._registry.register_callback("async_done", on_done)
         return self._s._emit(stmt)
 
     def detail_print(self, text: ExprLike) -> ScriptBuilder:
@@ -758,13 +801,13 @@ class _FsNamespace:
                 "dest": _path_expr_dict(dest),
                 "overwrite": _enum_val(overwrite),
                 "reserve": bool(reserve),
-                "no_compress": bool(no_compress),
+                "noCompress": bool(no_compress),
             }
         )
 
     def delete_file(self, path: PathExprLike, *, reboot_ok: bool = False) -> ScriptBuilder:
         return self._s._emit(
-            {"type": "deleteFile", "path": _path_expr_dict(path), "reboot_ok": bool(reboot_ok)}
+            {"type": "deleteFile", "path": _path_expr_dict(path), "rebootOk": bool(reboot_ok)}
         )
 
     def rm_dir(
@@ -779,7 +822,7 @@ class _FsNamespace:
                 "type": "rmDir",
                 "path": _path_expr_dict(path),
                 "recursive": bool(recursive),
-                "reboot_ok": bool(reboot_ok),
+                "rebootOk": bool(reboot_ok),
             }
         )
 
@@ -795,7 +838,7 @@ class _FsNamespace:
                 "type": "rename",
                 "source": _path_expr_dict(source),
                 "dest": _path_expr_dict(dest),
-                "reboot_ok": bool(reboot_ok),
+                "rebootOk": bool(reboot_ok),
             }
         )
 
@@ -813,7 +856,7 @@ class _FsNamespace:
                 "source": _path_expr_dict(source),
                 "dest": _path_expr_dict(dest),
                 "silent": bool(silent),
-                "files_only": bool(files_only),
+                "filesOnly": bool(files_only),
             }
         )
 
@@ -888,6 +931,42 @@ class _RegNamespace:
             }
         )
 
+    def write_str(
+        self,
+        root: RegRoot | str,
+        subkey: ExprLike,
+        name: ExprLike,
+        value: ExprLike,
+    ) -> ScriptBuilder:
+        return self.write(root, subkey, name, value, kind=RegValueKind.SZ)
+
+    def write_expand_str(
+        self,
+        root: RegRoot | str,
+        subkey: ExprLike,
+        name: ExprLike,
+        value: ExprLike,
+    ) -> ScriptBuilder:
+        return self.write(root, subkey, name, value, kind=RegValueKind.EXPAND_SZ)
+
+    def write_dword(
+        self,
+        root: RegRoot | str,
+        subkey: ExprLike,
+        name: ExprLike,
+        value: ExprLike,
+    ) -> ScriptBuilder:
+        return self.write(root, subkey, name, value, kind=RegValueKind.DWORD)
+
+    def write_qword(
+        self,
+        root: RegRoot | str,
+        subkey: ExprLike,
+        name: ExprLike,
+        value: ExprLike,
+    ) -> ScriptBuilder:
+        return self.write(root, subkey, name, value, kind=RegValueKind.QWORD)
+
     def delete_value(self, root: RegRoot | str, subkey: ExprLike, name: ExprLike) -> ScriptBuilder:
         return self._s._emit(
             {
@@ -910,7 +989,7 @@ class _RegNamespace:
                 "type": "regDeleteKey",
                 "root": _enum_val(root),
                 "subkey": _expr_dict(subkey),
-                "only_if_empty": bool(only_if_empty),
+                "onlyIfEmpty": bool(only_if_empty),
             }
         )
 
@@ -1026,7 +1105,7 @@ class _ProcessNamespace:
     def shell_exec(
         self,
         verb: ExprLike,
-        file: ExprLike,
+        file: PathExprLike,
         *,
         params: ExprLike | None = None,
         show_cmd: ShowWindowCmd | str = ShowWindowCmd.SHOW_NORMAL,
@@ -1048,11 +1127,11 @@ class _NsDialogsNamespace:
     ) -> ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "nsDialog",
-            "dialog_op": _enum_val(dialog_op),
+            "dialogOp": _enum_val(dialog_op),
             "args": [_expr_dict(a) for a in args],
         }
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
     def create(self, *args: ExprLike, result_var: str | None = None) -> ScriptBuilder:
@@ -1116,11 +1195,11 @@ class _StartMenuNamespace:
     ) -> ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "startMenu",
-            "menu_op": _enum_val(menu_op),
+            "menuOp": _enum_val(menu_op),
             "args": [_expr_dict(a) for a in args],
         }
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
     def init(self, *args: ExprLike, result_var: str | None = None) -> ScriptBuilder:
@@ -1137,7 +1216,7 @@ class _LangDllNamespace:
     def dialog(self, *args: ExprLike, result_var: str | None = None) -> ScriptBuilder:
         stmt: dict[str, Any] = {"type": "langDialog", "args": [_expr_dict(a) for a in args]}
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
 
@@ -1151,9 +1230,9 @@ class _UserInfoNamespace:
         *,
         result_var: str | None = None,
     ) -> ScriptBuilder:
-        stmt: dict[str, Any] = {"type": "userInfo", "info_op": _enum_val(info_op)}
+        stmt: dict[str, Any] = {"type": "userInfo", "infoOp": _enum_val(info_op)}
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._s._emit(stmt)
 
     def get_account_type(self, *, result_var: str | None = None) -> ScriptBuilder:
@@ -1255,75 +1334,127 @@ class ScriptBuilder:
     # ------------------------------------------------------------------
     # Control flow (context manager + optional callback form)
     # ------------------------------------------------------------------
+    @overload
+    def if_(
+        self,
+        cond: ExprLike,
+        then_body: None = None,
+        else_body: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def if_(
+        self,
+        cond: ExprLike,
+        then_body: Callable[[ScriptBuilder], Any],
+        else_body: Callable[[ScriptBuilder], Any] | None = None,
+    ) -> ScriptBuilder: ...
+
     def if_(
         self,
         cond: ExprLike,
         then_body: Callable[[ScriptBuilder], Any] | None = None,
         else_body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "if",
             "cond": _expr_dict(cond),
-            "then_body": [],
-            "else_body": [],
+            "thenBody": [],
+            "elseBody": [],
         }
         self._emit(stmt, clear_chain=True)
         self._last_if_stack[-1] = stmt
         if then_body is not None:
-            with _BlockContext(self, stmt["then_body"]) as b:
+            with _BlockContext(self, stmt["thenBody"]) as b:
                 then_body(b)
             if else_body is not None:
-                with _BlockContext(self, stmt["else_body"]) as b:
+                with _BlockContext(self, stmt["elseBody"]) as b:
                     else_body(b)
                 self._last_if_stack[-1] = None
             return self
-        return _BlockContext(self, stmt["then_body"])
+        return _BlockContext(self, stmt["thenBody"])
+
+    @overload
+    def elif_(
+        self,
+        cond: ExprLike,
+        then_body: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def elif_(
+        self,
+        cond: ExprLike,
+        then_body: Callable[[ScriptBuilder], Any],
+    ) -> ScriptBuilder: ...
 
     def elif_(
         self,
         cond: ExprLike,
         then_body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         prev = self._last_if_stack[-1]
         if prev is None:
             raise RuntimeError("elif_() must immediately follow an if_() or elif_() block")
         nested: dict[str, Any] = {
             "type": "if",
             "cond": _expr_dict(cond),
-            "then_body": [],
-            "else_body": [],
+            "thenBody": [],
+            "elseBody": [],
         }
-        prev["else_body"].append(nested)
+        prev["elseBody"].append(nested)
         self._last_if_stack[-1] = nested
         if then_body is not None:
-            with _BlockContext(self, nested["then_body"]) as b:
+            with _BlockContext(self, nested["thenBody"]) as b:
                 then_body(b)
             return self
-        return _BlockContext(self, nested["then_body"])
+        return _BlockContext(self, nested["thenBody"])
+
+    @overload
+    def else_(self, body: None = None) -> _BlockContext: ...
+
+    @overload
+    def else_(self, body: Callable[[ScriptBuilder], Any]) -> ScriptBuilder: ...
 
     def else_(
         self,
         body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         prev = self._last_if_stack[-1]
         if prev is None:
             raise RuntimeError("else_() must immediately follow an if_() or elif_() block")
         self._last_if_stack[-1] = None
         if body is not None:
-            with _BlockContext(self, prev["else_body"]) as b:
+            with _BlockContext(self, prev["elseBody"]) as b:
                 body(b)
             return self
-        return _BlockContext(self, prev["else_body"])
+        return _BlockContext(self, prev["elseBody"])
+
+    @overload
+    def for_each(
+        self,
+        item_var: str,
+        iterable: ExprLike,
+        body: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def for_each(
+        self,
+        item_var: str,
+        iterable: ExprLike,
+        body: Callable[[ScriptBuilder], Any],
+    ) -> ScriptBuilder: ...
 
     def for_each(
         self,
         item_var: str,
         iterable: ExprLike,
         body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "forEach",
-            "item_var": item_var,
+            "itemVar": item_var,
             "iterable": _expr_dict(iterable),
             "body": [],
         }
@@ -1334,11 +1465,25 @@ class ScriptBuilder:
             return self
         return _BlockContext(self, stmt["body"])
 
+    @overload
+    def while_(
+        self,
+        cond: ExprLike,
+        body: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def while_(
+        self,
+        cond: ExprLike,
+        body: Callable[[ScriptBuilder], Any],
+    ) -> ScriptBuilder: ...
+
     def while_(
         self,
         cond: ExprLike,
         body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "while",
             "cond": _expr_dict(cond),
@@ -1351,49 +1496,83 @@ class ScriptBuilder:
             return self
         return _BlockContext(self, stmt["body"])
 
+    @overload
+    def try_(
+        self,
+        catch_var: str | None = None,
+        *,
+        body: None = None,
+        catch: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def try_(
+        self,
+        catch_var: str | None = None,
+        *,
+        body: Callable[[ScriptBuilder], Any],
+        catch: Callable[[ScriptBuilder], Any] | None = None,
+    ) -> ScriptBuilder: ...
+
     def try_(
         self,
         catch_var: str | None = None,
         *,
         body: Callable[[ScriptBuilder], Any] | None = None,
         catch: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "try",
-            "try_body": [],
-            "catch_body": [],
+            "tryBody": [],
+            "catchBody": [],
         }
         if catch_var is not None:
-            stmt["catch_var"] = catch_var
+            stmt["catchVar"] = catch_var
         self._emit(stmt, clear_chain=True)
         self._last_try_stack[-1] = stmt
         if body is not None:
-            with _BlockContext(self, stmt["try_body"]) as b:
+            with _BlockContext(self, stmt["tryBody"]) as b:
                 body(b)
             if catch is not None:
-                with _BlockContext(self, stmt["catch_body"]) as b:
+                with _BlockContext(self, stmt["catchBody"]) as b:
                     catch(b)
                 self._last_try_stack[-1] = None
             return self
-        return _BlockContext(self, stmt["try_body"])
+        return _BlockContext(self, stmt["tryBody"])
+
+    @overload
+    def catch(
+        self,
+        catch_var: str | None = None,
+        *,
+        body: None = None,
+    ) -> _BlockContext: ...
+
+    @overload
+    def catch(
+        self,
+        catch_var: str | None = None,
+        *,
+        body: Callable[[ScriptBuilder], Any],
+    ) -> ScriptBuilder: ...
 
     def catch(
         self,
         catch_var: str | None = None,
         *,
         body: Callable[[ScriptBuilder], Any] | None = None,
-    ) -> Any:
+    ) -> _BlockContext | ScriptBuilder:
         prev = self._last_try_stack[-1]
         if prev is None:
             raise RuntimeError("catch() must immediately follow a try_() block")
         if catch_var is not None:
-            prev["catch_var"] = catch_var
+            prev["catchVar"] = catch_var
         self._last_try_stack[-1] = None
         if body is not None:
-            with _BlockContext(self, prev["catch_body"]) as b:
+            with _BlockContext(self, prev["catchBody"]) as b:
                 body(b)
             return self
-        return _BlockContext(self, prev["catch_body"])
+        return _BlockContext(self, prev["catchBody"])
 
     def ret(self, value: ExprLike | None = None) -> ScriptBuilder:
         stmt: dict[str, Any] = {"type": "return"}
@@ -1445,13 +1624,13 @@ class ScriptBuilder:
             "wait": bool(wait),
         }
         if exit_code_var is not None:
-            stmt["exit_code_var"] = exit_code_var
+            stmt["exitCodeVar"] = exit_code_var
         return self._emit(stmt)
 
     def shell_exec(
         self,
         verb: ExprLike,
-        file: ExprLike,
+        file: PathExprLike,
         *,
         params: ExprLike | None = None,
         show_cmd: ShowWindowCmd | str = ShowWindowCmd.SHOW_NORMAL,
@@ -1460,8 +1639,8 @@ class ScriptBuilder:
         stmt: dict[str, Any] = {
             "type": "shellExec",
             "verb": _expr_dict(verb),
-            "file": _expr_dict(file),
-            "show_cmd": _enum_val(show_cmd),
+            "file": _path_expr_dict(file),
+            "showCmd": _enum_val(show_cmd),
             "wait": bool(wait),
         }
         if params is not None:
@@ -1496,9 +1675,9 @@ class ScriptBuilder:
             "text": _expr_dict(text),
         }
         if silent_default is not None:
-            stmt["silent_default"] = int(silent_default)
+            stmt["silentDefault"] = int(silent_default)
         if result_var is not None:
-            stmt["result_var"] = result_var
+            stmt["resultVar"] = result_var
         return self._emit(stmt)
 
 

@@ -33,20 +33,6 @@ pub fn checked_align_up_usize(value: usize, alignment: usize) -> Option<usize> {
     }
 }
 
-/// Align `value` upward to the next multiple of `alignment`.
-/// Returns `value` unchanged if `alignment <= 1`.
-#[inline]
-pub fn align_up_u32(value: u32, alignment: u32) -> u32 {
-    checked_align_up_u32(value, alignment).unwrap_or(u32::MAX)
-}
-
-/// Align `value` upward to the next multiple of `alignment`.
-/// Returns `value` unchanged if `alignment <= 1`.
-#[inline]
-pub fn align_up_usize(value: usize, alignment: usize) -> usize {
-    checked_align_up_usize(value, alignment).unwrap_or(usize::MAX)
-}
-
 /// Safe little-endian reader over a byte slice.
 #[derive(Debug, Clone)]
 pub struct BinaryReader<'a> {
@@ -329,9 +315,13 @@ impl BinaryWriter {
 
     #[inline]
     pub fn align_to(&mut self, alignment: usize) {
-        let aligned = align_up_usize(self.buf.len(), alignment);
-        if aligned > self.buf.len() {
-            self.buf.resize(aligned, 0);
+        if alignment <= 1 {
+            return;
+        }
+        let rem = self.buf.len() % alignment;
+        if rem != 0 {
+            let pad = alignment - rem;
+            self.buf.resize(self.buf.len() + pad, 0);
         }
     }
 

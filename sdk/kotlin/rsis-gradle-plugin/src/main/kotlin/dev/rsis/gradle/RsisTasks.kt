@@ -8,9 +8,12 @@ import dev.rsis.sdk.TargetArch
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
@@ -20,10 +23,22 @@ import org.gradle.api.tasks.TaskAction
 import java.nio.file.Files
 import java.nio.file.Paths
 
+internal fun parseTargetArchWire(raw: String): TargetArch =
+    TargetArch.entries.firstOrNull { it.wireValue.equals(raw.trim(), ignoreCase = true) }
+        ?: throw GradleException(
+            "Invalid RSIS target architecture '$raw'. Expected one of: ${TargetArch.entries.joinToString { it.wireValue }}."
+        )
+
+internal fun parseCompressorWire(raw: String): CompressionCodec =
+    CompressionCodec.entries.firstOrNull { it.wireValue.equals(raw.trim(), ignoreCase = true) }
+        ?: throw GradleException(
+            "Invalid RSIS compressor '$raw'. Expected one of: ${CompressionCodec.entries.joinToString { it.wireValue }}."
+        )
+
 internal fun buildOptionsFromProps(
-    rsisPath: Property<String>,
-    stubDir: Property<String>,
-    stub: Property<String>,
+    rsisPath: RegularFileProperty,
+    stubDir: DirectoryProperty,
+    stub: RegularFileProperty,
     baseDir: Property<String>,
     arch: Property<String>,
     compressor: Property<String>,
@@ -34,13 +49,13 @@ internal fun buildOptionsFromProps(
     warningsAsErrors: Property<Boolean>,
     outFile: RegularFileProperty? = null
 ): RsisBuildOptions = RsisBuildOptions(
-    rsisPath = rsisPath.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
+    rsisPath = rsisPath.orNull?.asFile?.toPath(),
     out = outFile?.orNull?.asFile?.toPath(),
     baseDir = baseDir.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
-    stubDir = stubDir.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
-    stub = stub.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
-    arch = arch.orNull?.takeIf { it.isNotBlank() }?.let { wire -> TargetArch.entries.firstOrNull { it.wireValue == wire } },
-    compressor = compressor.orNull?.takeIf { it.isNotBlank() }?.let { wire -> CompressionCodec.entries.firstOrNull { it.wireValue == wire } },
+    stubDir = stubDir.orNull?.asFile?.toPath(),
+    stub = stub.orNull?.asFile?.toPath(),
+    arch = arch.orNull?.takeIf { it.isNotBlank() }?.let(::parseTargetArchWire),
+    compressor = compressor.orNull?.takeIf { it.isNotBlank() }?.let(::parseCompressorWire),
     solid = solid.orNull,
     level = level.orNull,
     dictSize = dictSize.orNull,
@@ -58,9 +73,21 @@ abstract class RsisBuildTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val inputFiles: ConfigurableFileCollection
 
-    @get:Input @get:Optional abstract val rsisPath: Property<String>
-    @get:Input @get:Optional abstract val stubDir: Property<String>
-    @get:Input @get:Optional abstract val stub: Property<String>
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val rsisPath: RegularFileProperty
+
+    @get:InputDirectory
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val stubDir: DirectoryProperty
+
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val stub: RegularFileProperty
+
     @get:Input @get:Optional abstract val baseDir: Property<String>
     @get:Input @get:Optional abstract val arch: Property<String>
     @get:Input @get:Optional abstract val compressor: Property<String>
@@ -94,8 +121,9 @@ abstract class RsisBuildTask : DefaultTask() {
             rsisPath, stubDir, stub, baseDir, arch, compressor, solid, level, dictSize,
             reproducible, warningsAsErrors, outputFile
         )
+        val mergedJson = RsisCli.mergeOptionsIntoRequestJson(json, options)
         val report = try {
-            RsisCli.buildRequest(json, options)
+            RsisCli.buildRequest(mergedJson, options)
         } catch (e: RsisSdkException) {
             throw GradleException("RSIS installer build failed: ${e.message}", e)
         }
@@ -120,7 +148,11 @@ abstract class RsisValidateTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val inputFiles: ConfigurableFileCollection
 
-    @get:Input @get:Optional abstract val rsisPath: Property<String>
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val rsisPath: RegularFileProperty
+
     @get:Input @get:Optional abstract val baseDir: Property<String>
 
     @get:OutputFile
@@ -140,7 +172,7 @@ abstract class RsisValidateTask : DefaultTask() {
             )
         }
         val options = RsisBuildOptions(
-            rsisPath = rsisPath.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
+            rsisPath = rsisPath.orNull?.asFile?.toPath(),
             baseDir = baseDir.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
             sdkLanguage = "kotlin-gradle"
         )
@@ -176,7 +208,11 @@ abstract class RsisDumpIrTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val inputFiles: ConfigurableFileCollection
 
-    @get:Input @get:Optional abstract val rsisPath: Property<String>
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val rsisPath: RegularFileProperty
+
     @get:Input @get:Optional abstract val baseDir: Property<String>
 
     @get:Input
@@ -200,7 +236,7 @@ abstract class RsisDumpIrTask : DefaultTask() {
             )
         }
         val options = RsisBuildOptions(
-            rsisPath = rsisPath.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
+            rsisPath = rsisPath.orNull?.asFile?.toPath(),
             baseDir = baseDir.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get),
             sdkLanguage = "kotlin-gradle"
         )
@@ -218,8 +254,15 @@ abstract class RsisDumpIrTask : DefaultTask() {
 
 abstract class RsisDoctorTask : DefaultTask() {
 
-    @get:Input @get:Optional abstract val rsisPath: Property<String>
-    @get:Input @get:Optional abstract val stubDir: Property<String>
+    @get:InputFile
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val rsisPath: RegularFileProperty
+
+    @get:InputDirectory
+    @get:Optional
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val stubDir: DirectoryProperty
 
     init {
         group = "verification"
@@ -229,8 +272,8 @@ abstract class RsisDoctorTask : DefaultTask() {
 
     @TaskAction
     fun runDoctor() {
-        val exe = rsisPath.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get)
-        val stubs = stubDir.orNull?.takeIf { it.isNotBlank() }?.let(Paths::get)
+        val exe = rsisPath.orNull?.asFile?.toPath()
+        val stubs = stubDir.orNull?.asFile?.toPath()
         val report = try {
             RsisCli.doctor(exe, stubs)
         } catch (e: RsisSdkException) {

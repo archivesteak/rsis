@@ -1,78 +1,23 @@
-//! Win32 resource IDs, custom wizard window messages, and clean RSIS startup strings.
+//! Win32 resource IDs (re-exported from single-source `rsis_core::common`), custom wizard
+//! window messages, and clean RSIS startup strings.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_USER;
 
-// Classic & Native Dialog / Resource IDs (`crates/rsis-stub/resources/resource.h`)
-pub const IDC_BACK: i32 = 3;
-pub const IDD_LICENSE: u16 = 102;
-pub const IDI_ICON2: u16 = 103;
-pub const IDD_DIR: u16 = 103;
-pub const IDD_SELCOM: u16 = 104;
-pub const IDD_INST: u16 = 105;
-pub const IDD_INSTFILES: u16 = 106;
-pub const IDD_UNINST: u16 = 107;
-pub const IDD_LICENSE_FSRB: u16 = 108;
-pub const IDD_LICENSE_FSCB: u16 = 109;
-pub const IDB_BITMAP1: u16 = 110;
-pub const IDD_VERIFY: u16 = 111;
-pub const IDD_WELCOME: u16 = 112;
-pub const IDD_FINISH: u16 = 113;
-pub const IDD_CUSTOM_HOST: u16 = 114;
-
-// Control IDs (`crates/rsis-stub/resources/resource.h`)
-pub const IDC_EDIT1: i32 = 1000;
-pub const IDC_BROWSE: i32 = 1001;
-pub const IDC_PROGRESS: i32 = 1004;
-pub const IDC_INTROTEXT: i32 = 1006;
-pub const IDC_CHECK1: i32 = 1008;
-pub const IDC_LIST1: i32 = 1016;
-pub const IDC_COMBO1: i32 = 1017;
-pub const IDC_CHILDRECT: i32 = 1018;
-pub const IDC_DIR: i32 = 1019;
-pub const IDC_SELDIRTEXT: i32 = 1020;
-pub const IDC_TEXT1: i32 = 1021;
-pub const IDC_TEXT2: i32 = 1022;
-pub const IDC_SPACEREQUIRED: i32 = 1023;
-pub const IDC_SPACEAVAILABLE: i32 = 1024;
-pub const IDC_SHOWDETAILS: i32 = 1027;
-pub const IDC_VERSTR: i32 = 1028;
-pub const IDC_UNINSTFROM: i32 = 1029;
-pub const IDC_STR: i32 = 1030;
-pub const IDC_ULICON: i32 = 1031;
-pub const IDC_TREE1: i32 = 1032;
-pub const IDC_BRANDIMAGE: i32 = 1033;
-pub const IDC_LICENSEAGREE: i32 = 1034;
-pub const IDC_LICENSEDISAGREE: i32 = 1035;
-pub const IDC_WELCOME_TITLE: i32 = 1036;
-pub const IDC_WELCOME_IMAGE: i32 = 1037;
-pub const IDC_FINISH_TITLE: i32 = 1038;
-pub const IDC_FINISH_RUN: i32 = 1039;
-pub const IDC_FINISH_README: i32 = 1040;
-pub const IDC_FINISH_LINK: i32 = 1041;
-
-// MUI2 outer dialog (`IDD_INST`) & inner dialog (`IDD_LICENSE`, `IDD_SELCOM`, `IDD_FINISH`)
-// control IDs.
-//
-// Note: Numeric IDs intentionally overlap across distinct dialog/resource scopes (matching NSIS):
-// - `IDC_MUI_*` (`1034..=1040`) live on the outer `IDD_INST` / inner MUI2 templates synthesized by
-//   `crates/pe-rs/src/mui2.rs` (which also adds `IDC_WELCOME_IMAGE` to `IDD_FINISH`).
-// - `IDC_LICENSE*` / `IDC_WELCOME_*` / `IDC_FINISH_*` live inside inner child dialogs.
-// - `IDI_ICON2` (`RT_ICON`) shares `103` with `IDD_DIR` (`RT_DIALOG`).
-pub const IDC_MUI_HEADER_BG: i32 = 1034;
-pub const IDC_MUI_LINE_STD: i32 = 1035;
-pub const IDC_MUI_LINE_HDR: i32 = 1036;
-pub const IDC_MUI_HEADER_TEXT: i32 = 1037;
-pub const IDC_MUI_HEADER_SUBTEXT: i32 = 1038;
-pub const IDC_MUI_HEADER_ICON: i32 = 1039;
-pub const IDC_MUI_LICENSE_TOP: i32 = 1040;
-pub const IDC_MUI_DESC_FRAME: i32 = 1042;
-pub const IDC_MUI_DESC_TEXT: i32 = 1043;
-pub const IDC_MUI_FULLRECT: i32 = 1044;
-pub const IDC_MUI_LINE_FULL: i32 = 1045;
-pub const IDC_MUI_HEADER_BMP: i32 = 1046;
-pub const IDC_MUI_BRANDING_BG: i32 = 1256;
+// Canonical Classic, Native, and MUI2 Dialog / Resource / Control IDs (`rsis_core::common`)
+pub use rsis_core::common::{
+    IDB_BITMAP1, IDC_BACK, IDC_BRANDIMAGE, IDC_BROWSE, IDC_CHECK1, IDC_CHILDRECT, IDC_COMBO1,
+    IDC_DIR, IDC_EDIT1, IDC_FINISH_LINK, IDC_FINISH_README, IDC_FINISH_RUN, IDC_FINISH_TITLE,
+    IDC_INTROTEXT, IDC_LICENSEAGREE, IDC_LICENSEDISAGREE, IDC_LIST1, IDC_MUI_BRANDING_BG,
+    IDC_MUI_DESC_FRAME, IDC_MUI_DESC_TEXT, IDC_MUI_FULLRECT, IDC_MUI_HEADER_BG, IDC_MUI_HEADER_BMP,
+    IDC_MUI_HEADER_ICON, IDC_MUI_HEADER_SUBTEXT, IDC_MUI_HEADER_TEXT, IDC_MUI_LICENSE_TOP,
+    IDC_MUI_LINE_FULL, IDC_MUI_LINE_HDR, IDC_MUI_LINE_STD, IDC_PROGRESS, IDC_SELDIRTEXT,
+    IDC_SHOWDETAILS, IDC_SPACEAVAILABLE, IDC_SPACEREQUIRED, IDC_STR, IDC_TEXT1, IDC_TEXT2,
+    IDC_TREE1, IDC_ULICON, IDC_UNINSTFROM, IDC_VERSTR, IDC_WELCOME_IMAGE, IDC_WELCOME_TITLE,
+    IDD_CUSTOM_HOST, IDD_DIR, IDD_FINISH, IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB,
+    IDD_LICENSE_FSRB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY, IDD_WELCOME, IDI_ICON2,
+};
 
 // Native StartMenu child control IDs (matching classic StartMenu layout)
 pub const IDC_SM_TEXT: i32 = 1001;
@@ -96,9 +41,6 @@ pub const WM_RSIS_STATUS_UPDATE: u32 = WM_USER + 0x23;
 
 /// Sent as `wParam` with `WM_NOTIFY_OUTER_NEXT` when user cancels (`NOTIFY_BYE_BYE`).
 pub const NOTIFY_BYE_BYE: isize = b'x' as isize;
-
-/// Sentinel return code indicating Abort/Quit.
-pub const EXEC_ERROR: i32 = 0x7FFF_FFFF;
 
 // RichEdit constants (`richedit.h`)
 pub const EM_EXLIMITTEXT: u32 = WM_USER + 53;

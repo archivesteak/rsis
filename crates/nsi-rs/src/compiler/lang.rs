@@ -10,10 +10,30 @@ use crate::preproc::{normalize_slashes, resolve_path_ci_fallback, CheckedReadErr
 use super::NsiCompiler;
 
 impl NsiCompiler {
-    fn resolve_nlf_path(&self, raw_path: &str) -> Option<PathBuf> {
+    fn resolve_nlf_path(&self, raw_path: &str, span: &SourceSpan) -> Result<Option<PathBuf>> {
+        let mut policy_err: Option<NsiError> = None;
+        let mut try_candidate = |cand: PathBuf| -> Option<PathBuf> {
+            if self.pp.is_read_restricted() {
+                if let Err(err) = self
+                    .pp
+                    .check_read_path_allowed(&cand, span, "LoadLanguageFile")
+                {
+                    if policy_err.is_none() {
+                        policy_err = Some(err);
+                    }
+                    return None;
+                }
+            }
+            if cand.is_file() {
+                Some(cand)
+            } else {
+                None
+            }
+        };
+
         let direct = resolve_path_ci_fallback(&self.pp.resolve_path(raw_path));
-        if direct.is_file() {
-            return Some(direct);
+        if let Some(found) = try_candidate(direct) {
+            return Ok(Some(found));
         }
         let normalized = normalize_slashes(raw_path);
         let rel = Path::new(&normalized);
@@ -25,21 +45,24 @@ impl NsiCompiler {
                         .join("Language files")
                         .join(rel),
                 );
-                if under_langs.is_file() {
-                    return Some(under_langs);
+                if let Some(found) = try_candidate(under_langs) {
+                    return Ok(Some(found));
                 }
                 let under_root = resolve_path_ci_fallback(&nsis_dir.join(rel));
-                if under_root.is_file() {
-                    return Some(under_root);
+                if let Some(found) = try_candidate(under_root) {
+                    return Ok(Some(found));
                 }
             }
         }
-        None
+        if let Some(err) = policy_err {
+            return Err(err);
+        }
+        Ok(None)
     }
 
     pub(super) fn handle_load_nlf(&mut self, line: &LineParser, span: &SourceSpan) -> Result<()> {
         let raw_path = line.get_str(1);
-        let Some(path) = self.resolve_nlf_path(raw_path) else {
+        let Some(path) = self.resolve_nlf_path(raw_path, span)? else {
             return Err(NsiError::FileNotFound {
                 span: span.clone(),
                 path: raw_path.to_string(),
@@ -107,7 +130,7 @@ impl NsiCompiler {
         let text = line.get_str(3);
         if let Some(warn) = self.ir.languages.define_lang_string(name, lang_id, text) {
             self.pp
-                .emit_warning(Some(6030), warn.to_string(), Some(span.clone()))?;
+                .emit_warning(Some(6032), warn.to_string(), Some(span.clone()))?;
         }
         Ok(())
     }
@@ -164,7 +187,7 @@ impl NsiCompiler {
             .define_license_lang_string(name, lang_id, content)
         {
             self.pp
-                .emit_warning(Some(6031), warn.to_string(), Some(span.clone()))?;
+                .emit_warning(Some(6033), warn.to_string(), Some(span.clone()))?;
         }
         Ok(())
     }

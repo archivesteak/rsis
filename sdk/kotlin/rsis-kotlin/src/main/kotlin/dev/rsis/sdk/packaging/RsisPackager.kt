@@ -18,6 +18,7 @@ import dev.rsis.sdk.UiTheme
 import dev.rsis.sdk.UpgradeMode
 import dev.rsis.sdk.rsisInstaller
 import java.nio.file.Path
+import java.nio.file.Paths
 
 /**
  * Target format descriptor compatible with raw Kotlin desktop packaging registries
@@ -53,9 +54,9 @@ data class RsisWindowsSettings(
     val compression: CompressionCodec = CompressionCodec.ZSTD,
     val compressionLevel: Int? = null,
     val uiTheme: UiTheme = UiTheme.MUI2,
-    val colorScheme: UiColorScheme = UiColorScheme.SYSTEM,
-    val backdrop: UiBackdrop = UiBackdrop.MICA,
-    val cornerPreference: UiCornerPreference = UiCornerPreference.ROUND,
+    val colorScheme: UiColorScheme = UiColorScheme.LIGHT,
+    val backdrop: UiBackdrop = UiBackdrop.NONE,
+    val cornerPreference: UiCornerPreference = UiCornerPreference.DEFAULT,
     val customizer: (InstallerBuilder.() -> Unit)? = null
 )
 
@@ -96,16 +97,25 @@ object RsisPackager {
         )
         val versionQuad = normalizeVersionQuad(distribution.packageVersion)
         val safeFolderName = sanitizeFolderName(distribution.appName)
-        val installRoot = if (win.perUserInstall) "\$LOCALAPPDATA" else "\$PROGRAMFILES64"
+        val resolvedAppImage = distribution.appImageDir.toAbsolutePath().normalize()
+        val installRoot = if (win.perUserInstall) {
+            "\$LOCALAPPDATA"
+        } else if (win.arch == TargetArch.X86) {
+            "\$PROGRAMFILES32"
+        } else {
+            "\$PROGRAMFILES64"
+        }
         val regRoot = if (win.perUserInstall) RegRoot.HKCU else RegRoot.HKLM
         val execLevel = if (win.perUserInstall) ExecutionLevel.USER else ExecutionLevel.ADMIN
         val effectiveOriginalFilename = outFileName?.takeIf { it.isNotBlank() } ?: "$safeFolderName-setup.exe"
         val resolvedIcon = win.iconFile?.toAbsolutePath()?.normalize()?.toString()
         val resolvedLicense = win.licenseFile?.toAbsolutePath()?.normalize()?.toString()
+        val mainExeFileName = Paths.get(distribution.mainExecutable.replace('\\', '/')).fileName?.toString()
+            ?: distribution.mainExecutable
         val effectiveCloseProcesses = if (win.closeProcesses.isNotEmpty()) {
             win.closeProcesses
-        } else if (distribution.mainExecutable.endsWith(".exe", ignoreCase = true)) {
-            listOf(distribution.mainExecutable)
+        } else if (mainExeFileName.endsWith(".exe", ignoreCase = true)) {
+            listOf(mainExeFileName)
         } else {
             emptyList()
         }
@@ -192,28 +202,29 @@ object RsisPackager {
                 readOnly = true
                 description = "${distribution.appName} runtime files"
                 filesGlob(
-                    baseDir = distribution.appImageDir.toString(),
+                    baseDir = resolvedAppImage.toString(),
                     include = listOf("**/*"),
                     destDir = "\$INSTDIR",
                     preserveStructure = true,
                     failIfEmpty = true
                 )
                 val targetExe = "\$INSTDIR\\${distribution.mainExecutable}"
-                if (win.menu || win.shortcut) {
-                    val menuDir = if (!win.menuGroup.isNullOrBlank()) {
-                        "\$SMPROGRAMS\\${win.menuGroup}"
+                if (win.menu) {
+                    val safeMenuGroup = sanitizeMenuGroup(win.menuGroup)
+                    val menuDir = if (safeMenuGroup != null) {
+                        "\$SMPROGRAMS\\$safeMenuGroup"
                     } else {
                         "\$SMPROGRAMS"
                     }
                     shortcut(
-                        link = "$menuDir\\${distribution.appName}.lnk",
+                        link = "$menuDir\\$safeFolderName.lnk",
                         target = targetExe,
                         description = distribution.description ?: distribution.appName
                     )
                 }
-                if (win.desktopShortcut) {
+                if (win.shortcut || win.desktopShortcut) {
                     shortcut(
-                        link = "\$DESKTOP\\${distribution.appName}.lnk",
+                        link = "\$DESKTOP\\$safeFolderName.lnk",
                         target = targetExe,
                         description = distribution.description ?: distribution.appName
                     )
@@ -228,9 +239,11 @@ object RsisPackager {
         distribution: RsisAppDistribution,
         options: RsisBuildOptions = RsisBuildOptions()
     ): BuildReport {
-        val spec = createInstallerSpec(distribution, outFileName = options.out?.fileName?.toString())
+        val resolvedAppImage = distribution.appImageDir.toAbsolutePath().normalize()
+        val normalizedDist = distribution.copy(appImageDir = resolvedAppImage)
+        val spec = createInstallerSpec(normalizedDist, outFileName = options.out?.fileName?.toString())
         val mergedOptions = options.copy(
-            baseDir = options.baseDir ?: distribution.appImageDir,
+            baseDir = options.baseDir ?: resolvedAppImage,
             arch = options.arch ?: distribution.windows.arch
         )
         return RsisCli.build(spec, mergedOptions)
@@ -252,9 +265,16 @@ object RsisPackager {
         return parts.joinToString(".")
     }
 
+    private val reservedWindowsDevices = setOf(
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    )
+
     /**
-     * Sanitizes a display name for use as a Windows installation subdirectory (removing
-     * invalid path characters, control characters, and `$` variable sigils).
+     * Sanitizes a display name for use as a Windows installation subdirectory or shortcut stem
+     * (removing invalid path characters, control characters, `$` variable sigils, and
+     * guarding Windows reserved device names).
      */
     internal fun sanitizeFolderName(raw: String): String {
         val invalid = setOf('<', '>', ':', '"', '/', '\\', '|', '?', '*', '$')
@@ -263,7 +283,18 @@ object RsisPackager {
                 if (c.code >= 0x20 && c !in invalid) append(c)
             }
         }.trim().trimEnd('.')
-        return cleaned.ifEmpty { "App" }
+        val base = cleaned.ifEmpty { "App" }
+        val stem = base.substringBefore('.').uppercase()
+        return if (stem in reservedWindowsDevices) "${base}_" else base
+    }
+
+    internal fun sanitizeMenuGroup(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val segments = raw.split('/', '\\')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+            .map(::sanitizeFolderName)
+        return if (segments.isEmpty()) null else segments.joinToString("\\")
     }
 
     /**

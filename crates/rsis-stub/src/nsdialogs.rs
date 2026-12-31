@@ -55,6 +55,46 @@ use crate::win32_util::get_system_proc;
 /// First Win32 control ID assigned to `nsDialogs::CreateControl` items (matches upstream `1200`).
 pub const NSD_FIRST_CONTROL_ID: i32 = 1200;
 
+/// Strict allowlist of safe standard Win32 control classes permitted in `nsDialogs::CreateControl`
+/// (prevents instantiating arbitrary/internal window classes such as `RsisUpgradeErrorView` or
+/// `RsisD2DCanvas` whose `GWLP_USERDATA` or WndProc expects trusted internal state).
+pub(crate) fn is_allowed_nsd_control_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    if cls.is_empty() || cls.contains('\0') {
+        return false;
+    }
+    for allowed in [
+        "STATIC",
+        "BUTTON",
+        "EDIT",
+        "LISTBOX",
+        "COMBOBOX",
+        "SCROLLBAR",
+        "SysLink",
+        "SysListView32",
+        "SysTreeView32",
+        "SysTabControl32",
+        "SysHeader32",
+        "SysAnimate32",
+        "SysDateTimePick32",
+        "SysMonthCal32",
+        "SysIPAddress32",
+        "msctls_progress32",
+        "msctls_trackbar32",
+        "msctls_updown32",
+        "msctls_hotkey32",
+        "msctls_statusbar32",
+        "ComboBoxEx32",
+        "RichEdit20W",
+        "RICHEDIT50W",
+    ] {
+        if cls.eq_ignore_ascii_case(allowed) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Metadata for a single `nsDialogs` child control.
 #[derive(Clone, Default)]
 pub struct NsControlMeta {
@@ -332,7 +372,7 @@ pub(crate) fn teardown_nsdialogs(state: &StubState) -> Option<isize> {
         }
         for ch in ctl_hwnds {
             state.free_hwnd_ctl_color(ch as HWND);
-            state.lock_core().resources.free_hwnd_font(ch as HWND);
+            state.lock_vm().resources.free_hwnd_font(ch as HWND);
         }
         if !hwnd_dlg.is_null() {
             state.free_hwnd_ctl_color(hwnd_dlg);
@@ -348,7 +388,7 @@ pub(crate) fn teardown_nsdialogs(state: &StubState) -> Option<isize> {
 }
 
 fn current_page_leave_func(state: &StubState) -> Option<u32> {
-    let cur = state.lock_core().cur_page;
+    let cur = state.lock_ui().cur_page;
     (cur >= 0)
         .then(|| {
             state
@@ -731,7 +771,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
             let _ = teardown_nsdialogs(state);
             let hwnd_parent = state.hwnd_parent();
             let rtl = state.exec_flags_snapshot().rtl != 0;
-            let page_full_win = is_mui2(state) && state.lock_core().mui2_full_window;
+            let page_full_win = is_mui2(state) && state.lock_ui().mui2_full_window;
             if rect_id == IDC_CHILDRECT && page_full_win {
                 rect_id = IDC_MUI_FULLRECT;
             }
@@ -765,7 +805,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
                 return Value::Int(0);
             }
 
-            let dark = state.lock_core().dark_mode;
+            let dark = state.lock_ui().dark_mode;
             // Auto-switch MUI2 chrome into full-window themed surface when hosting in 1044.
             let full_win = rect_id == IDC_MUI_FULLRECT && is_mui2(state);
             if full_win {
@@ -837,7 +877,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
                 nsd.next_ctl_index += 1;
                 (nsd.hwnd_dlg, nsd.hwnd_parent, id)
             };
-            if hwnd_dlg.is_null() {
+            if hwnd_dlg.is_null() || !is_allowed_nsd_control_class(&class_name) {
                 state.nsis_push(String::from("error"));
                 return Value::Int(0);
             }
@@ -874,7 +914,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
             }
 
             // Inherit outer dialog font for exact Visual/DPI parity.
-            let dark = state.lock_core().dark_mode;
+            let dark = state.lock_ui().dark_mode;
             let full_win = state.nsdialogs.lock().entered_full_window;
             unsafe {
                 let hfont = SendMessageW(hwnd_parent, WM_GETFONT, 0, 0);
@@ -882,7 +922,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
                     SendMessageW(ctl_hwnd, WM_SETFONT, hfont as usize, 0);
                 }
                 if dark {
-                    let pal = d2d::UiThemePalette::for_mode(true, state.lock_core().accent_color);
+                    let pal = d2d::UiThemePalette::for_mode(true, state.lock_ui().accent_color);
                     let bg_cr = d2d::rgb_to_colorref(pal.bg_rgb);
                     let input_cr = d2d::rgb_to_colorref(pal.input_bg_rgb);
                     let fg_cr = d2d::rgb_to_colorref(pal.text_rgb);
@@ -1002,10 +1042,15 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
             let interval = strtoi64(&next_arg()).clamp(1, u32::MAX as i64) as u32;
             let (hwnd_dlg, tid) = {
                 let mut nsd = state.nsdialogs.lock();
-                let id = nsd.next_timer_id;
-                nsd.next_timer_id += 1;
-                nsd.timers.insert(id, addr);
-                (nsd.hwnd_dlg, id)
+                if let Some((existing_id, _)) = nsd.timers.iter().find(|&&(_, a)| a == addr).copied()
+                {
+                    (nsd.hwnd_dlg, existing_id)
+                } else {
+                    let id = nsd.next_timer_id;
+                    nsd.next_timer_id = nsd.next_timer_id.wrapping_add(1).max(1);
+                    nsd.timers.insert(id, addr);
+                    (nsd.hwnd_dlg, id)
+                }
             };
             if !hwnd_dlg.is_null() {
                 unsafe {
@@ -1121,7 +1166,7 @@ pub fn dispatch_nsdialogs(state: &StubState, op: NsDialogOp, args: &[Value]) -> 
                 // Restore parent WndProc and tear down active timers, tooltip, and child dialog.
                 let delta = teardown_nsdialogs(state);
                 if let Some(d) = delta {
-                    state.lock_core().delta = d as i32;
+                    state.lock_ui().delta = d as i32;
                 }
             }
             Value::Null

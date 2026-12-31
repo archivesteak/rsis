@@ -26,6 +26,22 @@
 
 include_guard(GLOBAL)
 
+if(NOT RSIS_EXECUTABLE)
+    if(DEFINED ENV{RSIS_BIN} AND NOT "$ENV{RSIS_BIN}" STREQUAL "")
+        set(_rsis_env_bin "$ENV{RSIS_BIN}")
+        string(STRIP "${_rsis_env_bin}" _rsis_env_bin)
+        if(NOT "${_rsis_env_bin}" STREQUAL "")
+            set(RSIS_EXECUTABLE "${_rsis_env_bin}" CACHE FILEPATH "Path to the RSIS installer compiler executable" FORCE)
+        endif()
+    elseif(DEFINED ENV{RSIS_EXECUTABLE} AND NOT "$ENV{RSIS_EXECUTABLE}" STREQUAL "")
+        set(_rsis_env_exe "$ENV{RSIS_EXECUTABLE}")
+        string(STRIP "${_rsis_env_exe}" _rsis_env_exe)
+        if(NOT "${_rsis_env_exe}" STREQUAL "")
+            set(RSIS_EXECUTABLE "${_rsis_env_exe}" CACHE FILEPATH "Path to the RSIS installer compiler executable" FORCE)
+        endif()
+    endif()
+endif()
+
 find_program(RSIS_EXECUTABLE
     NAMES rsis rsis.exe
     HINTS
@@ -114,10 +130,12 @@ function(rsis_add_installer target_name)
         OUTPUT
         ARCH
         COMPRESSION
+        CODEC
         LEVEL
         UI_THEME
         ICON
         LICENSE
+        LICENSE_FILE
         BASE_DIR
         STUB_DIR
     )
@@ -128,9 +146,50 @@ function(rsis_add_installer target_name)
         DEPENDS
     )
     cmake_parse_arguments(PARSE_ARGV 1 RSIS "${_options}" "${_one_value_args}" "${_multi_value_args}")
+    if(RSIS_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "rsis_add_installer(${target_name}): unrecognized argument(s): ${RSIS_UNPARSED_ARGUMENTS}")
+    endif()
+
+    if(DEFINED RSIS_CODEC AND NOT "${RSIS_CODEC}" STREQUAL "")
+        if(DEFINED RSIS_COMPRESSION AND NOT "${RSIS_COMPRESSION}" STREQUAL "")
+            message(FATAL_ERROR "rsis_add_installer(${target_name}): pass COMPRESSION or CODEC, not both.")
+        endif()
+        set(RSIS_COMPRESSION "${RSIS_CODEC}")
+    endif()
+    if(DEFINED RSIS_LICENSE_FILE AND NOT "${RSIS_LICENSE_FILE}" STREQUAL "")
+        if(DEFINED RSIS_LICENSE AND NOT "${RSIS_LICENSE}" STREQUAL "")
+            message(FATAL_ERROR "rsis_add_installer(${target_name}): pass LICENSE or LICENSE_FILE, not both.")
+        endif()
+        set(RSIS_LICENSE "${RSIS_LICENSE_FILE}")
+    endif()
+    if(RSIS_AUTO_UNINSTALL AND RSIS_NO_AUTO_UNINSTALL)
+        message(FATAL_ERROR "rsis_add_installer(${target_name}): pass AUTO_UNINSTALL or NO_AUTO_UNINSTALL, not both.")
+    endif()
 
     if(NOT RSIS_EXECUTABLE)
         message(FATAL_ERROR "rsis_add_installer(${target_name}): RSIS_EXECUTABLE is not set and 'rsis' was not found on PATH.")
+    endif()
+
+    if(RSIS_SPEC)
+        set(_spec_conflicts)
+        foreach(_opt IN ITEMS NAME VERSION PUBLISHER DESCRIPTION INSTALL_DIR UI_THEME ICON LICENSE TARGETS FILES)
+            if(DEFINED "RSIS_${_opt}" AND NOT "${RSIS_${_opt}}" STREQUAL "")
+                list(APPEND _spec_conflicts "${_opt}")
+            endif()
+        endforeach()
+        if(RSIS_AUTO_UNINSTALL)
+            list(APPEND _spec_conflicts "AUTO_UNINSTALL")
+        endif()
+        if(RSIS_NO_AUTO_UNINSTALL)
+            list(APPEND _spec_conflicts "NO_AUTO_UNINSTALL")
+        endif()
+        if(_spec_conflicts)
+            string(JOIN ", " _conflicts_str ${_spec_conflicts})
+            message(FATAL_ERROR
+                "rsis_add_installer(${target_name}): SPEC cannot be combined with inline spec options (${_conflicts_str}); "
+                "configure those fields inside '${RSIS_SPEC}' or omit SPEC."
+            )
+        endif()
     endif()
 
     if(NOT RSIS_NAME)
@@ -143,6 +202,9 @@ function(rsis_add_installer target_name)
     if(NOT RSIS_VERSION AND DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
         set(RSIS_VERSION "${PROJECT_VERSION}")
     endif()
+
+    set(_explicit_arch "${RSIS_ARCH}")
+    set(_explicit_compression "${RSIS_COMPRESSION}")
 
     if(NOT RSIS_ARCH)
         if(CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -179,6 +241,23 @@ function(rsis_add_installer target_name)
     set(_cmd_args)
     if(RSIS_STUB_DIR)
         list(APPEND _cmd_args "--stub-dir" "${RSIS_STUB_DIR}")
+    endif()
+    if(RSIS_SPEC)
+        if(_explicit_arch)
+            list(APPEND _cmd_args "--arch" "${_explicit_arch}")
+        endif()
+        if(_explicit_compression)
+            list(APPEND _cmd_args "--compressor" "${_explicit_compression}")
+        endif()
+        if(DEFINED RSIS_LEVEL AND NOT "${RSIS_LEVEL}" STREQUAL "")
+            if(NOT RSIS_LEVEL MATCHES "^(0|[1-9][0-9]*)$")
+                message(FATAL_ERROR "rsis_add_installer(${target_name}): LEVEL must be a non-negative integer without leading zeros, got '${RSIS_LEVEL}'.")
+            endif()
+            list(APPEND _cmd_args "--level" "${RSIS_LEVEL}")
+        endif()
+        if(RSIS_SOLID)
+            list(APPEND _cmd_args "--solid")
+        endif()
     endif()
     if(RSIS_EXTRA_ARGS)
         list(APPEND _cmd_args ${RSIS_EXTRA_ARGS})
@@ -286,7 +365,7 @@ function(rsis_add_installer target_name)
             string(APPEND _toml "dest = \"$INSTDIR\\\\$<TARGET_FILE_NAME:${_tgt}>\"\n")
         endforeach()
         foreach(_fspec IN LISTS RSIS_FILES)
-            string(FIND "${_fspec}" "=" _eq_pos)
+            string(FIND "${_fspec}" "=" _eq_pos REVERSE)
             if(_eq_pos GREATER -1)
                 string(SUBSTRING "${_fspec}" 0 ${_eq_pos} _src_path)
                 math(EXPR _dst_start "${_eq_pos} + 1")

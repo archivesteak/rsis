@@ -1962,7 +1962,8 @@ fn make_minimal_ui_pe() -> Vec<u8> {
 
     // Insert a valid minimal 24-byte `DLGTEMPLATE` at `RT_DIALOG` / `IDD_INST`
     let mut re = ResourceEditor::from_pe_bytes(&buf).unwrap();
-    re.update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, vec![0u8; 24]);
+    re.update_resource(RT_DIALOG, IDD_INST, DEFAULT_LANG_ID, vec![0u8; 24])
+        .unwrap();
     re.save().unwrap()
 }
 
@@ -2670,4 +2671,226 @@ fn h5_safe_mode_blocks_exec_writes_escapes_and_oversized_reads() {
             },
         )
         .is_err());
+}
+
+#[test]
+fn review3_nsi_001_to_009_security_and_preproc_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("secret.txt");
+    fs::write(&outside_file, "topsecret").unwrap();
+    let fe = NsiFrontend::new().no_config(true);
+
+    let safe_opts = FrontendOptions {
+        base_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    }
+    .with_safe_mode(true);
+
+    // NSI-001: $%ENVVAR% is blocked in safe_mode unless allow_host_env is explicitly enabled
+    std::env::set_var("RSIS_TEST_NSI_SECRET_001", "env-secret-value");
+    let env_script = "Name \"val=$%RSIS_TEST_NSI_SECRET_001%\"\nOutFile a.exe\nSection S\nSectionEnd\n";
+    let safe_env_res = fe.compile_str_detailed(env_script, "nsi001.nsi", &safe_opts);
+    assert!(
+        safe_env_res.is_err() || !safe_env_res.as_ref().unwrap().ir.config.name.contains("env-secret-value"),
+        "NSI-001: safe_mode must not leak host env var: {safe_env_res:?}"
+    );
+    let allow_env_opts = safe_opts.clone().with_allow_host_env(Some(true));
+    let allowed_env = fe
+        .compile_str_detailed(env_script, "nsi001_ok.nsi", &allow_env_opts)
+        .expect("allow_host_env(true) permits $%ENVVAR%");
+    assert_eq!(allowed_env.ir.config.name, "val=env-secret-value");
+    std::env::remove_var("RSIS_TEST_NSI_SECRET_001");
+
+    // NSI-002: recursive !include /memfile hits MAX_INCLUDE_COUNT cleanly
+    let mem_loop = r#"
+!appendmemfile "loop.nsh" "!include /memfile \"loop.nsh\"\n"
+!include /memfile "loop.nsh"
+OutFile a.exe
+Section S
+SectionEnd
+"#;
+    assert!(
+        fe.compile_str_detailed(mem_loop, "nsi002.nsi", &safe_opts).is_err(),
+        "NSI-002: recursive /memfile include must hit include limit"
+    );
+
+    // NSI-003: !searchreplace output growth is bounded
+    let sr_bomb = r#"
+!define S "aaaaaaaa"
+!searchreplace S "${S}" "a" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+!searchreplace S "${S}" "b" "cccccccccccccccccccccccccccccccc"
+!searchreplace S "${S}" "c" "dddddddddddddddddddddddddddddddd"
+!searchreplace S "${S}" "d" "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+OutFile a.exe
+Section S
+SectionEnd
+"#;
+    assert!(
+        fe.compile_str_detailed(sr_bomb, "nsi003.nsi", &safe_opts).is_err(),
+        "NSI-003: exponential !searchreplace must fail with byte cap"
+    );
+
+    // NSI-004: GetFileTimeLocal, !cd, and non-existent .. paths blocked outside safe_mode roots
+    let gftl_script = format!(
+        "OutFile a.exe\nSection S\n  GetFileTimeLocal \"{}\" $0 $1\nSectionEnd\n",
+        outside_file.display()
+    );
+    assert!(
+        fe.compile_str_detailed(&gftl_script, "nsi004_gftl.nsi", &safe_opts).is_err(),
+        "NSI-004: GetFileTimeLocal outside root must fail in safe_mode"
+    );
+    let cd_script = format!(
+        "!cd \"{}\"\nOutFile a.exe\nSection S\nSectionEnd\n",
+        outside.path().display()
+    );
+    assert!(
+        fe.compile_str_detailed(&cd_script, "nsi004_cd.nsi", &safe_opts).is_err(),
+        "NSI-004: !cd outside root must fail in safe_mode"
+    );
+    let nonexistent_escape = format!(
+        "!include /nonfatal \"nonexistent_sub\\..\\..\\outside_missing.nsh\"\nOutFile a.exe\nSection S\nSectionEnd\n"
+    );
+    assert!(
+        fe.compile_str_detailed(&nonexistent_escape, "nsi004_dotdot.nsi", &safe_opts).is_err(),
+        "NSI-004: non-existent .. path traversal must fail in safe_mode even with /nonfatal"
+    );
+
+    // NSI-006: !if single-token grouped/unary, 3-token unary, and !(1 == 2)
+    let if_script = r#"
+!if (1)
+!else
+  !error "NSI-006: !if (1) must be true"
+!endif
+!if ~0
+!else
+  !error "NSI-006: !if ~0 must be true (-1)"
+!endif
+!if ~0 = -1
+!else
+  !error "NSI-006: !if ~0 = -1 must be true"
+!endif
+!if !(1 == 2)
+!else
+  !error "NSI-006: !if !(1 == 2) must be true"
+!endif
+OutFile a.exe
+Section S
+SectionEnd
+"#;
+    parse_str(if_script).expect("NSI-006 !if expressions must evaluate accurately");
+
+    // NSI-007: duplicate !else and malformed !else after taken !if branch error
+    assert!(
+        parse_str("!if 1\n!else\n!else\n!endif\nOutFile a.exe\nSection S\nSectionEnd\n").is_err(),
+        "NSI-007: duplicate !else after taken !if must fail"
+    );
+    assert!(
+        parse_str("!if 1\n!else bogus_directive\n!endif\nOutFile a.exe\nSection S\nSectionEnd\n").is_err(),
+        "NSI-007: malformed !else after taken !if must fail"
+    );
+
+    // NSI-008: case-insensitive SYSCLR: and invalid hex color rejection
+    parse_str("OutFile a.exe\nSection S\n  SetCtlColors $0 sysclr:WINDOWTEXT transparent\nSectionEnd\n")
+        .expect("NSI-008: lowercase sysclr: must be accepted");
+    assert!(
+        parse_str("OutFile a.exe\nSection S\n  SetCtlColors $0 NOT_A_COLOR 000000\nSectionEnd\n").is_err(),
+        "NSI-008: invalid color must be rejected"
+    );
+
+    // NSI-009: System::Call dotted Var handle and quote-aware comma splitting
+    let reg = rsis::nsi::PluginRegistry::default();
+    assert!(
+        reg.resolve_builtin_call("System::Call", &["*$my.obj(i 1)"]).is_ok(),
+        "NSI-009: dotted Var handle in System::Call must succeed"
+    );
+    assert!(
+        reg.resolve_builtin_call("System::Call", &["kernel32::lstrcmpi(t 'a,b', t 'c,d') i .r0"]).is_ok(),
+        "NSI-009: quoted commas in System::Call args must not split"
+    );
+}
+
+#[test]
+fn pass2_nsi_ir_spans_unclosed_blocks_relative_jump_send_sync_and_warning_codes() {
+    // 1. Static Send + Sync assertions on PreprocState and NsiCompiler
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<rsis::nsi::PreprocState>();
+    assert_send_sync::<rsis::nsi::NsiCompiler>();
+
+    // 2. `ir.validate()` attaches exact file:line span for undefined label and undefined page callback
+    let bad_label = "OutFile \"x.exe\"\nSection \"Main\"\n  Nop\n  Goto NoSuchLabel\nSectionEnd\n";
+    let opts = FrontendOptions {
+        validate: true,
+        ..FrontendOptions::default()
+    };
+    let err = NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(bad_label, "bad_label.nsi", &opts)
+        .expect_err("undefined label must fail validate");
+    let span = err.span().expect("IrError must carry SourceSpan");
+    assert_eq!(span.file, "bad_label.nsi");
+    assert_eq!(span.line, 4, "expected line 4 for `Goto NoSuchLabel`, got {span}");
+
+    let bad_page = "OutFile \"x.exe\"\nPage custom MissingCreator\nSection \"Main\"\nSectionEnd\n";
+    let err_page = NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(bad_page, "bad_page.nsi", &opts)
+        .expect_err("missing custom page creator must fail validate");
+    let pspan = err_page.span().expect("page IrError must carry SourceSpan");
+    assert_eq!(pspan.line, 2, "expected line 2 for `Page custom MissingCreator`, got {pspan}");
+
+    // 3. Out-of-bounds relative jump blames exact `Goto +99` line (NOT `SectionEnd`!)
+    let bad_rel = "OutFile \"x.exe\"\nSection \"Main\"\n  Nop\n  Goto +99\n  Nop\nSectionEnd\n";
+    let err_rel = NsiFrontend::new()
+        .no_config(true)
+        .compile_str_detailed(bad_rel, "bad_rel.nsi", &opts)
+        .expect_err("out-of-bounds Goto +99 must fail");
+    let rspan = err_rel.span().expect("relative jump error must carry span");
+    assert_eq!(rspan.line, 4, "Goto +99 must blame line 4, not SectionEnd (line 6); got {rspan}");
+
+    // 4. Unclosed Section / Function / PageEx / SectionGroup blame opening line (NOT line 0!)
+    let unclosed_sec = "OutFile \"x.exe\"\n\nSection \"Unclosed\"\n  Nop\n";
+    let err_sec = parse_str(unclosed_sec).expect_err("unclosed section");
+    assert_eq!(err_sec.span().unwrap().line, 3);
+
+    let unclosed_fn = "OutFile \"x.exe\"\nFunction MyFn\n  Nop\n";
+    let err_fn = parse_str(unclosed_fn).expect_err("unclosed function");
+    assert_eq!(err_fn.span().unwrap().line, 2);
+
+    let unclosed_pe = "OutFile \"x.exe\"\n\n\nPageEx directory\n";
+    let err_pe = parse_str(unclosed_pe).expect_err("unclosed PageEx");
+    assert_eq!(err_pe.span().unwrap().line, 4);
+
+    let unclosed_sg = "OutFile \"x.exe\"\nSectionGroup \"G\"\n  Section \"A\"\n  SectionEnd\n";
+    let err_sg = parse_str(unclosed_sg).expect_err("unclosed SectionGroup");
+    assert_eq!(err_sg.span().unwrap().line, 2);
+
+    // 5. Nested !macro blames inner !macro line
+    let nested_mac = "!macro Outer\n  Nop\n  !macro Inner\n  !macroend\n!macroend\nOutFile \"x.exe\"\n";
+    let err_mac = parse_str(nested_mac).expect_err("nested macro must fail");
+    assert_eq!(err_mac.span().unwrap().line, 3, "expected line 3 for nested !macro");
+
+    // 6. Distinct warning codes: 6031 (Unicode false) vs 6032 (duplicate LangString)
+    let warn_script = r#"
+Unicode false
+OutFile "w.exe"
+LangString GREET 1033 "Hi"
+LangString GREET 1033 "Hello"
+Section "Main"
+SectionEnd
+"#;
+    let res = parse_str(warn_script).expect("compiles with warnings");
+    assert!(res.warnings.iter().any(|w| w.code == Some(6031)));
+    assert!(res.warnings.iter().any(|w| w.code == Some(6032)));
+
+    // 7. Human-readable !if error (no raw Debug `{:?}`) and modernized DirShow / LogSet messages
+    let bad_if = "!if 1 2\n!endif\nOutFile \"x.exe\"\n";
+    let if_err = parse_str(bad_if).expect_err("malformed !if");
+    assert!(!if_err.to_string().contains("Atom {"), "must not leak Debug ExprTok: {if_err}");
+
+    let dir_err = parse_str("OutFile \"x.exe\"\nDirShow\nSection S\nSectionEnd\n").unwrap_err();
+    assert!(dir_err.to_string().contains("Page directory"), "got: {dir_err}");
+
+    let log_err = parse_str("OutFile \"x.exe\"\nSection S\n  LogSet on\nSectionEnd\n").unwrap_err();
+    assert!(!log_err.to_string().contains("NSIS_CONFIG_LOG"), "got: {log_err}");
 }

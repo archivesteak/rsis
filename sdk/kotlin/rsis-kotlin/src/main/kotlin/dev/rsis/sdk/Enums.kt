@@ -369,6 +369,8 @@ enum class BinaryOp(val wireValue: String) {
     SHR("shr"),
     EQ("eq"),
     NE("ne"),
+    STRICT_EQ("strictEq"),
+    STRICT_NE("strictNe"),
     LT("lt"),
     LE("le"),
     GT("gt"),

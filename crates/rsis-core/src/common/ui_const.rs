@@ -1,6 +1,6 @@
-//! Shared Win32 / UI constants, flags, and strongly-typed runtime enums.
+//! Shared Win32 / UI constants, flags, canonical dialog/control IDs, and strongly-typed runtime enums.
 //!
-//! Compiles under `stub-core` with zero `serde` / `thiserror` dependencies; `Serialize` /
+//! Compiles with `default-features = false` with zero `serde` / `thiserror` dependencies; `Serialize` /
 //! `Deserialize` are derived only when the `serde` feature is enabled.
 
 use std::ops::{BitOr, BitOrAssign};
@@ -16,6 +16,70 @@ pub const DEFAULT_LANG_ID: u16 = 1033;
 
 /// Maximum number of install types (`InstType`, default 32).
 pub const NSIS_MAX_INST_TYPES: usize = 32;
+
+// ============================================================================
+// Canonical Classic, MUI2 & Native Dialog / Control Resource IDs (Single Source)
+// ============================================================================
+
+pub const IDD_LICENSE: u16 = 102;
+pub const IDI_ICON2: u16 = 103;
+pub const IDD_DIR: u16 = 103;
+pub const IDD_SELCOM: u16 = 104;
+pub const IDD_INST: u16 = 105;
+pub const IDD_INSTFILES: u16 = 106;
+pub const IDD_UNINST: u16 = 107;
+pub const IDD_LICENSE_FSRB: u16 = 108;
+pub const IDD_LICENSE_FSCB: u16 = 109;
+pub const IDB_BITMAP1: u16 = 110;
+pub const IDD_VERIFY: u16 = 111;
+pub const IDD_WELCOME: u16 = 112;
+pub const IDD_FINISH: u16 = 113;
+pub const IDD_CUSTOM_HOST: u16 = 114;
+
+pub const IDC_BACK: i32 = 3;
+pub const IDC_EDIT1: i32 = 1000;
+pub const IDC_BROWSE: i32 = 1001;
+pub const IDC_PROGRESS: i32 = 1004;
+pub const IDC_INTROTEXT: i32 = 1006;
+pub const IDC_CHECK1: i32 = 1008;
+pub const IDC_LIST1: i32 = 1016;
+pub const IDC_COMBO1: i32 = 1017;
+pub const IDC_CHILDRECT: i32 = 1018;
+pub const IDC_DIR: i32 = 1019;
+pub const IDC_SELDIRTEXT: i32 = 1020;
+pub const IDC_TEXT1: i32 = 1021;
+pub const IDC_TEXT2: i32 = 1022;
+pub const IDC_SPACEREQUIRED: i32 = 1023;
+pub const IDC_SPACEAVAILABLE: i32 = 1024;
+pub const IDC_SHOWDETAILS: i32 = 1027;
+pub const IDC_VERSTR: i32 = 1028;
+pub const IDC_UNINSTFROM: i32 = 1029;
+pub const IDC_STR: i32 = 1030;
+pub const IDC_ULICON: i32 = 1031;
+pub const IDC_TREE1: i32 = 1032;
+pub const IDC_BRANDIMAGE: i32 = 1033;
+pub const IDC_LICENSEAGREE: i32 = 1034;
+pub const IDC_LICENSEDISAGREE: i32 = 1035;
+pub const IDC_WELCOME_TITLE: i32 = 1036;
+pub const IDC_WELCOME_IMAGE: i32 = 1037;
+pub const IDC_FINISH_TITLE: i32 = 1038;
+pub const IDC_FINISH_RUN: i32 = 1039;
+pub const IDC_FINISH_README: i32 = 1040;
+pub const IDC_FINISH_LINK: i32 = 1041;
+
+pub const IDC_MUI_HEADER_BG: i32 = 1034;
+pub const IDC_MUI_LINE_STD: i32 = 1035;
+pub const IDC_MUI_LINE_HDR: i32 = 1036;
+pub const IDC_MUI_HEADER_TEXT: i32 = 1037;
+pub const IDC_MUI_HEADER_SUBTEXT: i32 = 1038;
+pub const IDC_MUI_HEADER_ICON: i32 = 1039;
+pub const IDC_MUI_LICENSE_TOP: i32 = 1040;
+pub const IDC_MUI_DESC_FRAME: i32 = 1042;
+pub const IDC_MUI_DESC_TEXT: i32 = 1043;
+pub const IDC_MUI_FULLRECT: i32 = 1044;
+pub const IDC_MUI_LINE_FULL: i32 = 1045;
+pub const IDC_MUI_HEADER_BMP: i32 = 1046;
+pub const IDC_MUI_BRANDING_BG: i32 = 1256;
 
 // ============================================================================
 // UI / Header Flags (`CH_FLAGS_*`, `PF_*`, `SF_*`)
@@ -426,7 +490,7 @@ impl Default for BgFont {
 }
 
 impl BgFont {
-    pub fn write_to(&self, w: &mut CursorWriter) {
+    pub fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
         w.write_i32(self.height);
         w.write_i32(self.width);
         w.write_i32(self.escapement);
@@ -440,7 +504,7 @@ impl BgFont {
         w.write_u8(self.clip_precision);
         w.write_u8(self.quality);
         w.write_u8(self.pitch_and_family);
-        w.write_str(&self.face_name);
+        w.try_write_str(&self.face_name)
     }
 
     pub fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {

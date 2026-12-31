@@ -4,9 +4,12 @@ use std::path::PathBuf;
 
 use rsis_core::common::ContainerError;
 use rsis_core::compress::CompressError;
+#[cfg(feature = "ir")]
 use nsi_rs::ir::IrError;
+#[cfg(feature = "lang")]
 use nsi_rs::lang::LangError;
 use pe_rs::PeError;
+#[cfg(feature = "spec")]
 use crate::spec::SpecError;
 use thiserror::Error;
 
@@ -14,10 +17,12 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum CompileError {
     /// IR validation failed prior to compilation.
+    #[cfg(feature = "ir")]
     #[error("IR validation failed: {0}")]
     Ir(#[from] IrError),
 
     /// Declarative spec validation or lowering failed.
+    #[cfg(feature = "spec")]
     #[error("spec error: {0}")]
     Spec(#[from] SpecError),
 
@@ -34,6 +39,7 @@ pub enum CompileError {
     Pe(#[from] PeError),
 
     /// Language catalog or manifest language table error.
+    #[cfg(feature = "lang")]
     #[error("language table error: {0}")]
     Lang(#[from] LangError),
 
@@ -46,7 +52,7 @@ pub enum CompileError {
     },
 
     /// No matching stub executable could be found.
-    #[error("stub PE not found for target '{target}' (codec '{codec}'); searched: {}", searched.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
+    #[error("stub PE not found for target '{target}' (codec '{codec}'); searched: {}. Hint: build stubs with 'rsis build-stubs --out-dir target/stubs', pass --stub-dir <DIR>, set RSIS_STUBS_DIR, or use CompileOptions::discover().", if searched.is_empty() { "<no stub directories configured>".to_string() } else { searched.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ") })]
     StubNotFound {
         target: String,
         codec: String,

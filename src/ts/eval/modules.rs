@@ -4,8 +4,9 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 use oxc_ast::ast::{
-    Declaration, ExportDefaultDeclarationKind, ImportDeclaration, ImportDeclarationSpecifier,
-    ImportOrExportKind, ModuleExportName, Program, Statement,
+    BindingIdentifier, Declaration, ExportDefaultDeclarationKind, ImportDeclaration,
+    ImportDeclarationSpecifier, ImportOrExportKind, ModuleExportName, Program, Statement,
+    VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 
@@ -16,7 +17,7 @@ use super::{
     ScopeId,
 };
 use crate::ts::error::TsError;
-use crate::ts::lower_vm::string_lit_text;
+use crate::ts::lower::string_lit_text;
 
 impl<'a> EvalEngine<'a, '_> {
     pub(super) fn eval_program(
@@ -174,7 +175,7 @@ impl<'a> EvalEngine<'a, '_> {
                         }
                         exports
                             .named
-                            .insert(module_export_name(alias), EvalValue::Object(ns));
+                            .insert(module_export_name(alias), EvalValue::object(ns));
                     } else {
                         for (k, v) in imported.named {
                             exports.named.insert(k, v);
@@ -204,13 +205,21 @@ impl<'a> EvalEngine<'a, '_> {
     ) -> Result<(), EvalErr<'a>> {
         match decl {
             Declaration::VariableDeclaration(vd) => {
+                let is_const = vd.kind == VariableDeclarationKind::Const;
                 for declarator in &vd.declarations {
                     let val = match &declarator.init {
                         Some(init) => self.eval_expr(mid, init, env)?,
                         None => EvalValue::Undefined,
                     };
                     let mut bound = Vec::new();
-                    self.bind_pattern_collect(mid, &declarator.id, val, env, &mut bound)?;
+                    self.bind_pattern_collect_with_kind(
+                        mid,
+                        &declarator.id,
+                        val,
+                        env,
+                        is_const,
+                        &mut bound,
+                    )?;
                     for (k, v) in bound {
                         exports.named.insert(k, v);
                     }
@@ -251,6 +260,26 @@ impl<'a> EvalEngine<'a, '_> {
         }
     }
 
+    /// Returns `true` when `oxc_semantic` proves an imported binding is referenced ONLY in
+    /// TypeScript type positions (zero value references), allowing automatic type-import elision
+    /// even when `import { type Foo }` was written as `import { Foo }` (`SYN-TS-06`).
+    fn is_import_binding_type_only(&self, mid: ModuleId, local: &BindingIdentifier<'_>) -> bool {
+        let Some(sym_id) = local.symbol_id.get() else {
+            return false;
+        };
+        let scoping = &self.modules[mid.0].scoping;
+        let mut saw_type_ref = false;
+        for reference in scoping.get_resolved_references(sym_id) {
+            if reference.flags().is_value() {
+                return false;
+            }
+            if reference.flags().is_type() {
+                saw_type_ref = true;
+            }
+        }
+        saw_type_ref
+    }
+
     fn eval_import(
         &mut self,
         mid: ModuleId,
@@ -262,27 +291,40 @@ impl<'a> EvalEngine<'a, '_> {
             return Ok(());
         }
         let spec_str = string_lit_text(&imp.source);
+        let base_dir = self.modules[mid.0].dir.as_deref();
         let Some(ref specifiers) = imp.specifiers else {
+            // Side-effect import (`import "./setup.ts"`): load and execute unless virtual `rsis`.
+            if !is_virtual_rsis_import(&spec_str, base_dir) {
+                let _ = self.load_imported_module(mid, &spec_str, imp.source.span, depth)?;
+            }
             return Ok(());
         };
         if specifiers.is_empty() {
+            if !is_virtual_rsis_import(&spec_str, base_dir) {
+                let _ = self.load_imported_module(mid, &spec_str, imp.source.span, depth)?;
+            }
             return Ok(());
         }
 
-        // Skip import completely if every specifier is `import { type Foo }`.
+        // Skip import completely if every specifier is `type` or proven type-only by `oxc_semantic`.
         let has_value_spec = specifiers.iter().any(|s| match s {
             ImportDeclarationSpecifier::ImportSpecifier(sp) => {
                 sp.import_kind != ImportOrExportKind::Type
+                    && !self.is_import_binding_type_only(mid, &sp.local)
             }
-            _ => true,
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                !self.is_import_binding_type_only(mid, &def.local)
+            }
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                !self.is_import_binding_type_only(mid, &ns.local)
+            }
         });
         if !has_value_spec {
             return Ok(());
         }
 
-        // Virtual RSIS helper module (`"rsis"`, `"@rsis/types"`, `"./rsis.d.ts"`, or `"./rsis"`
+        // Virtual RSIS helper module (`"rsis"`, `"@rsis/types"`, `"./rsis.d.ts"`, `"../../rsis"`, etc.
         // when no real `./rsis.ts`/`.js` module shadows it on disk).
-        let base_dir = self.modules[mid.0].dir.as_deref();
         if is_virtual_rsis_import(&spec_str, base_dir) {
             let mut virtual_exports = IndexMap::new();
             for name in RSIS_HELPERS {
@@ -294,7 +336,9 @@ impl<'a> EvalEngine<'a, '_> {
             for s in specifiers {
                 match s {
                     ImportDeclarationSpecifier::ImportSpecifier(sp) => {
-                        if sp.import_kind == ImportOrExportKind::Type {
+                        if sp.import_kind == ImportOrExportKind::Type
+                            || self.is_import_binding_type_only(mid, &sp.local)
+                        {
                             continue;
                         }
                         let imported_name = module_export_name(&sp.imported);
@@ -311,17 +355,23 @@ impl<'a> EvalEngine<'a, '_> {
                         self.bindings.define(env, local_name, val);
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        if self.is_import_binding_type_only(mid, &ns.local) {
+                            continue;
+                        }
                         self.bindings.define(
                             env,
                             ns.local.name.as_str(),
-                            EvalValue::Object(virtual_exports.clone()),
+                            EvalValue::object(virtual_exports.clone()),
                         );
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                        if self.is_import_binding_type_only(mid, &def.local) {
+                            continue;
+                        }
                         self.bindings.define(
                             env,
                             def.local.name.as_str(),
-                            EvalValue::Object(virtual_exports.clone()),
+                            EvalValue::object(virtual_exports.clone()),
                         );
                     }
                 }
@@ -333,6 +383,9 @@ impl<'a> EvalEngine<'a, '_> {
         for s in specifiers {
             match s {
                 ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                    if self.is_import_binding_type_only(mid, &def.local) {
+                        continue;
+                    }
                     let val = loaded.default.clone().ok_or_else(|| {
                         TsError::import(
                             self.span(mid, def.span),
@@ -343,15 +396,20 @@ impl<'a> EvalEngine<'a, '_> {
                     self.bindings.define(env, def.local.name.as_str(), val);
                 }
                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                    if self.is_import_binding_type_only(mid, &ns.local) {
+                        continue;
+                    }
                     let mut obj = loaded.named.clone();
                     if let Some(def) = loaded.default.clone() {
                         obj.insert("default".to_string(), def);
                     }
                     self.bindings
-                        .define(env, ns.local.name.as_str(), EvalValue::Object(obj));
+                        .define(env, ns.local.name.as_str(), EvalValue::object(obj));
                 }
                 ImportDeclarationSpecifier::ImportSpecifier(sp) => {
-                    if sp.import_kind == ImportOrExportKind::Type {
+                    if sp.import_kind == ImportOrExportKind::Type
+                        || self.is_import_binding_type_only(mid, &sp.local)
+                    {
                         continue;
                     }
                     let imported_name = module_export_name(&sp.imported);
@@ -384,22 +442,38 @@ fn module_export_name(name: &ModuleExportName<'_>) -> String {
 }
 
 fn is_virtual_rsis_import(specifier: &str, base_dir: Option<&Path>) -> bool {
-    match specifier {
-        "rsis" | "@rsis/types" | "./rsis.d.ts" | "../rsis.d.ts" => true,
-        "./rsis" | "../rsis" => {
-            // Only intercept when no real `./rsis.ts`/`.mts`/`.js`/`.mjs` file exists on disk.
-            if let Some(dir) = base_dir {
-                let real = resolve_local_import(dir, specifier);
-                if real.is_some_and(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| !e.eq_ignore_ascii_case("ts") || !p.to_string_lossy().ends_with(".d.ts"))
-                }) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => false,
+    if matches!(specifier, "rsis" | "@rsis/types") {
+        return true;
     }
+    // Match `./rsis`, `../rsis`, `../../rsis`, and `.d.ts` variants at any relative parent depth.
+    let mut rest = specifier;
+    let mut saw_rel_prefix = false;
+    while let Some(stripped) = rest
+        .strip_prefix("./")
+        .or_else(|| rest.strip_prefix("../"))
+    {
+        saw_rel_prefix = true;
+        rest = stripped;
+    }
+    if !saw_rel_prefix {
+        return false;
+    }
+    if rest == "rsis.d.ts" {
+        return true;
+    }
+    if rest == "rsis" {
+        // Only intercept when no real `rsis.ts`/`.mts`/`.js`/`.mjs` module exists on disk.
+        if let Some(dir) = base_dir {
+            let real = resolve_local_import(dir, specifier);
+            if real.is_some_and(|p| {
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    !e.eq_ignore_ascii_case("ts") || !p.to_string_lossy().ends_with(".d.ts")
+                })
+            }) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }

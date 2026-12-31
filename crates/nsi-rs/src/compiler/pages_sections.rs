@@ -7,7 +7,7 @@ use indexmap::IndexSet;
 use rsis_core::common::{
     NSIS_MAX_INST_TYPES, PF_PAGE_EX, SF_BOLD, SF_EXPAND, SF_RO, SF_SECGRP, SF_SELECTED,
 };
-use crate::ir::{FunctionIr, FunctionRef, PageIr, PageKind, SectionIr};
+use crate::ir::{FunctionIr, FunctionRef, IrBlockKey, PageIr, PageKind, SectionIr};
 use crate::error::{NsiError, Result, SourceSpan};
 use crate::lexer::LineParser;
 use crate::preproc::ScopePredefine;
@@ -105,10 +105,12 @@ impl NsiCompiler {
 
         self.target_locked = true;
         let prog = self.program_mut(is_uninstall);
+        let page_idx = prog.pages.len();
         prog.pages.push(page);
         if kind == PageKind::InstFiles {
             prog.pages.push(PageIr::new(PageKind::Completed));
         }
+        self.ir.spans.record_page(is_uninstall, page_idx, span.clone());
         Ok(())
     }
 
@@ -134,7 +136,11 @@ impl NsiCompiler {
         self.pp.set_scope_predefine(ScopePredefine::PageEx(
             canonical_page_kind_name(kind).to_string(),
         ));
-        self.active_page = Some(ActivePage { is_uninstall, page });
+        self.active_page = Some(ActivePage {
+            is_uninstall,
+            page,
+            open_span: span.clone(),
+        });
         Ok(())
     }
 
@@ -153,11 +159,15 @@ impl NsiCompiler {
             ));
         }
         let is_instfiles = ap.page.kind == PageKind::InstFiles;
-        let prog = self.program_mut(ap.is_uninstall);
+        let is_uninstall = ap.is_uninstall;
+        let open_span = ap.open_span;
+        let prog = self.program_mut(is_uninstall);
+        let page_idx = prog.pages.len();
         prog.pages.push(ap.page);
         if is_instfiles {
             prog.pages.push(PageIr::new(PageKind::Completed));
         }
+        self.ir.spans.record_page(is_uninstall, page_idx, open_span);
         self.uninstall_mode = false;
         self.pp.set_uninstall_predefine(false);
         self.pp.set_scope_predefine(ScopePredefine::Global);
@@ -310,6 +320,7 @@ impl NsiCompiler {
             section,
             stmts: Vec::new(),
             local_labels: IndexSet::new(),
+            open_span: span.clone(),
         });
         Ok(())
     }
@@ -320,6 +331,7 @@ impl NsiCompiler {
             mut section,
             stmts,
             mut local_labels,
+            open_span,
         }) = self.active_code.take()
         else {
             return Err(NsiError::InvalidPlacement {
@@ -328,9 +340,19 @@ impl NsiCompiler {
             });
         };
 
-        section.body =
-            resolve_relative_jumps(stmts, &mut self.next_rel_label_id, &mut local_labels, span)?;
+        let sec_idx = self.program_mut(is_uninstall).sections.len();
+        let block = IrBlockKey::section(sec_idx);
+        section.body = resolve_relative_jumps(
+            stmts,
+            &mut self.next_rel_label_id,
+            &mut local_labels,
+            span,
+            &mut self.ir.spans,
+            is_uninstall,
+            &block,
+        )?;
         self.program_mut(is_uninstall).sections.push(section);
+        self.ir.spans.record_section(is_uninstall, sec_idx, open_span);
 
         if self.sectiongroup_open_cnt == 0 {
             self.uninstall_mode = false;
@@ -486,9 +508,11 @@ impl NsiCompiler {
             u32::MAX
         };
         self.program_mut(is_uninst).sections.push(sec);
+        self.ir.spans.record_section(is_uninst, sec_index, span.clone());
 
         self.target_locked = true;
         self.sectiongroup_open_cnt += 1;
+        self.sectiongroup_spans.push(span.clone());
         self.sectiongroup_uninstall = is_uninst;
         self.uninstall_mode = is_uninst;
         self.pp.set_uninstall_predefine(is_uninst);
@@ -504,11 +528,14 @@ impl NsiCompiler {
         }
         let is_uninst = self.sectiongroup_uninstall;
         // C7: `SectionIr::group_end()` carries `SF_SELECTED | SF_SECGRPEND` and `u32::MAX`.
+        let end_idx = self.program_mut(is_uninst).sections.len();
         self.program_mut(is_uninst)
             .sections
             .push(SectionIr::group_end());
+        self.ir.spans.record_section(is_uninst, end_idx, span.clone());
 
         self.sectiongroup_open_cnt -= 1;
+        self.sectiongroup_spans.pop();
         if self.sectiongroup_open_cnt == 0 {
             self.sectiongroup_uninstall = false;
             self.uninstall_mode = false;
@@ -552,6 +579,7 @@ impl NsiCompiler {
             function,
             stmts: Vec::new(),
             local_labels: IndexSet::new(),
+            open_span: span.clone(),
         });
         Ok(())
     }
@@ -562,6 +590,7 @@ impl NsiCompiler {
             mut function,
             stmts,
             mut local_labels,
+            open_span,
         }) = self.active_code.take()
         else {
             return Err(NsiError::InvalidPlacement {
@@ -570,12 +599,23 @@ impl NsiCompiler {
             });
         };
 
-        function.body =
-            resolve_relative_jumps(stmts, &mut self.next_rel_label_id, &mut local_labels, span)?;
         let fn_name = function.name.clone();
+        let block = IrBlockKey::function(&fn_name);
+        function.body = resolve_relative_jumps(
+            stmts,
+            &mut self.next_rel_label_id,
+            &mut local_labels,
+            span,
+            &mut self.ir.spans,
+            is_uninstall,
+            &block,
+        )?;
         self.program_mut(is_uninstall)
             .functions
-            .insert(fn_name, function);
+            .insert(fn_name.clone(), function);
+        self.ir
+            .spans
+            .record_function(is_uninstall, &fn_name, open_span);
 
         self.uninstall_mode = false;
         self.pp.set_uninstall_predefine(false);

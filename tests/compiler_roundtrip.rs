@@ -779,3 +779,115 @@ fn hooks_packhdr_uninstfinalize_and_finalize_execution() {
 
     let _ = PathBuf::from(&out_exe);
 }
+
+#[test]
+fn audit_regressions_comp_004_010_011_cli_005() {
+    use rsis::ir::StringExpr;
+    use rsis::pe::calculate_pe_checksum_auto;
+    use rsis::vm::{VmInstr, STR_SLICE};
+
+    // COMP-004: lower_nsi_ir emits STR_SLICE operands in canonical [src, max_len, start_offset] order.
+    let mut slice_ir = build_rich_ir(TargetArch::X64, CompressionMethod::Zstd, false, false);
+    slice_ir.install.sections[0].body.insert(
+        0,
+        IrStmt::Instruction(IrInstruction::AssignVar {
+            target: rsis::ir::VarRef::r0(),
+            value: StringExpr::new("abcdef"),
+            max_len: Some(StringExpr::new("3")),
+            start_offset: Some(StringExpr::new("2")),
+            unsafe_write: false,
+        }),
+    );
+    let lowered_unit = lower_nsi_ir(&slice_ir).expect("lower AssignVar with slice");
+    let sec_fn = lowered_unit
+        .install_manifest
+        .vm
+        .functions
+        .iter()
+        .find(|f| f.code.iter().any(|i| matches!(i, VmInstr::StrOp(STR_SLICE))))
+        .expect("section function contains STR_SLICE");
+    let slice_pos = sec_fn
+        .code
+        .iter()
+        .position(|i| matches!(i, VmInstr::StrOp(STR_SLICE)))
+        .unwrap();
+    // Directly before STR_SLICE should be: PushConst("abcdef"), PushConst("3"), ToInt, PushConst("2"), ToInt
+    let before = &sec_fn.code[..slice_pos];
+    let const_strs: Vec<&str> = before
+        .iter()
+        .filter_map(|ins| match ins {
+            VmInstr::PushConst(idx) => match lowered_unit
+                .install_manifest
+                .vm
+                .const_pool
+                .get(*idx as usize)
+            {
+                Some(rsis::vm::ConstValue::Str(s)) => Some(s.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        const_strs.ends_with(&["abcdef", "3", "2"]),
+        "COMP-004: expected [src=\"abcdef\", max_len=\"3\", start_offset=\"2\"] before STR_SLICE, got {const_strs:?}"
+    );
+
+    // COMP-010: Compiled installer PE OptionalHeader.CheckSum matches calculate_pe_checksum_auto
+    // over the complete PE + RSISPAK overlay (and same for atomic file output).
+    let tmp = TempDir::new().unwrap();
+    let out_exe = tmp.path().join("checksum_verified.exe");
+    let spec = Installer::new("ChecksumApp")
+        .arch(TargetArchSpec::X64)
+        .out_file(&out_exe)
+        .compression(CompressionCodecSpec::Zstd, Some(3))
+        .execution_level(ExecutionLevelSpec::User)
+        .file_bytes(b"checksum verification payload bytes 123456789".to_vec(), "data.bin")
+        .build()
+        .unwrap();
+    let opts = CompileOptions::new()
+        .with_stub_dir(stub_dir())
+        .with_out_path(&out_exe);
+    let unit = rsis::spec::lower_spec(&spec, &opts).unwrap();
+    compile_build_unit(unit, &opts).expect("compile installer with PE checksum");
+    let exe_bytes = fs::read(&out_exe).expect("read compiled exe");
+    let parsed_pe = PeFile::parse(&exe_bytes).expect("parse compiled PE");
+    let expected_csum = calculate_pe_checksum_auto(&exe_bytes).expect("compute full PE+overlay checksum");
+    assert_eq!(
+        parsed_pe.headers().optional_header.checksum,
+        expected_csum,
+        "COMP-010: OptionalHeader.CheckSum must cover full PE + RSISPAK overlay"
+    );
+
+    // COMP-011: Atomic output preserves pre-existing output file if compilation fails before rename.
+    let sentinel = b"PRE-EXISTING-OUTPUT-MUST-SURVIVE";
+    let guarded_exe = tmp.path().join("guarded.exe");
+    fs::write(&guarded_exe, sentinel).unwrap();
+    let fail_opts = CompileOptions::new()
+        .with_stub_dir(tmp.path().join("nonexistent_stubs"))
+        .with_out_path(&guarded_exe);
+    assert!(compile_ir(&build_rich_ir(TargetArch::X64, CompressionMethod::Zstd, false, false), &fail_opts).is_err());
+    assert_eq!(fs::read(&guarded_exe).unwrap(), sentinel);
+
+    // CLI-005: warnings_as_errors fails BEFORE executing !packhdr or !uninstfinalize hooks.
+    let hook_marker = tmp.path().join("hook_must_not_run.txt");
+    let mut warn_unit = rsis::spec::lower_spec(&spec, &opts).unwrap();
+    warn_unit.warnings.push("synthetic compiler warning".into());
+    let werror_exe = tmp.path().join("werror.exe");
+    let werror_opts = CompileOptions::new()
+        .with_stub_dir(stub_dir())
+        .with_out_path(&werror_exe)
+        .with_warnings_as_errors(true)
+        .with_pack_hdr(PackHdrHook::new(
+            tmp.path().join("hdr_werr.bin").to_string_lossy().into_owned(),
+            format!("echo RAN>\"{}\"", hook_marker.display()),
+        ));
+    assert!(
+        compile_build_unit(warn_unit, &werror_opts).is_err(),
+        "CLI-005: warnings_as_errors must fail build when warnings exist"
+    );
+    assert!(
+        !hook_marker.exists(),
+        "CLI-005: !packhdr hook must NOT run when warnings_as_errors aborts build"
+    );
+}

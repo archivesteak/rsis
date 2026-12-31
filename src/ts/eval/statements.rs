@@ -6,13 +6,14 @@ use std::collections::HashSet;
 use indexmap::IndexMap;
 use oxc_ast::ast::{
     BindingPattern, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Statement,
-    TSEnumDeclaration, TSEnumMemberName, VariableDeclaration,
+    TSEnumDeclaration, TSEnumMemberName, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 
+use super::bindings::SetBindingResult;
 use super::{ClosureFn, ControlFlow, EvalEngine, EvalErr, EvalValue, FnAst, ModuleId, ScopeId};
 use crate::ts::error::TsError;
-use crate::ts::lower_vm::{string_lit_text, template_quasi_text};
+use crate::ts::lower::{string_lit_text, template_quasi_text};
 
 impl<'a> EvalEngine<'a, '_> {
     pub(super) fn eval_ts_enum(
@@ -62,7 +63,7 @@ impl<'a> EvalEngine<'a, '_> {
             };
             obj.insert(key, val);
         }
-        Ok((en.id.name.as_str().to_string(), EvalValue::Object(obj)))
+        Ok((en.id.name.as_str().to_string(), EvalValue::object(obj)))
     }
 
     pub(super) fn eval_stmt_slice(
@@ -181,6 +182,52 @@ impl<'a> EvalEngine<'a, '_> {
                 }
                 Ok(ControlFlow::None)
             }
+            Statement::DoWhileStatement(dw) => {
+                loop {
+                    self.bump_step(mid, dw.span)?;
+                    match self.eval_stmt(mid, &dw.body, env)? {
+                        ControlFlow::None | ControlFlow::Continue => {}
+                        ControlFlow::Break => break,
+                        ret @ ControlFlow::Return(_) => return Ok(ret),
+                    }
+                    if !self.eval_expr(mid, &dw.test, env)?.is_truthy() {
+                        break;
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Statement::SwitchStatement(sw) => {
+                let disc = self.eval_expr(mid, &sw.discriminant, env)?;
+                let switch_env = self.bindings.child(env);
+                let mut matched_idx: Option<usize> = None;
+                let mut default_idx: Option<usize> = None;
+                for (i, case) in sw.cases.iter().enumerate() {
+                    match &case.test {
+                        Some(test_expr) => {
+                            let test_val = self.eval_expr(mid, test_expr, switch_env)?;
+                            if disc.strict_eq(&test_val) {
+                                matched_idx = Some(i);
+                                break;
+                            }
+                        }
+                        None => {
+                            default_idx = Some(i);
+                        }
+                    }
+                }
+                if let Some(start) = matched_idx.or(default_idx) {
+                    for case in &sw.cases[start..] {
+                        match self.eval_stmt_slice(mid, &case.consequent, switch_env)? {
+                            ControlFlow::None => {}
+                            ControlFlow::Break => break,
+                            cf @ (ControlFlow::Return(_) | ControlFlow::Continue) => {
+                                return Ok(cf);
+                            }
+                        }
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
             Statement::ForOfStatement(fo) => self.eval_for_of(mid, fo, env),
             Statement::ForStatement(fs) => self.eval_for_stmt(mid, fs, env),
             Statement::ThrowStatement(th) => {
@@ -232,12 +279,13 @@ impl<'a> EvalEngine<'a, '_> {
         vd: &'a VariableDeclaration<'a>,
         env: ScopeId,
     ) -> Result<(), EvalErr<'a>> {
+        let is_const = vd.kind == VariableDeclarationKind::Const;
         for declarator in &vd.declarations {
             let val = match &declarator.init {
                 Some(init) => self.eval_expr(mid, init, env)?,
                 None => EvalValue::Undefined,
             };
-            self.bind_pattern(mid, &declarator.id, val, env)?;
+            self.bind_pattern_with_kind(mid, &declarator.id, val, env, is_const)?;
         }
         Ok(())
     }
@@ -250,7 +298,7 @@ impl<'a> EvalEngine<'a, '_> {
     ) -> Result<ControlFlow<'a>, EvalErr<'a>> {
         let iter_val = self.eval_expr(mid, &fo.right, env)?;
         let items: Vec<EvalValue<'a>> = match iter_val {
-            EvalValue::Array(arr) => arr,
+            EvalValue::Array(arr_rc) => arr_rc.borrow().items.clone(),
             EvalValue::String(s) => s
                 .chars()
                 .map(|c| EvalValue::String(c.to_string()))
@@ -269,20 +317,34 @@ impl<'a> EvalEngine<'a, '_> {
             let iter_env = self.bindings.child(env);
             match &fo.left {
                 ForStatementLeft::VariableDeclaration(vd) => {
+                    let is_const = vd.kind == VariableDeclarationKind::Const;
                     if let Some(d) = vd.declarations.first() {
-                        self.bind_pattern(mid, &d.id, item, iter_env)?;
+                        self.bind_pattern_with_kind(mid, &d.id, item, iter_env, is_const)?;
                     }
                 }
                 ForStatementLeft::AssignmentTargetIdentifier(id) => {
-                    if !self.bindings.set_existing(iter_env, id.name.as_str(), item) {
-                        return Err(TsError::eval(
-                            self.span(mid, id.span),
-                            format!(
-                                "cannot assign to undeclared identifier `{}` in `for...of`",
-                                id.name.as_str()
-                            ),
-                        )
-                        .into());
+                    match self.bindings.set_existing(iter_env, id.name.as_str(), item) {
+                        SetBindingResult::Updated => {}
+                        SetBindingResult::IsConst => {
+                            return Err(TsError::eval(
+                                self.span(mid, id.span),
+                                format!(
+                                    "cannot reassign `const` variable `{}` in `for...of`",
+                                    id.name.as_str()
+                                ),
+                            )
+                            .into());
+                        }
+                        SetBindingResult::NotFound => {
+                            return Err(TsError::eval(
+                                self.span(mid, id.span),
+                                format!(
+                                    "cannot assign to undeclared identifier `{}` in `for...of`",
+                                    id.name.as_str()
+                                ),
+                            )
+                            .into());
+                        }
                     }
                 }
                 _ => {
@@ -347,22 +409,35 @@ impl<'a> EvalEngine<'a, '_> {
         val: EvalValue<'a>,
         env: ScopeId,
     ) -> Result<(), EvalErr<'a>> {
-        let mut dummy = Vec::new();
-        self.bind_pattern_collect(mid, pat, val, env, &mut dummy)
+        self.bind_pattern_with_kind(mid, pat, val, env, false)
     }
 
-    pub(super) fn bind_pattern_collect(
+    pub(super) fn bind_pattern_with_kind(
         &mut self,
         mid: ModuleId,
         pat: &'a BindingPattern<'a>,
         val: EvalValue<'a>,
         env: ScopeId,
+        is_const: bool,
+    ) -> Result<(), EvalErr<'a>> {
+        let mut dummy = Vec::new();
+        self.bind_pattern_collect_with_kind(mid, pat, val, env, is_const, &mut dummy)
+    }
+
+    pub(super) fn bind_pattern_collect_with_kind(
+        &mut self,
+        mid: ModuleId,
+        pat: &'a BindingPattern<'a>,
+        val: EvalValue<'a>,
+        env: ScopeId,
+        is_const: bool,
         out: &mut Vec<(String, EvalValue<'a>)>,
     ) -> Result<(), EvalErr<'a>> {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 let name = id.name.as_str().to_string();
-                self.bindings.define(env, &name, val.clone());
+                self.bindings
+                    .define_with_kind(env, &name, val.clone(), is_const);
                 out.push((name, val));
                 Ok(())
             }
@@ -372,17 +447,17 @@ impl<'a> EvalEngine<'a, '_> {
                 } else {
                     val
                 };
-                self.bind_pattern_collect(mid, &ap.left, effective, env, out)
+                self.bind_pattern_collect_with_kind(mid, &ap.left, effective, env, is_const, out)
             }
             BindingPattern::ArrayPattern(arr_pat) => {
                 let arr = match val {
-                    EvalValue::Array(a) => a,
+                    EvalValue::Array(a) => a.borrow().items.clone(),
                     _ => Vec::new(),
                 };
                 for (i, el) in arr_pat.elements.iter().enumerate() {
                     if let Some(bp) = el.as_binding_pattern() {
                         let v = arr.get(i).cloned().unwrap_or(EvalValue::Undefined);
-                        self.bind_pattern_collect(mid, bp, v, env, out)?;
+                        self.bind_pattern_collect_with_kind(mid, bp, v, env, is_const, out)?;
                     }
                 }
                 if let Some(r) = &arr_pat.rest {
@@ -391,13 +466,20 @@ impl<'a> EvalEngine<'a, '_> {
                     } else {
                         Vec::new()
                     };
-                    self.bind_pattern_collect(mid, &r.argument, EvalValue::Array(tail), env, out)?;
+                    self.bind_pattern_collect_with_kind(
+                        mid,
+                        &r.argument,
+                        EvalValue::array(tail),
+                        env,
+                        is_const,
+                        out,
+                    )?;
                 }
                 Ok(())
             }
             BindingPattern::ObjectPattern(obj_pat) => {
                 let map = match val {
-                    EvalValue::Object(m) => m,
+                    EvalValue::Object(m) => m.borrow().entries.clone(),
                     _ => IndexMap::new(),
                 };
                 let mut used = HashSet::new();
@@ -405,7 +487,7 @@ impl<'a> EvalEngine<'a, '_> {
                     let key = self.eval_property_key(mid, &prop.key, env)?;
                     used.insert(key.clone());
                     let v = map.get(&key).cloned().unwrap_or(EvalValue::Undefined);
-                    self.bind_pattern_collect(mid, &prop.value, v, env, out)?;
+                    self.bind_pattern_collect_with_kind(mid, &prop.value, v, env, is_const, out)?;
                 }
                 if let Some(r) = &obj_pat.rest {
                     let mut rem = IndexMap::new();
@@ -414,7 +496,14 @@ impl<'a> EvalEngine<'a, '_> {
                             rem.insert(k, v);
                         }
                     }
-                    self.bind_pattern_collect(mid, &r.argument, EvalValue::Object(rem), env, out)?;
+                    self.bind_pattern_collect_with_kind(
+                        mid,
+                        &r.argument,
+                        EvalValue::object(rem),
+                        env,
+                        is_const,
+                        out,
+                    )?;
                 }
                 Ok(())
             }

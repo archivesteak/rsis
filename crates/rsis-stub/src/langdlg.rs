@@ -277,7 +277,7 @@ unsafe extern "system" fn lang_modal_proc(
         let dy = |dlu: i32| ((dlu as i64 * sy as i64 + 50) / 100) as i32;
 
         if ctx.dark_mode {
-            let pal = d2d::UiThemePalette::for_mode(true, with_active_state(|s| s.lock_core().accent_color).flatten());
+            let pal = d2d::UiThemePalette::for_mode(true, with_active_state(|s| s.lock_ui().accent_color).flatten());
             ctx.dark_bg_cr = d2d::rgb_to_colorref(pal.bg_rgb);
             ctx.dark_fg_cr = d2d::rgb_to_colorref(pal.text_rgb);
             ctx.dark_bg_brush = CreateSolidBrush(ctx.dark_bg_cr);
@@ -411,9 +411,11 @@ unsafe extern "system" fn lang_modal_proc(
                     let old = ctx.hfont;
                     ctx.hfont = new_font;
                     SendMessageW(h_combo, WM_SETFONT, new_font as usize, 1);
-                    let h_txt = GetDlgItem(hwnd_dlg, IDC_LANG_TEXT);
-                    if !h_txt.is_null() {
-                        SendMessageW(h_txt, WM_SETFONT, new_font as usize, 1);
+                    for ctl_id in [IDC_LANG_TEXT, IDOK, IDCANCEL] {
+                        let h_ctl = GetDlgItem(hwnd_dlg, ctl_id);
+                        if !h_ctl.is_null() {
+                            SendMessageW(h_ctl, WM_SETFONT, new_font as usize, 1);
+                        }
                     }
                     if !old.is_null() {
                         DeleteObject(old as _);
@@ -452,11 +454,19 @@ unsafe extern "system" fn lang_modal_proc(
 }
 
 pub(crate) fn build_lang_modal_template() -> Vec<u32> {
-    let total_bytes = size_of::<DLGTEMPLATE>() + 6;
+    const DS_SETFONT: u32 = 0x0040;
+    let face_w = to_wide("MS Shell Dlg");
+    let tail_bytes = 6 + 2 + face_w.len() * 2;
+    let total_bytes = size_of::<DLGTEMPLATE>() + tail_bytes;
     let words = total_bytes.div_ceil(size_of::<u32>());
     let mut buf = vec![0u32; words];
     let tpl = DLGTEMPLATE {
-        style: WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32 | DS_CENTER as u32,
+        style: WS_POPUP
+            | WS_CAPTION
+            | WS_SYSMENU
+            | DS_MODALFRAME as u32
+            | DS_CENTER as u32
+            | DS_SETFONT,
         dwExtendedStyle: 0,
         cdit: 0,
         x: 0,
@@ -465,10 +475,21 @@ pub(crate) fn build_lang_modal_template() -> Vec<u32> {
         cy: 76,
     };
     unsafe {
+        let base = buf.as_mut_ptr() as *mut u8;
         std::ptr::copy_nonoverlapping(
             &tpl as *const DLGTEMPLATE as *const u8,
-            buf.as_mut_ptr() as *mut u8,
+            base,
             size_of::<DLGTEMPLATE>(),
+        );
+        // After DLGTEMPLATE: menu (u16=0), class (u16=0), title (u16=0), font_size (u16=8), face_w.
+        let mut off = size_of::<DLGTEMPLATE>() + 6;
+        let pt: u16 = 8;
+        std::ptr::copy_nonoverlapping(pt.to_le_bytes().as_ptr(), base.add(off), 2);
+        off += 2;
+        std::ptr::copy_nonoverlapping(
+            face_w.as_ptr() as *const u8,
+            base.add(off),
+            face_w.len() * 2,
         );
     }
     buf
@@ -497,6 +518,7 @@ pub fn dispatch_langdlg(state: &StubState, args: &[Value]) -> Value {
             if core == "A" || core.is_empty() {
                 while let Some(tok) = state.nsis_pop() {
                     if tok.eq_ignore_ascii_case("A") || tok.is_empty() {
+                        raw.push(tok);
                         break;
                     }
                     raw.push(tok);
@@ -539,7 +561,7 @@ pub fn dispatch_langdlg(state: &StubState, args: &[Value]) -> Value {
     }
 
     let tpl = build_lang_modal_template();
-    let dark_mode = state.lock_core().dark_mode;
+    let dark_mode = state.lock_ui().dark_mode;
     let mut ctx = LangModalCtx {
         cfg: &cfg,
         default_idx: def_idx,

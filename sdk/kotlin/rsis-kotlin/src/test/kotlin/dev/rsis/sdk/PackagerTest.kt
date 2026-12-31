@@ -84,4 +84,65 @@ class PackagerTest {
         assertTrue(Paths.get(spec.pe.icon!!).isAbsolute)
         assertTrue(Paths.get(spec.ui.license!!.file!!).isAbsolute)
     }
+
+    @Test
+    fun review4PackagerRelativeAppImageSanitizedShortcutsX86AndCustomizerMerge() {
+        val dist = RsisAppDistribution(
+            appName = "CON",
+            packageVersion = "1.0.0",
+            vendor = "Acme",
+            appImageDir = Paths.get("relative/app-image"),
+            mainExecutable = "bin\\MyApp.exe",
+            windows = RsisWindowsSettings(
+                perUserInstall = false,
+                arch = dev.rsis.sdk.TargetArch.X86,
+                menu = true,
+                menuGroup = "../Acme:Tools/CON",
+                desktopShortcut = true,
+                customizer = {
+                    // KT-004: customizing single fields must merge, NOT wipe prior pe/ui/pages!
+                    pe { branding { text = "Custom Brand" } }
+                    ui { resizable = true }
+                }
+            )
+        )
+        val spec = RsisPackager.createInstallerSpec(dist)
+        // KT-002: relative appImageDir normalized to absolute
+        assertTrue(Paths.get(spec.sections.single().filesGlob.single().baseDir).isAbsolute)
+        // KT-003: reserved device name CON guarded, menuGroup sanitized without ..
+        assertEquals("\$PROGRAMFILES32\\CON_", spec.installDir)
+        val links = spec.sections.single().shortcuts.map { it.link }
+        assertEquals(listOf("\$SMPROGRAMS\\AcmeTools\\CON_\\CON_.lnk", "\$DESKTOP\\CON_.lnk"), links)
+        // KT-005: filename-only closeProcesses
+        assertEquals(listOf("MyApp.exe"), spec.upgrade?.closeProcesses)
+        // KT-004: customizer merged without losing prior PE versionInfo or UI pages
+        assertEquals("Custom Brand", spec.pe.branding?.text)
+        assertEquals("1.0.0.0", spec.pe.versionInfo?.productVersion)
+        assertTrue(spec.ui.resizable)
+        assertTrue(spec.ui.pages.any { it.kind == PageKind.INST_FILES })
+    }
+
+    @Test
+    fun pass3SynKt04ShortcutCreatesDesktopShortcutAndClassicMui2Defaults() {
+        // SYN-KT-04: Compose Multiplatform parity: menu = Start Menu, shortcut = Desktop
+        val dist = RsisAppDistribution(
+            appName = "ComposeApp",
+            packageVersion = "1.0.0",
+            appImageDir = Paths.get("C:/build/app-image"),
+            mainExecutable = "ComposeApp.exe",
+            windows = RsisWindowsSettings(
+                menu = false,
+                shortcut = true,
+                desktopShortcut = false
+            )
+        )
+        val spec = RsisPackager.createInstallerSpec(dist)
+        val links = spec.sections.single().shortcuts.map { it.link }
+        assertEquals(listOf("\$DESKTOP\\ComposeApp.lnk"), links)
+
+        // Classic native Win32 MUI2 defaults (Dark/Mica/Rounded are opt-in)
+        assertEquals(dev.rsis.sdk.UiColorScheme.LIGHT, spec.ui.colorScheme)
+        assertEquals(dev.rsis.sdk.UiBackdrop.NONE, spec.ui.backdrop)
+        assertEquals(dev.rsis.sdk.UiCornerPreference.DEFAULT, spec.ui.cornerPreference)
+    }
 }

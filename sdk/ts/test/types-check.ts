@@ -332,10 +332,12 @@ const stmts: Stmt[] = script((s) => {
   s.ini.deleteKey("$INSTDIR\\cfg.ini", "App", "Key");
   s.ini.deleteSection("$INSTDIR\\cfg.ini", "App");
   s.ini.flush("$INSTDIR\\cfg.ini");
-  s.env.pathAdd("user", "$INSTDIR\\bin", false);
-  s.env.addPath("user", "$INSTDIR\\bin2", true);
-  s.env.pathRemove("user", "$INSTDIR\\bin");
-  s.env.removePath("user", "$INSTDIR\\bin2");
+  s.env.pathAdd("$INSTDIR\\bin", { scope: "user", prepend: false });
+  s.env.addPath("$INSTDIR\\bin2", "user", true);
+  s.env.pathRemove("$INSTDIR\\bin", "user");
+  s.env.removePath("$INSTDIR\\bin2", { scope: "user" });
+  s.env.set("APP_HOME", "$INSTDIR", "user");
+  s.reg.write("HKCU", "Software\\App", "Ver", "1.0", "sz");
   s.process.regDll("$INSTDIR\\ext.dll");
   s.process.unregDll("$INSTDIR\\ext.dll");
   s.writeUninstaller("$INSTDIR\\uninstall.exe");
@@ -347,7 +349,7 @@ const stmts: Stmt[] = script((s) => {
 });
 
 // @ts-expect-error invalid EnvScope on addPath
-sb.env.addPath("global", "$INSTDIR\\bin");
+sb.env.addPath("$INSTDIR\\bin", "global");
 // @ts-expect-error invalid ScopedCanvasBuilder method arity (target is pre-bound)
 sb.ui.canvas.draw("hero", (c) => c.clear("hero", 0x000000, 0));
 
@@ -397,8 +399,14 @@ const fluent = new Installer("FluentTyped")
   .page("instFiles")
   .fn("greet", ["who"], (b) => b.detailPrint(expr.var_("who")))
   .fnScript("greetJs", "ctx.detailPrint(msg);", { params: ["msg"], bindings: { P: 1 } })
+  .customInstallTypeText("Custom")
+  .noCustomInstallType(false)
+  .componentsOnlyOnCustom(false)
+  .uninstallSteps((b) => b.fs.deleteFile("$INSTDIR\\cache.dat"))
   .callbacks({ onInit: (b) => b.detailPrint("init") });
 
+// @ts-expect-error invalid callback slot typo on Installer.callbacks
+fluent.callbacks({ onInitt: (b) => b.detailPrint("typo") });
 // @ts-expect-error invalid target arch on Installer
 fluent.arch("riscv64");
 // @ts-expect-error invalid control kind on ControlBuilder
@@ -413,6 +421,7 @@ async function verifyCliTypes(): Promise<void> {
   const _req: SdkRequest = toSdkRequest(fluent, { out: "dist/out.exe" });
 
   const rep: BuildJsonReport = await buildInstaller(typedInstaller, { out: "dist/typed.exe" });
+  const _repProto: string | undefined = rep.protocol;
   const _warnings: string[] = rep.warnings;
   const repSync: BuildJsonReport = buildInstallerSync(fluent, { out: "dist/fluent.exe" });
 
@@ -448,7 +457,7 @@ async function verifyCliTypes(): Promise<void> {
   const _errDiags = err.diagnostics;
 
   void [
-    _proto, _ver, _bin, _req, _warnings, repSync, val, valSync, ir, irDisasm,
+    _proto, _ver, _bin, _req, _repProto, _warnings, repSync, val, valSync, ir, irDisasm,
     irSync, irDisasmSync, doc, docSync, sch, schSync, _cliBin, _cliBuild,
     _cliBuildSync, _cliVal, _cliValSync, _cliIr, _cliDisasm, _cliIrSync,
     _cliDisasmSync, _cliDoc, _cliDocSync, _cliSch, _cliSchSync, _errDiags,

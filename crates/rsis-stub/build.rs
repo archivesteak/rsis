@@ -37,6 +37,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=INCLUDE");
     println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=RSIS_STUB_MINIMAL_ENTRY");
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -61,15 +62,14 @@ fn main() {
     if target_env == "msvc" {
         // Preserve exact subsystem versions so Windows 10/11 uses SM_CXPADDEDBORDER == 0
         // and classic/MUI2 dialog non-client frame heights match pixel-exact metrics.
-        // Gate `rsis_minimal_entry` and `/GUARD:EHCONT` on `CARGO_CFG_PANIC == "abort"`, or on
-        // the workspace `[profile.release-stub]` profile (which sets `opt-level = "z"` +
-        // `panic = "abort"`, though Cargo does not forward profile-level `panic = "abort"` into
-        // `CARGO_CFG_PANIC` for build scripts unless `-C panic=abort` is in `RUSTFLAGS`).
-        let is_release_stub_profile = env::var("OUT_DIR").is_ok_and(|out| {
-            out.contains("\\release-stub\\") || out.contains("/release-stub/")
-        });
+        // Activate `rsis_minimal_entry` explicitly via the `minimal-entry` Cargo feature,
+        // `RSIS_STUB_MINIMAL_ENTRY=1`, or `-C panic=abort` (`CARGO_CFG_PANIC == "abort"`),
+        // never by fragile `OUT_DIR` substring matching.
+        let minimal_entry_feature = env::var_os("CARGO_FEATURE_MINIMAL_ENTRY").is_some();
+        let minimal_entry_env = env::var("RSIS_STUB_MINIMAL_ENTRY").as_deref() == Ok("1");
         let is_panic_abort = env::var("CARGO_CFG_PANIC").as_deref() == Ok("abort")
-            || (env::var("OPT_LEVEL").as_deref() == Ok("z") && is_release_stub_profile);
+            || minimal_entry_feature
+            || minimal_entry_env;
         match target_arch.as_str() {
             "x86" => println!("cargo:rustc-link-arg-bin=rsis-stub=/SUBSYSTEM:WINDOWS,5.01"),
             "x86_64" => println!("cargo:rustc-link-arg-bin=rsis-stub=/SUBSYSTEM:WINDOWS,5.02"),
@@ -120,6 +120,12 @@ fn main() {
             println!("cargo:rustc-link-arg-bin=rsis-stub=/GUARD:EHCONT");
         }
     } else if target_env == "gnu" {
+        match target_arch.as_str() {
+            "x86" => println!("cargo:rustc-link-arg-bin=rsis-stub=-Wl,--subsystem,windows:5.01"),
+            "x86_64" => println!("cargo:rustc-link-arg-bin=rsis-stub=-Wl,--subsystem,windows:5.02"),
+            "aarch64" => println!("cargo:rustc-link-arg-bin=rsis-stub=-Wl,--subsystem,windows:10.0"),
+            _ => {}
+        }
         println!("cargo:rustc-link-arg-bin=rsis-stub=-Wl,--dynamicbase,--nxcompat,--tsaware");
         if matches!(target_arch.as_str(), "x86_64" | "aarch64") {
             println!("cargo:rustc-link-arg-bin=rsis-stub=-Wl,--high-entropy-va");

@@ -462,3 +462,226 @@ verify_publisher = false
         "verify_publisher inside new [upgrade] table must normalize to verifyPublisher"
     );
 }
+
+#[test]
+fn review4_cpack_001_002_003_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(staging.join("comp_a")).unwrap();
+    fs::write(staging.join("comp_a").join("a.txt"), b"hello").unwrap();
+
+    // CPACK-001: dotted version in packageFileName still gets .exe appended
+    let dotted = serde_json::json!({
+        "formatVersionMajor": 1,
+        "packageName": "CpackDemo",
+        "packageFileName": "CpackDemo-2.4.0-win64"
+    });
+    let doc_d = parse_cpack_json(&dotted.to_string()).unwrap();
+    let spec_d = cpack_to_spec(
+        &doc_d,
+        &CPackOptions {
+            staging_dir: Some(staging.clone()),
+            ..CPackOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        spec_d.out_file.to_string_lossy(),
+        "CpackDemo-2.4.0-win64.exe",
+        "CPACK-001: dotted packageFileName must append .exe"
+    );
+
+    // CPACK-002: R -> A -> B -> A subgroup cycle caught by 3-color DFS
+    let deep_cycle = serde_json::json!({
+        "formatVersionMajor": 1,
+        "packageName": "DeepCycle",
+        "componentGroups": {
+            "R": { "name": "R", "subgroups": ["A"], "components": [] },
+            "A": { "name": "A", "parentGroup": "R", "subgroups": ["B"], "components": [] },
+            "B": { "name": "B", "parentGroup": "A", "subgroups": ["A"], "components": [] }
+        },
+        "components": {
+            "comp_a": { "name": "comp_a", "group": "A" }
+        }
+    });
+    let doc_dc = parse_cpack_json(&deep_cycle.to_string()).unwrap();
+    assert!(
+        cpack_to_spec(
+            &doc_dc,
+            &CPackOptions {
+                staging_dir: Some(staging.clone()),
+                ..CPackOptions::default()
+            },
+        )
+        .is_err(),
+        "CPACK-002: R -> A -> B -> A subgroup cycle must fail"
+    );
+
+    // CPACK-002: additive overlay array normalization + post-merge arch -> $PROGRAMFILES32
+    let overlay = tmp.path().join("x86_overlay.toml");
+    fs::write(
+        &overlay,
+        r#"
+arch = "x86"
+[[files]]
+inline_bytes = [120]
+dest = "$INSTDIR\\extra.txt"
+no_compress = true
+"#,
+    )
+    .unwrap();
+    let base_doc = parse_cpack_json(
+        r#"{"formatVersionMajor":1,"packageName":"OverlayX86","packageInstallDirectory":"OverlayX86"}"#,
+    )
+    .unwrap();
+    let merged = cpack_to_spec(
+        &base_doc,
+        &CPackOptions {
+            staging_dir: Some(staging.clone()),
+            merge_spec: Some(overlay),
+            ..CPackOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(merged.arch, rsis::spec::TargetArchSpec::X86);
+    assert_eq!(
+        merged.install_dir.as_deref(),
+        Some(r"$PROGRAMFILES32\OverlayX86"),
+        "CPACK-002: arch=x86 in merge overlay must select $PROGRAMFILES32"
+    );
+    assert_eq!(merged.files.len(), 1);
+    assert!(
+        merged.files[0].no_compress,
+        "CPACK-002: additive [[files]] no_compress must be normalized"
+    );
+
+    // CPACK-003: dependencies / isDownloaded emits clear warning
+    let dep_doc_path = tmp.path().join("dep_cpack.json");
+    fs::write(
+        &dep_doc_path,
+        serde_json::json!({
+            "formatVersionMajor": 1,
+            "packageName": "DepWarn",
+            "components": {
+                "comp_a": { "name": "comp_a", "dependencies": ["other"], "isDownloaded": true }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_spec_w, warnings) = rsis::cpack::from_cpack_file_with_warnings(
+        &dep_doc_path,
+        &CPackOptions {
+            staging_dir: Some(staging),
+            ..CPackOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("dependencies")),
+        "CPACK-003: expected warning for unsupported dependencies, got {warnings:?}"
+    );
+}
+
+#[test]
+fn syn_cpack_01_merge_overlay_sections_preserves_and_merges_cpack_components() {
+    let tmp = TempDir::new().unwrap();
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(staging.join("runtime/bin")).unwrap();
+    fs::create_dir_all(staging.join("docs/share")).unwrap();
+    fs::write(staging.join("runtime/bin/app.exe"), b"MZ_RUNTIME").unwrap();
+    fs::write(staging.join("docs/share/readme.txt"), b"DOCS").unwrap();
+
+    let cpack_json = serde_json::json!({
+        "formatVersionMajor": 1,
+        "formatVersionMinor": 0,
+        "packageName": "MergeSectionsDemo",
+        "packageVersion": "1.0.0",
+        "componentGroups": {
+            "core_grp": {
+                "name": "core_grp",
+                "displayName": "Core Group",
+                "components": ["runtime"]
+            }
+        },
+        "components": {
+            "runtime": {
+                "name": "runtime",
+                "displayName": "Runtime",
+                "isRequired": true
+            },
+            "docs": {
+                "name": "docs",
+                "displayName": "Documentation"
+            }
+        }
+    });
+    let doc = parse_cpack_json(&cpack_json.to_string()).unwrap();
+
+    // Overlay modifies nested `runtime` section by `id` AND appends a brand new `shortcuts` section.
+    let overlay = tmp.path().join("overlay_sections.toml");
+    fs::write(
+        &overlay,
+        r#"
+[[sections]]
+id = "runtime"
+description = "Runtime augmented by overlay"
+[[sections.shortcuts]]
+link = "$SMPROGRAMS\\MergeSectionsDemo\\App.lnk"
+target = "$INSTDIR\\bin\\app.exe"
+
+[[sections]]
+id = "post_install"
+name = "Post-Install Extras"
+[[sections.files]]
+inline_text = "post-install marker"
+dest = "$INSTDIR\\marker.txt"
+"#,
+    )
+    .unwrap();
+
+    let spec = cpack_to_spec(
+        &doc,
+        &CPackOptions {
+            staging_dir: Some(staging),
+            merge_spec: Some(overlay),
+            ..CPackOptions::default()
+        },
+    )
+    .expect("CPack merge with [[sections]] must succeed");
+
+    // Must preserve both original top-level entries (`core_grp` containing `runtime`, plus `docs`)
+    // AND append `post_install`!
+    assert_eq!(
+        spec.sections.len(),
+        3,
+        "expected core_grp, docs, and appended post_install; got: {:?}",
+        spec.sections.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    assert_eq!(spec.sections[0].id.as_deref(), Some("core_grp"));
+    assert_eq!(spec.sections[0].children.len(), 1);
+    let runtime = &spec.sections[0].children[0];
+    assert_eq!(runtime.id.as_deref(), Some("runtime"));
+    assert_eq!(runtime.name, "Runtime", "existing section name preserved");
+    assert_eq!(
+        runtime.description.as_deref(),
+        Some("Runtime augmented by overlay")
+    );
+    assert_eq!(
+        runtime.files_glob.len(),
+        1,
+        "CPack staged filesGlob must not be wiped out"
+    );
+    assert_eq!(runtime.shortcuts.len(), 1);
+
+    assert_eq!(spec.sections[1].id.as_deref(), Some("docs"));
+    assert_eq!(spec.sections[1].files_glob.len(), 1);
+
+    assert_eq!(spec.sections[2].id.as_deref(), Some("post_install"));
+    assert_eq!(spec.sections[2].name, "Post-Install Extras");
+    assert_eq!(spec.sections[2].files.len(), 1);
+    assert_eq!(
+        spec.sections[2].files[0].inline_text.as_deref(),
+        Some("post-install marker")
+    );
+}

@@ -14,6 +14,22 @@
 
 include_guard(GLOBAL)
 
+if(NOT RSIS_EXECUTABLE)
+    if(DEFINED ENV{RSIS_BIN} AND NOT "$ENV{RSIS_BIN}" STREQUAL "")
+        set(_rsis_env_bin "$ENV{RSIS_BIN}")
+        string(STRIP "${_rsis_env_bin}" _rsis_env_bin)
+        if(NOT "${_rsis_env_bin}" STREQUAL "")
+            set(RSIS_EXECUTABLE "${_rsis_env_bin}" CACHE FILEPATH "Path to the RSIS installer compiler executable" FORCE)
+        endif()
+    elseif(DEFINED ENV{RSIS_EXECUTABLE} AND NOT "$ENV{RSIS_EXECUTABLE}" STREQUAL "")
+        set(_rsis_env_exe "$ENV{RSIS_EXECUTABLE}")
+        string(STRIP "${_rsis_env_exe}" _rsis_env_exe)
+        if(NOT "${_rsis_env_exe}" STREQUAL "")
+            set(RSIS_EXECUTABLE "${_rsis_env_exe}" CACHE FILEPATH "Path to the RSIS installer compiler executable" FORCE)
+        endif()
+    endif()
+endif()
+
 find_program(RSIS_EXECUTABLE
     NAMES rsis rsis.exe
     HINTS
@@ -48,6 +64,9 @@ function(rsis_configure_cpack)
     set(_one_value_args MERGE_SPEC ARCH STUB_DIR OUTPUT_SCRIPT)
     set(_multi_value_args EXTRA_ARGS)
     cmake_parse_arguments(PARSE_ARGV 0 RSIS_CPACK "${_options}" "${_one_value_args}" "${_multi_value_args}")
+    if(RSIS_CPACK_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "rsis_configure_cpack: unrecognized argument(s): ${RSIS_CPACK_UNPARSED_ARGUMENTS}")
+    endif()
 
     if(NOT RSIS_EXECUTABLE)
         message(FATAL_ERROR "rsis_configure_cpack: RSIS_EXECUTABLE is not set and 'rsis' was not found on PATH.")
@@ -74,6 +93,11 @@ function(rsis_configure_cpack)
     )
     string(APPEND _script_content
         "set(_rsis_exe \"${_rsis_exe_esc}\")\n"
+        "function(_rsis_append_arg list_var val)\n"
+        "    string(REPLACE \";\" \"\\\\;\" _esc \"\${val}\")\n"
+        "    list(APPEND \${list_var} \"\${_esc}\")\n"
+        "    set(\${list_var} \"\${\${list_var}}\" PARENT_SCOPE)\n"
+        "endfunction()\n"
         "set(_rsis_cpack_json \"\")\n"
         "if(DEFINED CPACK_TEMPORARY_PACKAGE_FILE_NAME AND EXISTS \"\${CPACK_TEMPORARY_PACKAGE_FILE_NAME}\")\n"
         "    set(_rsis_cpack_json \"\${CPACK_TEMPORARY_PACKAGE_FILE_NAME}\")\n"
@@ -85,7 +109,12 @@ function(rsis_configure_cpack)
         "if(NOT _rsis_cpack_json)\n"
         "    message(FATAL_ERROR \"RSIS CPack: could not locate CPack External JSON manifest.\")\n"
         "endif()\n"
-        "set(_rsis_cmd \"\${_rsis_exe}\" cpack \"\${_rsis_cpack_json}\" --staging-dir \"\${CPACK_TEMPORARY_DIRECTORY}\")\n"
+        "set(_rsis_cmd)\n"
+        "_rsis_append_arg(_rsis_cmd \"\${_rsis_exe}\")\n"
+        "_rsis_append_arg(_rsis_cmd \"cpack\")\n"
+        "_rsis_append_arg(_rsis_cmd \"\${_rsis_cpack_json}\")\n"
+        "_rsis_append_arg(_rsis_cmd \"--staging-dir\")\n"
+        "_rsis_append_arg(_rsis_cmd \"\${CPACK_TEMPORARY_DIRECTORY}\")\n"
     )
 
     if(RSIS_CPACK_MERGE_SPEC)
@@ -120,8 +149,13 @@ function(rsis_configure_cpack)
 
     string(APPEND _script_content
         "if(DEFINED CPACK_PACKAGE_DIRECTORY AND DEFINED CPACK_PACKAGE_FILE_NAME)\n"
-        "    set(_rsis_out \"\${CPACK_PACKAGE_DIRECTORY}/\${CPACK_PACKAGE_FILE_NAME}.exe\")\n"
-        "    list(APPEND _rsis_cmd --out \"\${_rsis_out}\")\n"
+        "    if(CPACK_PACKAGE_FILE_NAME MATCHES \"\\\\.[Ee][Xx][Ee]$\")\n"
+        "        set(_rsis_out \"\${CPACK_PACKAGE_DIRECTORY}/\${CPACK_PACKAGE_FILE_NAME}\")\n"
+        "    else()\n"
+        "        set(_rsis_out \"\${CPACK_PACKAGE_DIRECTORY}/\${CPACK_PACKAGE_FILE_NAME}.exe\")\n"
+        "    endif()\n"
+        "    _rsis_append_arg(_rsis_cmd \"--out\")\n"
+        "    _rsis_append_arg(_rsis_cmd \"\${_rsis_out}\")\n"
         "endif()\n"
         "message(STATUS \"RSIS CPack: running \${_rsis_cmd}\")\n"
         "execute_process(\n"

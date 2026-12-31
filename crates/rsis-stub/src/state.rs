@@ -4,24 +4,29 @@
 //! `nsDialogs`, `StartMenu`, and `NativeCustom` handlers) receive a shared `&StubState` —
 //! NEVER an aliasing `&mut StubState`.
 //!
-//! Synchronization model:
+//! Synchronization model (strict partial lock order: `ui_state` -> `vm_state` -> `upgrade_state`;
+//! leaf locks `container`, `ctl_colors`, `nsdialogs`, `startmenu`, `active_workers` are never held
+//! across Win32 UI/messaging calls or nested with other domain locks):
 //! - Read-only manifest & metadata (`manifest`, `overlay_flags`, `is_uninstaller`, `hinstance`,
-//!   `os_info`, `real_cmds`) are finalized before `ActiveStateGuard::install`.
-//! - Cross-thread UI handles & flags (`hwnd_*`, `hicon`, `ui_dlg_visible`, `quit_flag`, `ole_hr`)
-//!   use lock-free atomics.
-//! - Mutable VM & UI state lives behind a lightweight non-reentrant `Win32Mutex<StubCore>`
-//!   (`SRWLOCK`, zero `std::sync::Mutex` poisoning bloat) that is NEVER held across Win32
-//!   UI/messaging calls, file extraction, or re-entrant VM callbacks.
+//!   `os_info`, `real_cmds`) are finalized before `ActiveStateGuard::install_arc`.
+//! - Cross-thread UI handles, progress counters, and flags (`hwnd_*`, `hicon`, `ui_dlg_visible`,
+//!   `quit_flag`, `progress_bar_*`, `last_progress_scaled`) use lock-free atomics.
+//! - Dedicated `container: Win32Mutex<Option<ContainerReader>>` serializes concurrent worker and
+//!   GUI extractions cleanly instead of returning `None`.
+//! - Dedicated `ctl_colors: Win32Mutex<CtlColorsTable>` eliminates unlocked `*mut RuntimeCtlColors`
+//!   aliasing and `UnsafeCell`.
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
-use std::ptr::{null_mut, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use rsis_core::common::{
-    CtlColorsSpec, CustomControlKind, ExecFlagId, OverwriteMode, RegView,
+    CtlColorsSpec, CustomControlKind, ExecFlagId, OverwriteMode, RegView, REGROOTVIEW32,
+    REGROOTVIEW64,
 };
+use rsis_core::identity::BinarySignatureState;
 use rsis_core::pak::FLAG_UNINSTALLER;
 use rsis_core::vm::{
     BuiltinId, ManifestSection, RsisInstallReceipt, RsisManifest, StringTemplate, TemplatePart,
@@ -32,9 +37,12 @@ use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HBRUSH, HFONT};
 use windows_sys::Win32::Storage::FileSystem::FindClose;
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, WaitForSingleObject};
 use windows_sys::Win32::UI::Controls::{HIMAGELIST, HTREEITEM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, HICON, WNDPROC};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyCursor, DestroyIcon, DestroyWindow, DispatchMessageW, MsgWaitForMultipleObjects,
+    PeekMessageW, TranslateMessage, HCURSOR, HICON, MSG, PM_REMOVE, QS_ALLINPUT, WNDPROC,
+};
 
-use crate::container::{ContainerReader, LoadedContainer, SolidVerifyCtx};
+use crate::container::{ContainerReader, ImageSource, LoadedContainer, SolidVerifyCtx};
 use crate::nsdialogs::NsDialogsState;
 use crate::resource_ids::MSG_GENERIC_ERROR;
 use crate::startmenu::StartMenuState;
@@ -143,8 +151,8 @@ impl ExecFlags {
         }
     }
 
-    /// Converts `alter_reg_view` (`RegView` discriminant or raw `KEY_WOW64_*` bits) into Win32
-    /// `KEY_WOW64_32KEY` (`0x200`) / `KEY_WOW64_64KEY` (`0x100`) / `0` SAM bits.
+    /// Converts `alter_reg_view` (`RegView` discriminant, `REGROOTVIEW32`/`64`, or raw
+    /// `KEY_WOW64_*` bits) into Win32 `KEY_WOW64_32KEY` (`0x200`) / `KEY_WOW64_64KEY` (`0x100`) / `0` SAM bits.
     pub fn reg_view_sam_bits(&self) -> i32 {
         match self.alter_reg_view {
             0 => 0,     // RegView::Default
@@ -154,6 +162,8 @@ impl ExecFlags {
             0x200 => 0x200,
             32 => 0x200,
             64 => 0x100,
+            v if v == REGROOTVIEW32 as i32 => 0x200,
+            v if v == REGROOTVIEW64 as i32 => 0x100,
             _ => 0,
         }
     }
@@ -360,8 +370,8 @@ impl GlobalValue {
     }
 }
 
-/// Runtime control color record stored in `GWLP_USERDATA` for `WM_CTLCOLOR*`.
-#[repr(C)]
+/// Runtime control color record stored exclusively in `StubState`'s HWND-keyed map (never
+/// aliased into `GWLP_USERDATA`) for `WM_CTLCOLOR*`.
 pub struct RuntimeCtlColors {
     pub text: u32,
     pub bkc: u32,
@@ -369,6 +379,7 @@ pub struct RuntimeCtlColors {
     pub lb_style: u32,
     pub bkmode: i32,
     pub flags: u32,
+    pub last_bk_color: Option<u32>,
 }
 
 // SAFETY: `RuntimeCtlColors` is only mutated on the GUI thread inside `handle_static_bk_color`
@@ -385,6 +396,7 @@ impl RuntimeCtlColors {
             lb_style: spec.brush_style,
             bkmode: spec.bk_mode,
             flags: spec.flags,
+            last_bk_color: None,
         }
     }
 }
@@ -454,7 +466,7 @@ pub struct NativeCustomControl {
 // SAFETY: Win32 `HWND` values are process-global handles serialized by `Win32Mutex`.
 unsafe impl Send for NativeCustomControl {}
 
-/// Managed Win32 file, search, heap, and font handles owned by the VM.
+/// Managed Win32 file, search, heap, and font/image handles owned by the VM.
 pub struct ManagedResources {
     pub open_files: SmallMap<i64, HANDLE>,
     pub next_file_id: i64,
@@ -466,6 +478,8 @@ pub struct ManagedResources {
     pub created_fonts: Vec<HFONT>,
     pub hwnd_fonts: SmallMap<usize, HFONT>,
     pub created_bitmaps: Vec<HBITMAP>,
+    pub created_icons: Vec<HICON>,
+    pub created_cursors: Vec<HCURSOR>,
     pub restart_manager_sessions: SmallMap<u32, String>,
 }
 
@@ -485,6 +499,8 @@ impl Default for ManagedResources {
             created_fonts: Vec::new(),
             hwnd_fonts: SmallMap::new(),
             created_bitmaps: Vec::new(),
+            created_icons: Vec::new(),
+            created_cursors: Vec::new(),
             restart_manager_sessions: SmallMap::new(),
         }
     }
@@ -573,6 +589,22 @@ impl ManagedResources {
                 }
             }
         }
+        let icons = std::mem::take(&mut self.created_icons);
+        for ico in icons {
+            if !ico.is_null() {
+                unsafe {
+                    DestroyIcon(ico);
+                }
+            }
+        }
+        let cursors = std::mem::take(&mut self.created_cursors);
+        for cur in cursors {
+            if !cur.is_null() {
+                unsafe {
+                    DestroyCursor(cur);
+                }
+            }
+        }
         self.system_heap.clear();
         self.system_reg_stack.clear();
         let rm_sessions = self.restart_manager_sessions.take_entries();
@@ -590,28 +622,28 @@ impl ManagedResources {
     }
 }
 
-/// Mutable VM and UI state protected by `StubState::core` (`Win32Mutex`).
-///
-/// Lock guards MUST NEVER be held across Win32 UI/messaging calls, extraction, or VM callbacks.
-pub struct StubCore {
-    pub page_flags: Vec<u32>,
-    pub sections: Vec<RuntimeSection>,
-    pub inst_types: Vec<String>,
+/// Mutable VM runtime state protected by `StubState::vm_state` (`Win32Mutex`).
+pub struct VmRuntimeState {
     pub globals: Vec<GlobalValue>,
     pub nsis_stack: Vec<String>,
     pub exec_flags: ExecFlags,
     pub exec_flags_last_used: ExecFlags,
+    pub exec_flags_hack: ExecFlags,
+    pub resources: ManagedResources,
+}
+
+/// Mutable UI/wizard runtime state protected by `StubState::ui_state` (`Win32Mutex`).
+pub struct UiRuntimeState {
+    pub page_flags: Vec<u32>,
+    pub sections: Vec<RuntimeSection>,
+    pub inst_types: Vec<String>,
     pub cur_lang_idx: usize,
     pub dlg_offset: i32,
-    pub container: Option<ContainerReader>,
     pub caption: String,
     pub app_name_override: Option<String>,
     pub cur_page: i32,
     pub retcode: i32,
     pub delta: i32,
-    pub progress_bar_pos: i32,
-    pub progress_bar_len: i32,
-    pub last_progress_scaled: usize,
     pub status_tmp: String,
     pub selcom: SelComState,
     pub custom_controls: Vec<NativeCustomControl>,
@@ -629,11 +661,16 @@ pub struct StubCore {
     pub lic_ignore_wm_command: bool,
     pub lic_stream_bytes: Vec<u8>,
     pub lic_stream_pos: usize,
-    pub resources: ManagedResources,
+}
+
+/// Mutable upgrade/receipt/signature cache protected by `StubState::upgrade_state` (`Win32Mutex`).
+#[derive(Default)]
+pub struct UpgradeRuntimeState {
     pub pending_receipt: RsisInstallReceipt,
     pub deferred_inplace_receipt: Option<RsisInstallReceipt>,
     pub deferred_inplace_arp_key: Option<(rsis_core::common::RegRoot, String)>,
     pub upgrade_auth_failure: Option<UpgradeAuthFailureInfo>,
+    pub cached_self_sig: Option<BinarySignatureState>,
 }
 
 /// Structured diagnostic details captured when `HostOp::UpgradePrevious` blocks an upgrade
@@ -653,39 +690,47 @@ pub struct UpgradeAuthFailureInfo {
     pub incoming_spki: String,
 }
 
-/// RAII lease temporarily removing [`ContainerReader`] from [`StubCore`] so asset extraction,
-/// progress callbacks, and `IDD_VERIFY` message pumping execute with ZERO locks held.
+/// RAII lease holding the dedicated `StubState::container` mutex so concurrent workers
+/// (`install_thread_proc`, `async_worker_thread_proc`, GUI image loads) serialize cleanly instead
+/// of returning `None`, without blocking `ui_state` or `vm_state`.
 pub struct ContainerLease<'a> {
-    state: &'a StubState,
-    reader: Option<ContainerReader>,
+    guard: Win32MutexGuard<'a, Option<ContainerReader>>,
 }
 
 impl Deref for ContainerLease<'_> {
     type Target = ContainerReader;
     #[inline]
     fn deref(&self) -> &ContainerReader {
-        self.reader.as_ref().unwrap()
+        self.guard.as_ref().unwrap()
     }
 }
 
 impl DerefMut for ContainerLease<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut ContainerReader {
-        self.reader.as_mut().unwrap()
+        self.guard.as_mut().unwrap()
     }
 }
 
-impl Drop for ContainerLease<'_> {
-    fn drop(&mut self) {
-        if let Some(r) = self.reader.take() {
-            self.state.core.lock().container = Some(r);
-        }
-    }
+/// Per-HWND color binding stored safely inside `CtlColorsTable` (never in `GWLP_USERDATA` and
+/// never exposed as unlocked `*mut RuntimeCtlColors`).
+enum HwndCtlColorEntry {
+    Owned(RuntimeCtlColors),
+    Manifest(usize),
+}
+
+// SAFETY: `RuntimeCtlColors` is only mutated under `StubState::ctl_colors` mutex and dropped on
+// control teardown / state drop.
+unsafe impl Send for HwndCtlColorEntry {}
+
+struct CtlColorsTable {
+    manifest: Box<[RuntimeCtlColors]>,
+    hwnd_map: SmallMap<usize, HwndCtlColorEntry>,
 }
 
 /// Central runtime state of an executing RSIS installer or uninstaller stub.
 pub struct StubState {
-    // Immutable after startup / `apply_loaded_container` (before `ActiveStateGuard::install`).
+    // Immutable after startup / `apply_loaded_container` (before `ActiveStateGuard::install_arc`).
     pub overlay_flags: u32,
     pub is_uninstaller: bool,
     pub manifest: RsisManifest,
@@ -693,14 +738,10 @@ pub struct StubState {
     pub os_info: OsInfo,
     pub real_cmds: String,
 
-    // Pointer-stable `RuntimeCtlColors` entries referenced by `GWLP_USERDATA` on the GUI thread.
-    // Boxing each entry guarantees stable heap addresses across `Vec` reallocations.
-    ctl_colors: Box<[UnsafeCell<RuntimeCtlColors>]>,
-    #[allow(clippy::vec_box)]
-    dynamic_ctl_colors: Win32Mutex<Vec<Box<UnsafeCell<RuntimeCtlColors>>>>,
-    hwnd_ctl_colors: Win32Mutex<SmallMap<usize, Box<UnsafeCell<RuntimeCtlColors>>>>,
+    // Lock-protected HWND-keyed `RuntimeCtlColors` table (zero `UnsafeCell`, zero leaked raw ptrs).
+    ctl_colors: Win32Mutex<CtlColorsTable>,
 
-    // Lock-free cross-thread UI handles & atomic flags.
+    // Lock-free cross-thread UI handles, progress counters, & atomic flags.
     hwnd_parent: AtomicPtr<c_void>,
     hwnd_cur: AtomicPtr<c_void>,
     hwnd_bg: AtomicPtr<c_void>,
@@ -716,55 +757,62 @@ pub struct StubState {
     quit_flag: AtomicI32,
     shutting_down: AtomicBool,
     gui_thread_id: AtomicU32,
+    progress_bar_pos: AtomicI32,
+    progress_bar_len: AtomicI32,
+    last_progress_scaled: AtomicUsize,
     active_workers: Win32Mutex<Vec<usize>>,
 
     // Native built-in plugin UI states (short-lived locks, never held across Win32 calls).
     pub nsdialogs: Win32Mutex<NsDialogsState>,
     pub startmenu: Win32Mutex<StartMenuState>,
 
-    // Short-lived non-reentrant lock around mutable VM & UI state.
-    core: Win32Mutex<StubCore>,
+    // Dedicated container lock so concurrent extraction serializes cleanly.
+    container: Win32Mutex<Option<ContainerReader>>,
+
+    // Focused non-overlapping domain locks (strict lock order: ui_state -> vm_state -> upgrade_state).
+    ui_state: Win32Mutex<UiRuntimeState>,
+    vm_state: Win32Mutex<VmRuntimeState>,
+    upgrade_state: Win32Mutex<UpgradeRuntimeState>,
 }
 
 // SAFETY:
 // - Immutable fields (`overlay_flags`, `is_uninstaller`, `manifest`, `hinstance`, `os_info`,
-//   `real_cmds`, `ctl_colors` slice length/pointers) are only mutated via `&mut StubState`
-//   prior to `ActiveStateGuard::install(&state)`.
-// - UI handles & flags use atomic operations.
-// - `core`, `nsdialogs`, `startmenu`, and `dynamic_ctl_colors` are serialized by `Win32Mutex`.
-// - `RuntimeCtlColors` elements are only mutated on the GUI thread in `handle_static_bk_color`
-//   and dropped after all windows are destroyed.
+//   `real_cmds`) are only mutated via `&mut StubState` prior to `ActiveStateGuard::install_arc`.
+// - UI handles, progress counters, & flags use atomic operations.
+// - All mutable domain states (`ctl_colors`, `container`, `ui_state`, `vm_state`, `upgrade_state`,
+//   `nsdialogs`, `startmenu`, `active_workers`) are serialized by `Win32Mutex`.
 unsafe impl Send for StubState {}
 unsafe impl Sync for StubState {}
 
-/// Shared bridge pointer allowing Win32 callbacks and `install_thread_proc` to reach `&StubState`
-/// without ever aliasing `&mut StubState`.
+/// Shared `Arc<StubState>` bridge so Win32 callbacks and worker threads always hold strong
+/// ownership of `StubState` (eliminating raw `AtomicPtr<StubState>` UAF hazards).
 #[cfg(not(test))]
-static ACTIVE_STATE: AtomicPtr<StubState> = AtomicPtr::new(null_mut());
+static ACTIVE_STATE_ARC: Win32Mutex<Option<Arc<StubState>>> = Win32Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
-    /// Per-thread active state in unit tests so parallel `cargo test` threads never race or
-    /// restore dangling pointers across non-LIFO drop orders.
-    static ACTIVE_STATE_TLS: std::cell::Cell<*mut StubState> = const { std::cell::Cell::new(null_mut()) };
+    /// Per-thread active `Arc<StubState>` in unit tests so parallel `cargo test` threads never
+    /// race or restore dangling pointers across non-LIFO drop orders.
+    static ACTIVE_STATE_ARC_TLS: std::cell::RefCell<Option<Arc<StubState>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Installs `state` as the active shared callback bridge target and restores the previous pointer
-/// on drop.
+/// Installs an `Arc<StubState>` as the active callback bridge target and restores the previous
+/// `Arc` on drop.
 pub struct ActiveStateGuard<'a> {
-    prev: *mut StubState,
-    _marker: std::marker::PhantomData<&'a StubState>,
+    prev_arc: Option<Arc<StubState>>,
+    _marker: std::marker::PhantomData<&'a Arc<StubState>>,
 }
 
 impl<'a> ActiveStateGuard<'a> {
-    pub fn install(state: &'a StubState) -> Self {
-        let ptr = state as *const StubState as *mut StubState;
+    /// Installs an `Arc<StubState>` so both Win32 callbacks and worker threads hold strong
+    /// ownership without any raw pointer dereference or shutdown UAF.
+    pub fn install_arc(state: &'a Arc<StubState>) -> Self {
         #[cfg(not(test))]
-        let prev = ACTIVE_STATE.swap(ptr, Ordering::SeqCst);
+        let prev_arc = ACTIVE_STATE_ARC.lock().replace(Arc::clone(state));
         #[cfg(test)]
-        let prev = ACTIVE_STATE_TLS.with(|cell| cell.replace(ptr));
+        let prev_arc = ACTIVE_STATE_ARC_TLS.with(|cell| cell.borrow_mut().replace(Arc::clone(state)));
         Self {
-            prev,
+            prev_arc,
             _marker: std::marker::PhantomData,
         }
     }
@@ -773,23 +821,36 @@ impl<'a> ActiveStateGuard<'a> {
 impl Drop for ActiveStateGuard<'_> {
     fn drop(&mut self) {
         #[cfg(not(test))]
-        ACTIVE_STATE.store(self.prev, Ordering::SeqCst);
+        {
+            *ACTIVE_STATE_ARC.lock() = self.prev_arc.take();
+        }
         #[cfg(test)]
-        ACTIVE_STATE_TLS.with(|cell| cell.set(self.prev));
+        {
+            ACTIVE_STATE_ARC_TLS.with(|cell| {
+                *cell.borrow_mut() = self.prev_arc.take();
+            });
+        }
     }
 }
 
-/// Invokes `f` with `&StubState` if an active stub state is installed.
+/// Clones the active `Arc<StubState>` if installed via [`ActiveStateGuard::install_arc`].
+#[inline]
+pub fn clone_active_state_arc() -> Option<Arc<StubState>> {
+    #[cfg(not(test))]
+    {
+        ACTIVE_STATE_ARC.lock().as_ref().map(Arc::clone)
+    }
+    #[cfg(test)]
+    {
+        ACTIVE_STATE_ARC_TLS.with(|cell| cell.borrow().as_ref().map(Arc::clone))
+    }
+}
+
+/// Invokes `f` with a strongly-held `&StubState` (`Arc<StubState>` clone) if active.
 #[inline]
 pub fn with_active_state<R>(f: impl FnOnce(&StubState) -> R) -> Option<R> {
-    #[cfg(not(test))]
-    let raw = ACTIVE_STATE.load(Ordering::SeqCst);
-    #[cfg(test)]
-    let raw = ACTIVE_STATE_TLS.with(|cell| cell.get());
-    let ptr = NonNull::new(raw)?;
-    // SAFETY: `ActiveStateGuard` guarantees the pointee outlives all active callbacks and is only
-    // ever accessed via shared `&StubState`.
-    Some(f(unsafe { ptr.as_ref() }))
+    let arc = clone_active_state_arc()?;
+    Some(f(&arc))
 }
 
 impl StubState {
@@ -803,9 +864,10 @@ impl StubState {
             hinstance,
             os_info,
             real_cmds: String::new(),
-            ctl_colors: Vec::new().into_boxed_slice(),
-            dynamic_ctl_colors: Win32Mutex::new(Vec::new()),
-            hwnd_ctl_colors: Win32Mutex::new(SmallMap::new()),
+            ctl_colors: Win32Mutex::new(CtlColorsTable {
+                manifest: Vec::new().into_boxed_slice(),
+                hwnd_map: SmallMap::new(),
+            }),
             hwnd_parent: AtomicPtr::new(null_mut()),
             hwnd_cur: AtomicPtr::new(null_mut()),
             hwnd_bg: AtomicPtr::new(null_mut()),
@@ -821,28 +883,24 @@ impl StubState {
             quit_flag: AtomicI32::new(0),
             shutting_down: AtomicBool::new(false),
             gui_thread_id: AtomicU32::new(unsafe { GetCurrentThreadId() }),
+            progress_bar_pos: AtomicI32::new(0),
+            progress_bar_len: AtomicI32::new(0),
+            last_progress_scaled: AtomicUsize::new(usize::MAX),
             active_workers: Win32Mutex::new(Vec::new()),
             nsdialogs: Win32Mutex::new(NsDialogsState::default()),
             startmenu: Win32Mutex::new(StartMenuState::default()),
-            core: Win32Mutex::new(StubCore {
+            container: Win32Mutex::new(None),
+            ui_state: Win32Mutex::new(UiRuntimeState {
                 page_flags: Vec::new(),
                 sections: Vec::new(),
                 inst_types: Vec::new(),
-                globals,
-                nsis_stack: Vec::new(),
-                exec_flags: ExecFlags::default(),
-                exec_flags_last_used: ExecFlags::default(),
                 cur_lang_idx: 0,
                 dlg_offset: 0,
-                container: None,
                 caption: String::from(MSG_GENERIC_ERROR),
                 app_name_override: None,
                 cur_page: -1,
                 retcode: 0,
                 delta: 0,
-                progress_bar_pos: 0,
-                progress_bar_len: 0,
-                last_progress_scaled: usize::MAX,
                 status_tmp: String::new(),
                 selcom: SelComState::default(),
                 custom_controls: Vec::new(),
@@ -860,17 +918,21 @@ impl StubState {
                 lic_ignore_wm_command: false,
                 lic_stream_bytes: Vec::new(),
                 lic_stream_pos: 0,
-                resources: ManagedResources::default(),
-                pending_receipt: RsisInstallReceipt::default(),
-                deferred_inplace_receipt: None,
-                deferred_inplace_arp_key: None,
-                upgrade_auth_failure: None,
             }),
+            vm_state: Win32Mutex::new(VmRuntimeState {
+                globals,
+                nsis_stack: Vec::new(),
+                exec_flags: ExecFlags::default(),
+                exec_flags_last_used: ExecFlags::default(),
+                exec_flags_hack: ExecFlags::default(),
+                resources: ManagedResources::default(),
+            }),
+            upgrade_state: Win32Mutex::new(UpgradeRuntimeState::default()),
         }
     }
 
     /// Populates `StubState` from a loaded `RSISPAK` v1 container (called once before
-    /// `ActiveStateGuard::install`).
+    /// `ActiveStateGuard::install_arc`).
     pub fn apply_loaded_container(&mut self, loaded: LoadedContainer) {
         self.overlay_flags = loaded.effective_flags;
         self.is_uninstaller = (loaded.overlay.header.flags & FLAG_UNINSTALLER) != 0;
@@ -880,13 +942,14 @@ impl StubState {
     /// Populates `StubState` from an [`RsisManifest`] and optional [`ContainerReader`].
     pub fn apply_manifest(&mut self, manifest: RsisManifest, reader: Option<ContainerReader>) {
         let needed_globals = (manifest.num_globals as usize).max(INST_BASE_VARS_NUM);
-        self.ctl_colors = manifest
+        let manifest_colors = manifest
             .ctl_colors
             .iter()
             .copied()
-            .map(|spec| UnsafeCell::new(RuntimeCtlColors::from_spec(spec)))
+            .map(RuntimeCtlColors::from_spec)
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        self.ctl_colors.get_mut().manifest = manifest_colors;
 
         let page_flags: Vec<u32> = manifest.pages.iter().map(|p| p.flags).collect();
         let sections = manifest
@@ -899,32 +962,98 @@ impl StubState {
 
         self.manifest = manifest;
 
-        let core = self.core.get_mut();
-        if core.globals.len() < needed_globals {
-            core.globals
+        let vm = self.vm_state.get_mut();
+        if vm.globals.len() < needed_globals {
+            vm.globals
                 .resize(needed_globals, GlobalValue::Str(String::new()));
         }
-        core.page_flags = page_flags;
-        core.sections = sections;
-        core.inst_types = vec![String::new(); inst_types_len];
-        core.container = reader;
+        let ui = self.ui_state.get_mut();
+        ui.page_flags = page_flags;
+        ui.sections = sections;
+        ui.inst_types = vec![String::new(); inst_types_len];
+        *self.container.get_mut() = reader;
     }
 
-    /// Acquires the short-lived non-reentrant core lock.
-    ///
-    /// Callers MUST drop the returned guard before any Win32 UI/messaging call or VM callback.
+    /// Acquires the short-lived `UiRuntimeState` lock (lock order 1).
+    /// Callers MUST drop the guard before Win32 UI/messaging calls or VM callbacks.
     #[inline]
-    pub fn lock_core(&self) -> Win32MutexGuard<'_, StubCore> {
-        self.core.lock()
+    pub fn lock_ui(&self) -> Win32MutexGuard<'_, UiRuntimeState> {
+        self.ui_state.lock()
     }
 
-    /// Temporarily leases the [`ContainerReader`] out of `StubCore` so extraction runs unlocked.
+    /// Acquires the short-lived `VmRuntimeState` lock (lock order 2).
+    /// Callers MUST drop the guard before Win32 UI/messaging calls or VM callbacks.
+    #[inline]
+    pub fn lock_vm(&self) -> Win32MutexGuard<'_, VmRuntimeState> {
+        self.vm_state.lock()
+    }
+
+    /// Acquires the short-lived `UpgradeRuntimeState` lock (lock order 3).
+    #[allow(dead_code)]
+    #[inline]
+    pub fn lock_upgrade(&self) -> Win32MutexGuard<'_, UpgradeRuntimeState> {
+        self.upgrade_state.lock()
+    }
+
+    /// Acquires the dedicated `ContainerReader` mutex so concurrent extractions serialize cleanly.
     pub fn take_container(&self) -> Option<ContainerLease<'_>> {
-        let reader = self.core.lock().container.take()?;
-        Some(ContainerLease {
-            state: self,
-            reader: Some(reader),
-        })
+        let guard = self.container.lock();
+        if guard.is_some() {
+            Some(ContainerLease { guard })
+        } else {
+            None
+        }
+    }
+
+    /// Clones the pinned backing [`ImageSource`] of the running executable (if loaded).
+    pub fn container_image_source(&self) -> Option<ImageSource> {
+        self.container.lock().as_ref().map(|c| c.image_source())
+    }
+
+    // ---- Lock-free atomic progress counters (`ARCH-PERF-01`) ----
+
+    #[inline]
+    pub fn progress_bar_pos(&self) -> i32 {
+        self.progress_bar_pos.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_progress_bar_pos(&self, v: i32) {
+        self.progress_bar_pos.store(v, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn inc_progress_bar_pos(&self) -> i32 {
+        self.progress_bar_pos.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    pub fn progress_bar_len(&self) -> i32 {
+        self.progress_bar_len.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_progress_bar_len(&self, v: i32) {
+        self.progress_bar_len.store(v, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn last_progress_scaled(&self) -> usize {
+        self.last_progress_scaled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn swap_last_progress_scaled(&self, v: usize) -> usize {
+        self.last_progress_scaled.swap(v, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn reset_progress(&self, total_len: i32) {
+        self.progress_bar_pos.store(0, Ordering::Release);
+        self.progress_bar_len.store(total_len, Ordering::Release);
+        self.last_progress_scaled.store(usize::MAX, Ordering::Release);
     }
 
     /// Extracts an embedded datablock asset into memory (up to `max_bytes`).
@@ -999,6 +1128,9 @@ impl StubState {
     }
 
     /// Signals shutdown and waits up to `timeout_ms` for all tracked worker threads to exit.
+    ///
+    /// When called on the GUI thread, uses `MsgWaitForMultipleObjects` and pumps queued Win32
+    /// messages so worker threads performing synchronous `SendMessageW` calls cannot deadlock.
     /// Returns `true` if every tracked worker exited cleanly.
     pub fn wait_for_workers(&self, timeout_ms: u32) -> bool {
         self.request_shutdown();
@@ -1010,16 +1142,40 @@ impl StubState {
             return true;
         }
         const WAIT_OBJECT_0: u32 = 0;
+        let on_gui = self.is_gui_thread();
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
         let mut remaining = Vec::new();
         for raw in handles {
             let h = raw as HANDLE;
-            let wait_ms = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .min(u32::MAX as u128) as u32;
-            let res = unsafe { WaitForSingleObject(h, wait_ms) };
-            if res == WAIT_OBJECT_0 {
+            let exited = loop {
+                let wait_ms = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32;
+                let res = if on_gui {
+                    unsafe { MsgWaitForMultipleObjects(1, &h, 0, wait_ms, QS_ALLINPUT) }
+                } else {
+                    unsafe { WaitForSingleObject(h, wait_ms) }
+                };
+                if res == WAIT_OBJECT_0 {
+                    break true;
+                }
+                if on_gui && res == WAIT_OBJECT_0 + 1 {
+                    unsafe {
+                        let mut msg: MSG = std::mem::zeroed();
+                        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0;
+                    }
+                    continue;
+                }
+                break false;
+            };
+            if exited {
                 unsafe {
                     CloseHandle(h);
                 }
@@ -1156,13 +1312,13 @@ impl StubState {
 
     #[inline]
     pub fn exec_flags_snapshot(&self) -> ExecFlags {
-        self.core.lock().exec_flags
+        self.vm_state.lock().exec_flags
     }
 
     #[inline]
     pub fn with_exec_flags<R>(&self, f: impl FnOnce(&mut ExecFlags) -> R) -> R {
-        let mut core = self.core.lock();
-        f(&mut core.exec_flags)
+        let mut vm = self.vm_state.lock();
+        f(&mut vm.exec_flags)
     }
 
     #[inline]
@@ -1193,19 +1349,19 @@ impl StubState {
                 return GlobalValue::Str(iptrtostr(h as isize));
             }
         }
-        let core = self.core.lock();
-        core.globals.get(slot).cloned().unwrap_or(GlobalValue::Null)
+        let vm = self.vm_state.lock();
+        vm.globals.get(slot).cloned().unwrap_or(GlobalValue::Null)
     }
 
     pub fn set_global(&self, slot: usize, value: GlobalValue) {
-        let mut core = self.core.lock();
-        if slot >= core.globals.len() {
+        let mut vm = self.vm_state.lock();
+        if slot >= vm.globals.len() {
             if slot > u16::MAX as usize {
                 return;
             }
-            core.globals.resize(slot + 1, GlobalValue::Null);
+            vm.globals.resize(slot + 1, GlobalValue::Null);
         }
-        core.globals[slot] = value;
+        vm.globals[slot] = value;
     }
 
     pub fn get_var_str(&self, slot: usize) -> String {
@@ -1232,7 +1388,7 @@ impl StubState {
             BuiltinId::HwndParent => GlobalValue::Int(self.hwnd_parent() as isize as i64),
             BuiltinId::ClickText => GlobalValue::Str(self.get_var_str(INST_CLICK as usize)),
             BuiltinId::AppName => {
-                if let Some(ref name) = self.core.lock().app_name_override {
+                if let Some(ref name) = self.ui_state.lock().app_name_override {
                     return GlobalValue::Str(name.clone());
                 }
                 GlobalValue::Str(self.resolve_ui_string(UiStringId::Name))
@@ -1260,7 +1416,7 @@ impl StubState {
                 GlobalValue::Bool(self.exec_flags_snapshot().skip_files != 0)
             }
             BuiltinId::AutoClose => GlobalValue::Bool(self.exec_flags_snapshot().autoclose != 0),
-            BuiltinId::CurrentPage => GlobalValue::Int(self.core.lock().cur_page as i64),
+            BuiltinId::CurrentPage => GlobalValue::Int(self.ui_state.lock().cur_page as i64),
         }
     }
 
@@ -1281,9 +1437,9 @@ impl StubState {
             BuiltinId::ClickText => self.set_var_str(INST_CLICK as usize, &val.to_string_val()),
             BuiltinId::AppName => {
                 let s = val.to_string_val();
-                let mut core = self.core.lock();
-                core.caption = s.clone();
-                core.app_name_override = Some(s);
+                let mut ui = self.ui_state.lock();
+                ui.caption = s.clone();
+                ui.app_name_override = Some(s);
             }
             BuiltinId::Silent => {
                 let s = i32::from(val.is_truthy());
@@ -1311,12 +1467,12 @@ impl StubState {
             }
             BuiltinId::RegView => {
                 let v = val.to_i64() as i32;
-                let mut core = self.core.lock();
+                let mut vm = self.vm_state.lock();
                 if v == RegView::LastUsed.to_u8() as i32 {
-                    core.exec_flags.alter_reg_view = core.exec_flags_last_used.alter_reg_view;
+                    vm.exec_flags.alter_reg_view = vm.exec_flags_last_used.alter_reg_view;
                 } else {
-                    core.exec_flags_last_used.alter_reg_view = core.exec_flags.alter_reg_view;
-                    core.exec_flags.alter_reg_view = v;
+                    vm.exec_flags_last_used.alter_reg_view = vm.exec_flags.alter_reg_view;
+                    vm.exec_flags.alter_reg_view = v;
                 }
             }
             BuiltinId::OverwriteMode => {
@@ -1325,12 +1481,12 @@ impl StubState {
             }
             BuiltinId::DetailsPrint => {
                 let v = val.to_i64() as i32;
-                let mut core = self.core.lock();
+                let mut vm = self.vm_state.lock();
                 if v < 0 {
-                    core.exec_flags.status_update = core.exec_flags_last_used.status_update;
+                    vm.exec_flags.status_update = vm.exec_flags_last_used.status_update;
                 } else {
-                    core.exec_flags_last_used.status_update = core.exec_flags.status_update;
-                    core.exec_flags.status_update = v;
+                    vm.exec_flags_last_used.status_update = vm.exec_flags.status_update;
+                    vm.exec_flags.status_update = v;
                 }
             }
             BuiltinId::AllowSkipFiles => {
@@ -1342,7 +1498,7 @@ impl StubState {
                 self.with_exec_flags(|ef| ef.autoclose = v);
             }
             BuiltinId::CurrentPage => {
-                self.core.lock().cur_page = val.to_i64() as i32;
+                self.ui_state.lock().cur_page = val.to_i64() as i32;
             }
         }
     }
@@ -1350,16 +1506,16 @@ impl StubState {
     // ---- NSIS string stack (`NsisPush` / `NsisPop` / `NsisExch`) ----
 
     pub fn nsis_push(&self, text: String) {
-        self.core.lock().nsis_stack.push(text);
+        self.vm_state.lock().nsis_stack.push(text);
     }
 
     pub fn nsis_pop(&self) -> Option<String> {
-        self.core.lock().nsis_stack.pop()
+        self.vm_state.lock().nsis_stack.pop()
     }
 
     pub fn nsis_exch(&self, depth: usize) -> Result<(), ()> {
-        let mut core = self.core.lock();
-        let len = core.nsis_stack.len();
+        let mut vm = self.vm_state.lock();
+        let len = vm.nsis_stack.len();
         if len == 0 || depth >= len {
             return Err(());
         }
@@ -1368,14 +1524,14 @@ impl StubState {
         }
         let top_idx = len - 1;
         let other_idx = top_idx - depth;
-        core.nsis_stack.swap(top_idx, other_idx);
+        vm.nsis_stack.swap(top_idx, other_idx);
         Ok(())
     }
 
     // ---- Convenience accessors for well-known built-in variables ----
 
     pub fn caption(&self) -> String {
-        self.core.lock().caption.clone()
+        self.ui_state.lock().caption.clone()
     }
     pub fn cmdline(&self) -> String {
         self.get_var_str(INST_CMDLINE as usize)
@@ -1486,7 +1642,7 @@ impl StubState {
         if depth >= MAX_TEMPLATE_DEPTH {
             return String::new();
         }
-        let cur_lang_idx = self.core.lock().cur_lang_idx;
+        let cur_lang_idx = self.ui_state.lock().cur_lang_idx;
         let tmpl = self
             .manifest
             .languages
@@ -1514,7 +1670,7 @@ impl StubState {
         if depth >= MAX_TEMPLATE_DEPTH {
             return String::new();
         }
-        let cur_lang_idx = self.core.lock().cur_lang_idx;
+        let cur_lang_idx = self.ui_state.lock().cur_lang_idx;
         let slot = self
             .manifest
             .languages
@@ -1578,107 +1734,191 @@ impl StubState {
         }
     }
 
-    // ---- Pointer-stable `RuntimeCtlColors` table ----
+    // ---- Lock-protected HWND-keyed `RuntimeCtlColors` table (zero raw pointers) ----
 
-    /// Looks up a pointer-stable `RuntimeCtlColors` entry by manifest index.
-    pub fn ctl_colors_ptr(&self, idx: usize) -> *mut RuntimeCtlColors {
-        self.ctl_colors
-            .get(idx)
-            .map(UnsafeCell::get)
-            .unwrap_or(null_mut())
-    }
-
-    /// Allocates a pointer-stable dynamic `RuntimeCtlColors` entry for runtime `SetCtlColors`.
-    pub fn alloc_dynamic_ctl_color(&self, spec: CtlColorsSpec) -> *mut RuntimeCtlColors {
-        let boxed = Box::new(UnsafeCell::new(RuntimeCtlColors::from_spec(spec)));
-        let ptr = boxed.get();
-        self.dynamic_ctl_colors.lock().push(boxed);
-        ptr
-    }
-
-    /// Sets or updates a pointer-stable per-HWND `RuntimeCtlColors` entry in-place, freeing any
-    /// superseded `HBRUSH` without unbounded vector growth across Back/Next or theme switches.
-    pub fn set_hwnd_ctl_color(&self, hwnd: HWND, spec: CtlColorsSpec) -> *mut RuntimeCtlColors {
-        let mut map = self.hwnd_ctl_colors.lock();
-        if let Some(existing) = map.get_mut(hwnd as usize) {
-            // SAFETY: Mutated only on the GUI thread via `apply_ctl_color` / `handle_static_bk_color`.
-            unsafe {
-                let c = &mut *existing.get();
-                if !c.bkb.is_null() {
-                    DeleteObject(c.bkb as _);
-                }
-                *c = RuntimeCtlColors::from_spec(spec);
-            }
-            return existing.get();
+    /// Binds `hwnd` to a manifest `CtlColors` table entry by index (or removes the binding if out
+    /// of bounds).
+    pub fn set_hwnd_manifest_ctl_color(&self, hwnd: HWND, idx: usize) {
+        if hwnd.is_null() {
+            return;
         }
-        let boxed = Box::new(UnsafeCell::new(RuntimeCtlColors::from_spec(spec)));
-        let ptr = boxed.get();
-        map.insert(hwnd as usize, boxed);
-        ptr
+        let mut tbl = self.ctl_colors.lock();
+        if idx < tbl.manifest.len() {
+            tbl.hwnd_map
+                .insert(hwnd as usize, HwndCtlColorEntry::Manifest(idx));
+        } else {
+            let _ = tbl.hwnd_map.remove(hwnd as usize);
+        }
+    }
+
+    /// Sets or updates a per-HWND `RuntimeCtlColors` entry in-place, freeing any superseded
+    /// `HBRUSH` safely under `self.ctl_colors` mutex.
+    pub fn set_hwnd_ctl_color(&self, hwnd: HWND, spec: CtlColorsSpec) {
+        if hwnd.is_null() {
+            return;
+        }
+        let mut tbl = self.ctl_colors.lock();
+        if let Some(HwndCtlColorEntry::Owned(existing)) = tbl.hwnd_map.get_mut(hwnd as usize) {
+            *existing = RuntimeCtlColors::from_spec(spec);
+            return;
+        }
+        tbl.hwnd_map.insert(
+            hwnd as usize,
+            HwndCtlColorEntry::Owned(RuntimeCtlColors::from_spec(spec)),
+        );
+    }
+
+    /// Runs `f` with exclusive synchronized access to the `RuntimeCtlColors` record associated
+    /// with `hwnd` (if any). Never leaks raw pointers across lock release.
+    pub fn with_hwnd_ctl_color<R>(
+        &self,
+        hwnd: HWND,
+        f: impl FnOnce(&mut RuntimeCtlColors) -> R,
+    ) -> Option<R> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut tbl = self.ctl_colors.lock();
+        let CtlColorsTable { manifest, hwnd_map } = &mut *tbl;
+        match hwnd_map.get_mut(hwnd as usize)? {
+            HwndCtlColorEntry::Owned(c) => Some(f(c)),
+            HwndCtlColorEntry::Manifest(idx) => manifest.get_mut(*idx).map(f),
+        }
+    }
+
+    /// Returns `true` if `hwnd` currently has a `RuntimeCtlColors` binding.
+    #[cfg(test)]
+    pub fn has_hwnd_ctl_color(&self, hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        self.ctl_colors.lock().hwnd_map.get(hwnd as usize).is_some()
     }
 
     /// Releases the per-HWND `RuntimeCtlColors` record (and its brush) for a destroyed control.
     pub fn free_hwnd_ctl_color(&self, hwnd: HWND) {
-        let _ = self.hwnd_ctl_colors.lock().remove(hwnd as usize);
+        if !hwnd.is_null() {
+            let _ = self.ctl_colors.lock().hwnd_map.remove(hwnd as usize);
+        }
     }
 
-    /// Validates that `ptr` is a live `RuntimeCtlColors` pointer owned by this `StubState`
-    /// before dereferencing it from `GWLP_USERDATA`.
-    pub fn is_valid_ctl_color_ptr(&self, ptr: *const RuntimeCtlColors) -> bool {
-        if ptr.is_null() || (ptr as usize) % std::mem::align_of::<RuntimeCtlColors>() != 0 {
+    // ---- Tracked GDI / Icon Handle Validation ----
+
+    pub fn is_tracked_font(&self, hfont: HFONT) -> bool {
+        if hfont.is_null() {
             return false;
         }
-        let addr = ptr as usize;
-        if self.ctl_colors.iter().any(|b| b.get() as usize == addr) {
+        let vm = self.vm_state.lock();
+        vm.resources.created_fonts.contains(&hfont)
+            || vm.resources.hwnd_fonts.iter().any(|&(_, f)| f == hfont)
+    }
+
+    pub fn is_tracked_image(&self, img_type: u32, handle: *mut c_void) -> bool {
+        if handle.is_null() {
+            return false;
+        }
+        if img_type == 1 /* IMAGE_ICON */ && handle == (self.hicon() as *mut c_void) {
             return true;
         }
-        if self
-            .dynamic_ctl_colors
-            .lock()
+        let vm = self.vm_state.lock();
+        match img_type {
+            0 /* IMAGE_BITMAP */ => vm.resources.created_bitmaps.contains(&(handle as HBITMAP)),
+            1 /* IMAGE_ICON */ => vm.resources.created_icons.contains(&(handle as HICON)),
+            2 /* IMAGE_CURSOR */ => vm.resources.created_cursors.contains(&(handle as HCURSOR)),
+            _ => false,
+        }
+    }
+
+    /// Safely deletes a GDI object ONLY if tracked in `ManagedResources` (prevents arbitrary handle
+    /// deletion from `System::Call gdi32::DeleteObject`).
+    pub fn delete_tracked_gdi_object(&self, handle: *mut c_void) -> bool {
+        if handle.is_null() {
+            return false;
+        }
+        let mut vm = self.vm_state.lock();
+        if let Some(pos) = vm
+            .resources
+            .created_fonts
             .iter()
-            .any(|b| b.get() as usize == addr)
+            .position(|&f| (f as *mut c_void) == handle)
         {
-            return true;
+            vm.resources.created_fonts.swap_remove(pos);
+            drop(vm);
+            return unsafe { DeleteObject(handle) != 0 };
         }
-        self.hwnd_ctl_colors
-            .lock()
+        if let Some(pos) = vm
+            .resources
+            .created_bitmaps
             .iter()
-            .any(|(_, b)| b.get() as usize == addr)
+            .position(|&b| (b as *mut c_void) == handle)
+        {
+            vm.resources.created_bitmaps.swap_remove(pos);
+            drop(vm);
+            return unsafe { DeleteObject(handle) != 0 };
+        }
+        false
+    }
+
+    /// Safely destroys an icon ONLY if tracked in `ManagedResources::created_icons`.
+    pub fn destroy_tracked_icon(&self, handle: HICON) -> bool {
+        if handle.is_null() {
+            return false;
+        }
+        let mut vm = self.vm_state.lock();
+        if let Some(pos) = vm
+            .resources
+            .created_icons
+            .iter()
+            .position(|&ico| ico == handle)
+        {
+            vm.resources.created_icons.swap_remove(pos);
+            drop(vm);
+            return unsafe { DestroyIcon(handle) != 0 };
+        }
+        false
+    }
+
+    pub fn cached_self_sig_state(&self) -> Option<BinarySignatureState> {
+        self.upgrade_state.lock().cached_self_sig.clone()
+    }
+
+    pub fn set_cached_self_sig_state(&self, sig: BinarySignatureState) {
+        self.upgrade_state.lock().cached_self_sig = Some(sig);
     }
 
     // ---- Install Receipt & Deferred In-Place Upgrade State ----
 
     pub fn with_pending_receipt<R>(&self, f: impl FnOnce(&mut RsisInstallReceipt) -> R) -> R {
-        let mut core = self.core.lock();
-        f(&mut core.pending_receipt)
+        let mut upg = self.upgrade_state.lock();
+        f(&mut upg.pending_receipt)
     }
 
     pub fn snapshot_pending_receipt(&self) -> RsisInstallReceipt {
-        self.core.lock().pending_receipt.clone()
+        self.upgrade_state.lock().pending_receipt.clone()
     }
 
     pub fn set_deferred_inplace_receipt(&self, receipt: Option<RsisInstallReceipt>) {
-        self.core.lock().deferred_inplace_receipt = receipt;
+        self.upgrade_state.lock().deferred_inplace_receipt = receipt;
     }
 
     pub fn take_deferred_inplace_receipt(&self) -> Option<RsisInstallReceipt> {
-        self.core.lock().deferred_inplace_receipt.take()
+        self.upgrade_state.lock().deferred_inplace_receipt.take()
     }
 
     pub fn set_deferred_inplace_arp_key(&self, key: Option<(rsis_core::common::RegRoot, String)>) {
-        self.core.lock().deferred_inplace_arp_key = key;
+        self.upgrade_state.lock().deferred_inplace_arp_key = key;
     }
 
     pub fn take_deferred_inplace_arp_key(&self) -> Option<(rsis_core::common::RegRoot, String)> {
-        self.core.lock().deferred_inplace_arp_key.take()
+        self.upgrade_state.lock().deferred_inplace_arp_key.take()
     }
 
     pub fn set_upgrade_auth_failure(&self, info: Option<UpgradeAuthFailureInfo>) {
-        self.core.lock().upgrade_auth_failure = info;
+        self.upgrade_state.lock().upgrade_auth_failure = info;
     }
 
     pub fn upgrade_auth_failure(&self) -> Option<UpgradeAuthFailureInfo> {
-        self.core.lock().upgrade_auth_failure.clone()
+        self.upgrade_state.lock().upgrade_auth_failure.clone()
     }
 
     // ---- Cleanup ----
@@ -1718,22 +1958,25 @@ impl StubState {
 
         if all_stopped {
             crate::d2d::shutdown_d2d();
+            let _ = self.container.lock().take();
             {
-                let mut core = self.core.lock();
-                let _ = core.container.take();
-                core.resources.close_all();
-                core.nsis_stack.clear();
-                core.custom_controls.clear();
-                core.async_done_callbacks.clear();
-                core.pending_status_updates.clear();
+                let mut ui = self.ui_state.lock();
+                ui.custom_controls.clear();
+                ui.async_done_callbacks.clear();
+                ui.pending_status_updates.clear();
+            }
+            {
+                let mut vm = self.vm_state.lock();
+                vm.resources.close_all();
+                vm.nsis_stack.clear();
             }
             let pdir = self.plugins_dir();
             if !pdir.is_empty() {
-                crate::win32_util::my_delete(self, &pdir, DEL_DIR | DEL_RECURSE | DEL_REBOOT);
+                let _ = crate::win32_util::my_delete(self, &pdir, DEL_DIR | DEL_RECURSE | DEL_REBOOT);
             }
         } else {
             // Avoid tearing down D2D/resources/plugins dir while a worker may still reference them.
-            let _ = self.core.lock().container.take();
+            let _ = self.container.lock().take();
         }
     }
 }
@@ -1741,6 +1984,6 @@ impl StubState {
 impl Drop for StubState {
     fn drop(&mut self) {
         let _ = self.wait_for_workers(2000);
-        self.core.get_mut().resources.close_all();
+        self.vm_state.get_mut().resources.close_all();
     }
 }

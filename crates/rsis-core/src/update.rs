@@ -619,10 +619,16 @@ impl<'de> Deserialize<'de> for StrictJsonValue {
     }
 }
 
-/// Parse a [`SignedEnvelope`] from JSON, rejecting duplicate object keys and unknown fields.
-pub fn parse_signed_envelope<T: DeserializeOwned>(json: &str) -> Result<SignedEnvelope<T>, UpdateError> {
+/// Parse arbitrary JSON strictly, rejecting duplicate object keys at any nesting depth.
+pub fn parse_strict_json(json: &str) -> Result<JsonValue, UpdateError> {
     let StrictJsonValue(val) =
         serde_json::from_str(json).map_err(|e| UpdateError::InvalidJson(e.to_string()))?;
+    Ok(val)
+}
+
+/// Parse a [`SignedEnvelope`] from JSON, rejecting duplicate object keys and unknown fields.
+pub fn parse_signed_envelope<T: DeserializeOwned>(json: &str) -> Result<SignedEnvelope<T>, UpdateError> {
+    let val = parse_strict_json(json)?;
     serde_json::from_value(val).map_err(|e| UpdateError::InvalidJson(e.to_string()))
 }
 
@@ -741,8 +747,12 @@ pub fn verify_release_for_channel(
 /// - SemVer rollback protection against `current_installed_version` (unless `allow_downgrade` is true)
 ///   and `min_from_version` eligibility.
 ///
-/// New callers should prefer [`verify_release_for_channel`] or [`verify_release_with_options`] to
-/// enforce channel binding and local downgrade consent.
+/// Deprecated: use [`verify_release_for_channel`] or [`verify_release_with_options`] to enforce
+/// channel binding and explicit local downgrade consent. Always disables downgrades
+/// (`local_allow_downgrade = false`).
+#[deprecated(
+    note = "use verify_release_for_channel or verify_release_with_options to bind channel and downgrade policy"
+)]
 pub fn verify_release(
     active_root: &RootMetadata,
     signed_release: &SignedEnvelope<ReleaseMetadata>,
@@ -757,7 +767,7 @@ pub fn verify_release(
         min_metadata_version,
         now_unix,
         None,
-        signed_release.signed.allow_downgrade,
+        false,
     )
 }
 
@@ -829,6 +839,12 @@ fn verify_release_inner(
             .filter_map(|s| normalize_sha256_hex(s))
             .collect();
         for art in &rel.artifacts {
+            if !art.authenticode_required {
+                return Err(UpdateError::InvalidMetadata(format!(
+                    "artifact '{}' cannot set authenticodeRequired=false when active root pins Authenticode SPKI keys",
+                    art.arch
+                )));
+            }
             for spki in &art.spki_sha256 {
                 let norm = normalize_sha256_hex(spki).ok_or_else(|| {
                     UpdateError::InvalidKey(format!("invalid artifact spkiSha256 '{spki}'"))
@@ -874,6 +890,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn tuf_root_rotation_release_verification_and_attack_rejections() {
         let root_k1 = test_key(1);
         let root_k2 = test_key(2);
@@ -1011,6 +1028,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn repro_update_security_spki_root_max_channel_arch_json_and_expiry() {
         let root_k = test_key(1);
         let rel_k = test_key(2);

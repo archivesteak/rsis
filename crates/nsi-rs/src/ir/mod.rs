@@ -11,6 +11,7 @@ pub mod frontend;
 pub mod instruction;
 pub mod program;
 pub mod resource;
+pub mod spans;
 pub mod validate;
 pub mod variable;
 
@@ -43,6 +44,7 @@ pub use crate::ir::resource::{
     ResourcePatchId, SupportedOsSpec, UiDialogOverride, UiDialogTarget, VersionInfoSpec,
     VersionKeyEntry,
 };
+pub use crate::ir::spans::{IrBlockKey, IrDebugSpans};
 pub use crate::ir::variable::{
     is_shell_constant, BuiltinVar, UserVarDecl, VarRef, VarScope, VariableTable, MAX_USER_VARS,
     SHELL_CONSTANT_NAMES,

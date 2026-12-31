@@ -82,10 +82,14 @@ pub(super) enum PreprocessMode {
 
 #[derive(Debug, Clone)]
 pub(super) enum CodeStmt {
-    Label(String),
+    Label {
+        name: String,
+        span: Option<SourceSpan>,
+    },
     Inst {
         inst: IrInstruction,
         is_continuation: bool,
+        span: Option<SourceSpan>,
     },
 }
 
@@ -96,12 +100,14 @@ pub(super) enum ActiveCode {
         section: SectionIr,
         stmts: Vec<CodeStmt>,
         local_labels: IndexSet<AsciiCi>,
+        open_span: SourceSpan,
     },
     Function {
         is_uninstall: bool,
         function: FunctionIr,
         stmts: Vec<CodeStmt>,
         local_labels: IndexSet<AsciiCi>,
+        open_span: SourceSpan,
     },
 }
 
@@ -109,6 +115,82 @@ pub(super) enum ActiveCode {
 pub(super) struct ActivePage {
     pub(super) is_uninstall: bool,
     pub(super) page: PageIr,
+    pub(super) open_span: SourceSpan,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ContinuationScanState {
+    in_comment: bool,
+    in_comment_block: bool,
+    in_quote: Option<u8>,
+    pending_slash: bool,
+    pending_star: bool,
+    pending_dollar: bool,
+    pending_dollar_backslash: bool,
+}
+
+impl ContinuationScanState {
+    fn reset(&mut self, in_comment_block: bool) {
+        *self = Self {
+            in_comment_block,
+            ..Self::default()
+        };
+    }
+
+    /// Incrementally advance comment/quote tracking over a newly appended continuation segment
+    /// in O(segment.len()) time, avoiding O(N^2) re-lexing of `line_build`.
+    fn advance(&mut self, segment: &str) {
+        if self.in_comment {
+            return;
+        }
+        for &b in segment.as_bytes() {
+            if self.in_comment_block {
+                if self.pending_star && b == b'/' {
+                    self.in_comment_block = false;
+                    self.pending_star = false;
+                } else {
+                    self.pending_star = b == b'*';
+                }
+                continue;
+            }
+            if let Some(q) = self.in_quote {
+                if self.pending_dollar_backslash {
+                    self.pending_dollar_backslash = false;
+                    if matches!(b, b'"' | b'\'' | b'`') {
+                        continue;
+                    }
+                } else if self.pending_dollar {
+                    self.pending_dollar = false;
+                    if b == b'\\' {
+                        self.pending_dollar_backslash = true;
+                        continue;
+                    }
+                }
+                if b == b'$' {
+                    self.pending_dollar = true;
+                } else if b == q {
+                    self.in_quote = None;
+                }
+                continue;
+            }
+            if self.pending_slash {
+                self.pending_slash = false;
+                if b == b'*' {
+                    self.in_comment_block = true;
+                    continue;
+                }
+            }
+            match b {
+                b';' | b'#' => {
+                    self.in_comment = true;
+                    return;
+                }
+                b'/' => self.pending_slash = true,
+                b'"' | b'\'' | b'`' => self.in_quote = Some(b),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Stateful per-compilation NSI compiler. Contains no global mutable state.
@@ -121,8 +203,11 @@ pub struct NsiCompiler {
     pub(super) uninstall_mode: bool,
     pub(super) sectiongroup_open_cnt: usize,
     pub(super) sectiongroup_uninstall: bool,
+    pub(super) sectiongroup_spans: Vec<SourceSpan>,
+    pub(super) current_span: Option<SourceSpan>,
     pub(super) inside_comment: bool,
     pub(super) line_build: String,
+    pub(super) line_build_state: ContinuationScanState,
     pub(super) date_save: bool,
     pub(super) current_overwrite: OverwriteMode,
     pub(super) last_overwrite: OverwriteMode,
@@ -198,6 +283,7 @@ impl NsiCompiler {
             options.safe_mode,
             &options.allowed_read_roots,
             options.max_read_file_bytes,
+            options.allow_host_env,
             &[],
         );
 
@@ -223,8 +309,11 @@ impl NsiCompiler {
             uninstall_mode: false,
             sectiongroup_open_cnt: 0,
             sectiongroup_uninstall: false,
+            sectiongroup_spans: Vec::new(),
+            current_span: None,
             inside_comment: false,
             line_build: String::new(),
+            line_build_state: ContinuationScanState::default(),
             date_save: true,
             current_overwrite: OverwriteMode::On,
             last_overwrite: OverwriteMode::On,
@@ -404,8 +493,18 @@ impl NsiCompiler {
 
         let mut compiler = Self::new_with_epoch(cwd, nsis_dir, options, source_date_epoch);
         compiler.preprocess_only = ppo_mode;
-        if !no_config && !options_has_noconfig(options) && !compiler.pp.safe_mode {
+        if ppo_mode == Some(PreprocessMode::Safe) && options.allow_host_env.is_none() {
+            compiler.pp.allow_host_env = false;
+        }
+        if !no_config
+            && !options_has_noconfig(options)
+            && !compiler.pp.safe_mode
+            && ppo_mode != Some(PreprocessMode::Safe)
+        {
             compiler.load_nsisconf()?;
+        }
+        if !options.preamble_commands.is_empty() {
+            compiler.process_line_stream(&options.preamble_commands, "<commandline>", false)?;
         }
         compiler.include_file_path(&abs_source, CharsetSpec::Auto)?;
         Ok(compiler)
@@ -428,8 +527,18 @@ impl NsiCompiler {
 
         let mut compiler = Self::new_with_epoch(cwd, nsis_dir, options, source_date_epoch);
         compiler.preprocess_only = ppo_mode;
-        if !no_config && !options_has_noconfig(options) && !compiler.pp.safe_mode {
+        if ppo_mode == Some(PreprocessMode::Safe) && options.allow_host_env.is_none() {
+            compiler.pp.allow_host_env = false;
+        }
+        if !no_config
+            && !options_has_noconfig(options)
+            && !compiler.pp.safe_mode
+            && ppo_mode != Some(PreprocessMode::Safe)
+        {
             compiler.load_nsisconf()?;
+        }
+        if !options.preamble_commands.is_empty() {
+            compiler.process_line_stream(&options.preamble_commands, "<commandline>", false)?;
         }
 
         let vpath = PathBuf::from(virtual_name);
@@ -447,6 +556,9 @@ impl NsiCompiler {
     /// Load system (`NSISCONFDIR` or `${NSISDIR}/nsisconf.nsh`) and user-home `nsisconf.nsh`
     /// matching `ref/nsis/Source/makenssi.cpp:229-240,575-601`.
     fn load_nsisconf(&mut self) -> Result<()> {
+        if self.pp.safe_mode || self.preprocess_only == Some(PreprocessMode::Safe) {
+            return Ok(());
+        }
         let mut loaded: Option<PathBuf> = None;
 
         // 1. System config: `NSISCONFDIR` env var takes precedence over `${NSISDIR}`
@@ -579,6 +691,7 @@ impl NsiCompiler {
     }
 
     pub(super) fn emit_inst(&mut self, inst: IrInstruction, is_continuation: bool) {
+        let span = self.current_span.clone();
         if let Some(ref mut code) = self.active_code {
             let stmts = match code {
                 ActiveCode::Section { stmts, .. } | ActiveCode::Function { stmts, .. } => stmts,
@@ -586,16 +699,18 @@ impl NsiCompiler {
             stmts.push(CodeStmt::Inst {
                 inst,
                 is_continuation,
+                span,
             });
         }
     }
 
     pub(super) fn emit_label(&mut self, label: String) {
+        let span = self.current_span.clone();
         if let Some(ref mut code) = self.active_code {
             let stmts = match code {
                 ActiveCode::Section { stmts, .. } | ActiveCode::Function { stmts, .. } => stmts,
             };
-            stmts.push(CodeStmt::Label(label));
+            stmts.push(CodeStmt::Label { name: label, span });
         }
     }
 
@@ -635,7 +750,10 @@ impl NsiCompiler {
                 }
             };
 
-            if let Err(mut err) = self.do_parse(&expanded, lines, &mut cursor, &span) {
+            let prev_span = self.current_span.replace(span.clone());
+            let parse_res = self.do_parse(&expanded, lines, &mut cursor, &span);
+            self.current_span = prev_span;
+            if let Err(mut err) = parse_res {
                 err.enrich_span(raw, &self.pp.call_stack);
                 result = Err(err);
                 break;
@@ -655,29 +773,34 @@ impl NsiCompiler {
     ) -> Result<()> {
         let trimmed = expanded_line.trim_start_matches([' ', '\t']);
 
-        if !self.line_build.is_empty() {
+        let had_prev = !self.line_build.is_empty();
+        if had_prev {
             if self.line_build.ends_with('\\') {
                 self.line_build.pop();
             }
-            let mut prev_lp = LineParser::new(self.inside_comment);
-            let _ = prev_lp.parse(&self.line_build, false);
-            let mut cur_lp = LineParser::new(self.inside_comment);
-            let _ = cur_lp.parse(trimmed, false);
-            if prev_lp.in_comment() && !cur_lp.in_comment() {
-                self.pp.emit_warning(
-                    Some(6012),
-                    "comment contains line-continuation character, following line will be ignored",
-                    Some(span.clone()),
-                )?;
+            if self.line_build_state.in_comment {
+                let mut cur_lp = LineParser::new(self.inside_comment);
+                let _ = cur_lp.parse(trimmed, false);
+                if !cur_lp.in_comment() {
+                    self.pp.emit_warning(
+                        Some(6012),
+                        "comment contains line-continuation character, following line will be ignored",
+                        Some(span.clone()),
+                    )?;
+                }
             }
+        } else if trimmed.ends_with('\\') {
+            self.line_build_state.reset(self.inside_comment);
         }
 
         self.line_build.push_str(trimmed);
 
-        if trimmed.ends_with('\\') {
+        if let Some(without_slash) = trimmed.strip_suffix('\\') {
+            self.line_build_state.advance(without_slash);
             return Ok(());
         }
 
+        self.line_build_state.reset(false);
         let full_line = std::mem::take(&mut self.line_build);
         let ignore_escaping = is_ignore_escaping_directive(&full_line, self.inside_comment);
 
@@ -972,18 +1095,11 @@ impl NsiCompiler {
             TokenId::PExecute => self.pp.handle_execute(false, false, line, span),
             TokenId::PMakeNsis => self.pp.handle_execute(false, true, line, span),
             TokenId::PPackExeHeader => {
-                self.pp.ensure_unsafe_allowed(span, "!packhdr")?;
-                self.pp.handle_packhdr(line.get_str(1), line.get_str(2));
-                Ok(())
+                self.pp
+                    .handle_packhdr(line.get_str(1), line.get_str(2), span)
             }
-            TokenId::PFinalize => {
-                self.pp.ensure_unsafe_allowed(span, "!finalize")?;
-                self.pp.handle_finalize(false, line, span)
-            }
-            TokenId::PUninstFinalize => {
-                self.pp.ensure_unsafe_allowed(span, "!uninstfinalize")?;
-                self.pp.handle_finalize(true, line, span)
-            }
+            TokenId::PFinalize => self.pp.handle_finalize(false, line, span),
+            TokenId::PUninstFinalize => self.pp.handle_finalize(true, line, span),
             TokenId::PIf
             | TokenId::PIfDef
             | TokenId::PIfNDef
@@ -1077,28 +1193,44 @@ impl NsiCompiler {
             });
         }
         if let Some(ref code) = self.active_code {
-            let msg = match code {
-                ActiveCode::Section { section, .. } => {
-                    format!("unclosed Section '{}' (missing SectionEnd)", section.name)
-                }
-                ActiveCode::Function { function, .. } => {
-                    format!("unclosed Function '{}' (missing FunctionEnd)", function.name)
-                }
+            let (open_span, msg) = match code {
+                ActiveCode::Section {
+                    section, open_span, ..
+                } => (
+                    open_span.clone(),
+                    format!("unclosed Section '{}' (missing SectionEnd)", section.name),
+                ),
+                ActiveCode::Function {
+                    function,
+                    open_span,
+                    ..
+                } => (
+                    open_span.clone(),
+                    format!(
+                        "unclosed Function '{}' (missing FunctionEnd)",
+                        function.name
+                    ),
+                ),
             };
             return Err(NsiError::UnclosedBlock {
-                span: eof_span,
+                span: open_span,
                 message: msg,
             });
         }
-        if self.active_page.is_some() {
+        if let Some(ref ap) = self.active_page {
             return Err(NsiError::UnclosedBlock {
-                span: eof_span,
+                span: ap.open_span.clone(),
                 message: "unclosed PageEx block (missing PageExEnd)".into(),
             });
         }
         if self.sectiongroup_open_cnt > 0 {
+            let open_span = self
+                .sectiongroup_spans
+                .last()
+                .cloned()
+                .unwrap_or(eof_span);
             return Err(NsiError::UnclosedBlock {
-                span: eof_span,
+                span: open_span,
                 message: format!(
                     "{} unclosed SectionGroup(s) (missing SectionGroupEnd)",
                     self.sectiongroup_open_cnt

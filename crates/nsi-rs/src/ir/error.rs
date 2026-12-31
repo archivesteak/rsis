@@ -4,9 +4,18 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::error::SourceSpan;
+
 /// Errors produced when constructing, loading, saving, or validating an [`crate::ir::InstallerIr`].
 #[derive(Debug, Error)]
 pub enum IrError {
+    /// An [`IrError`] annotated with its originating [`SourceSpan`] (`file:line`).
+    #[error("{span}: {source}{}", span.format_details())]
+    WithSpan {
+        span: Box<SourceSpan>,
+        #[source]
+        source: Box<IrError>,
+    },
     /// Invalid target architecture / Unicode mode combination (e.g., 64-bit target with `unicode = false`).
     #[error("invalid target configuration: {0}")]
     InvalidTargetConfig(String),
@@ -167,4 +176,41 @@ pub enum IrError {
     /// Frontend-specific or unsupported operation error.
     #[error("frontend error: {0}")]
     Frontend(String),
+}
+
+impl IrError {
+    /// Attach a [`SourceSpan`] to this error (preserving an existing span if already wrapped).
+    pub fn with_span(self, span: SourceSpan) -> Self {
+        match self {
+            already @ Self::WithSpan { .. } => already,
+            other => Self::WithSpan {
+                span: Box::new(span),
+                source: Box::new(other),
+            },
+        }
+    }
+
+    /// Return the attached [`SourceSpan`], if any.
+    pub fn span(&self) -> Option<&SourceSpan> {
+        match self {
+            Self::WithSpan { span, .. } => Some(span),
+            _ => None,
+        }
+    }
+
+    /// Return a mutable reference to the attached [`SourceSpan`], if any.
+    pub fn span_mut(&mut self) -> Option<&mut SourceSpan> {
+        match self {
+            Self::WithSpan { span, .. } => Some(span),
+            _ => None,
+        }
+    }
+
+    /// Return the underlying [`IrError`] stripped of any [`Self::WithSpan`] wrapper.
+    pub fn unwrapped(&self) -> &Self {
+        match self {
+            Self::WithSpan { source, .. } => source.unwrapped(),
+            other => other,
+        }
+    }
 }

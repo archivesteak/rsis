@@ -157,15 +157,16 @@ impl RsisAppIdentity {
     }
 
     /// Encode the identity payload body (excluding [`MANIFEST_IDENTITY_MAGIC`]).
-    pub fn write_to(&self, w: &mut CursorWriter) {
-        w.write_str(&self.app_id);
-        w.write_str(&self.version);
-        w.write_u32(self.authorized_spki_sha256.len() as u32);
+    pub fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        w.try_write_str(&self.app_id)?;
+        w.try_write_str(&self.version)?;
+        w.try_write_count(self.authorized_spki_sha256.len(), "identity.authorized_spki")?;
         for key in &self.authorized_spki_sha256 {
-            w.write_str(key);
+            w.try_write_str(key)?;
         }
-        w.write_opt_str(self.min_upgrade_version.as_deref());
+        w.try_write_opt_str(self.min_upgrade_version.as_deref())?;
         w.write_bool(self.allow_downgrade);
+        Ok(())
     }
 
     /// Decode the identity payload body (after [`MANIFEST_IDENTITY_MAGIC`] has been validated).
@@ -623,8 +624,6 @@ pub struct UpgradeAuthRequest<'a> {
     pub existing_fallback_app_id: &'a str,
     /// Incoming build-time signed identity (from incoming `RsisManifest`).
     pub incoming_identity: Option<&'a RsisAppIdentity>,
-    /// Additional authorized SPKI SHA-256 keys configured on the incoming upgrade policy.
-    pub incoming_authorized_keys: &'a [String],
     /// Whether downgrades are permitted (`false` by default).
     pub allow_downgrade: bool,
 }
@@ -804,21 +803,22 @@ pub fn evaluate_upgrade_auth(req: &UpgradeAuthRequest<'_>) -> UpgradeAuthOutcome
             {
                 return UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED);
             }
-        } else {
-            if !effective_allow_downgrade
-                && compare_versions(in_version, prev_version) == Ordering::Less
-            {
-                return UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED);
-            }
-            if let Some(min_ver) = req
-                .existing_identity
-                .and_then(|id| id.min_upgrade_version.as_deref())
-                .filter(|s| !s.is_empty())
-            {
-                if compare_versions(in_version, min_ver) == Ordering::Less {
-                    return UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED);
-                }
-            }
+        } else if !effective_allow_downgrade
+            && compare_versions(in_version, prev_version) == Ordering::Less
+        {
+            return UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED);
+        }
+    }
+
+    // `min_upgrade_version` floor applies unconditionally whenever configured on the existing
+    // installation's signed identity, even if `prev_version` is empty.
+    if let Some(min_ver) = req
+        .existing_identity
+        .and_then(|id| id.min_upgrade_version.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        if in_version.is_empty() || compare_versions(in_version, min_ver) == Ordering::Less {
+            return UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED);
         }
     }
 
@@ -956,7 +956,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Allow
@@ -978,7 +977,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Allow
@@ -996,7 +994,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_PUBLISHER_MISMATCH)
@@ -1014,7 +1011,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_UNSIGNED_INCOMING)
@@ -1036,7 +1032,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&other_app),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_APP_ID_MISMATCH)
@@ -1058,7 +1053,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&older_v0),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED)
@@ -1076,7 +1070,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Allow
@@ -1094,7 +1087,6 @@ mod tests {
                 existing_fallback_version: "8.0.0",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_LEGACY_BLOCKED)
@@ -1110,7 +1102,6 @@ mod tests {
                 existing_fallback_version: "8.0.0",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&in_v2),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Allow
@@ -1147,7 +1138,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&attacker_v2),
-                incoming_authorized_keys: std::slice::from_ref(&key_victim),
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_PUBLISHER_MISMATCH)
@@ -1182,7 +1172,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&older_v1),
-                incoming_authorized_keys: &[],
                 allow_downgrade: true,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED)
@@ -1217,7 +1206,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&empty_app_id),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_APP_ID_MISMATCH)
@@ -1241,7 +1229,6 @@ mod tests {
                 existing_fallback_version: "",
                 existing_fallback_app_id: "",
                 incoming_identity: Some(&empty_ver),
-                incoming_authorized_keys: &[],
                 allow_downgrade: false,
             }),
             UpgradeAuthOutcome::Block(UPGRADE_ERR_AUTH_DOWNGRADE_BLOCKED)

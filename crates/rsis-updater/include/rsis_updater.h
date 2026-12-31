@@ -52,9 +52,21 @@ extern "C" {
 #define RSIS_UPDATER_FLAG_REQUIRE_PINNED_SPKI  (1u << 4)
 
 /**
+ * Opaque proof-carrying handle retaining a verified installer AND its `FILE_SHARE_READ`-locked
+ * Windows handle from verification through launch. Free with `rsis_updater_free_verified()`.
+ */
+typedef struct RsisVerifiedInstaller RsisVerifiedInstaller;
+
+/**
  * Free a heap-allocated UTF-8 string returned by any `rsis_updater_*` function.
  */
 RSIS_UPDATER_API void rsis_updater_free_string(char *ptr);
+
+/**
+ * Free an opaque `RsisVerifiedInstaller` handle returned by `rsis_updater_verify_installer_handle()`,
+ * releasing its pinned `FILE_SHARE_READ` handle lock.
+ */
+RSIS_UPDATER_API void rsis_updater_free_verified(RsisVerifiedInstaller *handle);
 
 /**
  * Verify a pinned `RootMetadata` JSON, optional JSON array of sequential signed root rotations
@@ -139,6 +151,38 @@ RSIS_UPDATER_API int32_t rsis_updater_verify_installer_file_ex(
     int64_t now_unix,
     uint32_t flags,
     char **out_verified_json,
+    char **out_error
+);
+
+/**
+ * Preferred handle-retaining verification pipeline: verifies the downloaded installer executable
+ * and returns an opaque `RsisVerifiedInstaller*` keeping its `FILE_SHARE_READ` lock alive until
+ * `rsis_updater_free_verified()` is called. Pass the handle directly to `rsis_updater_launch_handle()`.
+ */
+RSIS_UPDATER_API int32_t rsis_updater_verify_installer_handle(
+    const char *active_root_json,
+    const char *signed_release_json,
+    const char *installer_path,
+    const char *current_version,
+    const char *arch,
+    const char *expected_channel,
+    uint64_t min_metadata_version,
+    int64_t now_unix,
+    uint32_t flags,
+    RsisVerifiedInstaller **out_handle,
+    char **out_verified_json,
+    char **out_error
+);
+
+/**
+ * Launch a verified installer directly from an opaque `RsisVerifiedInstaller*` handle while
+ * retaining the pinned `FILE_SHARE_READ` lock across `CreateProcessW`.
+ */
+RSIS_UPDATER_API int32_t rsis_updater_launch_handle(
+    const RsisVerifiedInstaller *handle,
+    int32_t silent,
+    int32_t wait,
+    uint32_t *out_exit_code,
     char **out_error
 );
 

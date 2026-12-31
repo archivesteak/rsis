@@ -5,6 +5,22 @@
 import { expr, toCanvasArg, toExpr, toPathExpr } from "./expr.mjs";
 
 const SCRIPT_BUILDER_BRAND = Symbol.for("@rsis/sdk/ScriptBuilder");
+const VALID_REG_KINDS = new Set(["sz", "expandSz", "dword", "qword", "binary", "multiSz", "none"]);
+const VALID_ENV_SCOPES = new Set(["user", "machine"]);
+
+function resolveEnvScope(scopeOrOptions, methodName) {
+  if (scopeOrOptions === undefined || scopeOrOptions === null) {
+    return "user";
+  }
+  const raw = typeof scopeOrOptions === "object" ? (scopeOrOptions.scope ?? "user") : scopeOrOptions;
+  const scope = String(raw);
+  if (!VALID_ENV_SCOPES.has(scope)) {
+    throw new RangeError(
+      `ScriptBuilder.env.${methodName}: invalid scope '${scope}' (expected "user" or "machine"; note canonical argument order is (name/dir, ..., scope?))`,
+    );
+  }
+  return scope;
+}
 
 /**
  * Check whether a value is a `ScriptBuilder`.
@@ -243,8 +259,8 @@ export class ScriptBuilder {
           flags: opts.flags ?? 0,
           text: toExpr(text),
         };
-        if (opts.silentDefault !== undefined) stmt.silent_default = opts.silentDefault;
-        if (opts.resultVar !== undefined) stmt.result_var = String(opts.resultVar);
+        if (opts.silentDefault !== undefined) stmt.silentDefault = opts.silentDefault;
+        if (opts.resultVar !== undefined) stmt.resultVar = String(opts.resultVar);
         return push(stmt);
       },
       setControl: (id, value) =>
@@ -268,7 +284,7 @@ export class ScriptBuilder {
           action,
           args: args.map(toExpr),
         };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
       setControlEnabled: (target, enabled) =>
@@ -321,10 +337,10 @@ export class ScriptBuilder {
         const opts = typeof theme === "string" ? { colorScheme: theme } : (theme ?? {});
         return push({
           type: "uiSetTheme",
-          color_scheme: toExpr(opts.colorScheme ?? ""),
+          colorScheme: toExpr(opts.colorScheme ?? ""),
           backdrop: toExpr(opts.backdrop ?? ""),
           corner: toExpr(opts.cornerPreference ?? opts.corner ?? ""),
-          accent_color: encodeThemeColor(opts.accentColor),
+          accentColor: encodeThemeColor(opts.accentColor),
         });
       },
 
@@ -334,10 +350,10 @@ export class ScriptBuilder {
           type: "uiSendMessage",
           target: toExpr(target),
           msg: toExpr(msg),
-          w_param: toExpr(wParam),
-          l_param: toExpr(lParam),
+          wParam: toExpr(wParam),
+          lParam: toExpr(lParam),
         };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
 
@@ -345,10 +361,10 @@ export class ScriptBuilder {
       runBackground: (taskFunc, onDoneFunc = undefined) => {
         const stmt = {
           type: "uiRunAsync",
-          task_func: String(taskFunc),
+          taskFunc: String(taskFunc),
         };
         if (onDoneFunc !== undefined && onDoneFunc !== null) {
-          stmt.on_done_func = String(onDoneFunc);
+          stmt.onDoneFunc = String(onDoneFunc);
         }
         return push(stmt);
       },
@@ -366,11 +382,11 @@ export class ScriptBuilder {
           dest: toPathExpr(dest),
           overwrite: options.overwrite ?? "on",
           reserve: Boolean(options.reserve ?? false),
-          no_compress: Boolean(options.noCompress ?? false),
+          noCompress: Boolean(options.noCompress ?? false),
         }),
       deleteFile: (path, options = {}) => {
         const rebootOk = typeof options === "boolean" ? options : Boolean(options.rebootOk ?? false);
-        return push({ type: "deleteFile", path: toPathExpr(path), reboot_ok: rebootOk });
+        return push({ type: "deleteFile", path: toPathExpr(path), rebootOk });
       },
       delete: (path, options = {}) => this.fs.deleteFile(path, options),
       rmDir: (path, options = {}) =>
@@ -378,7 +394,7 @@ export class ScriptBuilder {
           type: "rmDir",
           path: toPathExpr(path),
           recursive: Boolean(options.recursive ?? false),
-          reboot_ok: Boolean(options.rebootOk ?? false),
+          rebootOk: Boolean(options.rebootOk ?? false),
         }),
       rmdir: (path, options = {}) => this.fs.rmDir(path, options),
       rename: (source, dest, options = {}) => {
@@ -387,7 +403,7 @@ export class ScriptBuilder {
           type: "rename",
           source: toPathExpr(source),
           dest: toPathExpr(dest),
-          reboot_ok: rebootOk,
+          rebootOk,
         });
       },
       copyFiles: (source, dest, options = {}) =>
@@ -396,7 +412,7 @@ export class ScriptBuilder {
           source: toPathExpr(source),
           dest: toPathExpr(dest),
           silent: Boolean(options.silent ?? false),
-          files_only: Boolean(options.filesOnly ?? false),
+          filesOnly: Boolean(options.filesOnly ?? false),
         }),
       setFileAttributes: (path, attributes) =>
         push({ type: "setFileAttributes", path: toPathExpr(path), attributes: Number(attributes) }),
@@ -406,25 +422,32 @@ export class ScriptBuilder {
         push({ type: "createShortcut", shortcut }),
     };
 
-    /** Windows Registry namespace. */
+    /** Windows Registry namespace (aligned with `InstallContext.reg`: `(root, subkey, name, value, kind?)`). */
     this.reg = {
-      write: (root, subkey, name, kind, value) =>
-        push({
+      write: (root, subkey, name, value, kind = "sz") => {
+        const k = String(kind);
+        if (!VALID_REG_KINDS.has(k)) {
+          throw new RangeError(
+            `ScriptBuilder.reg.write: invalid registry value kind '${k}' (expected one of sz, expandSz, dword, qword, binary, multiSz, none; note canonical order is (root, subkey, name, value, kind?))`,
+          );
+        }
+        return push({
           type: "regWrite",
           root: String(root),
           subkey: toExpr(subkey),
           name: toExpr(name),
-          kind: String(kind),
+          kind: k,
           value: toExpr(value),
-        }),
+        });
+      },
       writeStr: (root, subkey, name, value) =>
-        this.reg.write(root, subkey, name, "sz", value),
+        this.reg.write(root, subkey, name, value, "sz"),
       writeExpandStr: (root, subkey, name, value) =>
-        this.reg.write(root, subkey, name, "expandSz", value),
+        this.reg.write(root, subkey, name, value, "expandSz"),
       writeDword: (root, subkey, name, value) =>
-        this.reg.write(root, subkey, name, "dword", value),
+        this.reg.write(root, subkey, name, value, "dword"),
       writeQword: (root, subkey, name, value) =>
-        this.reg.write(root, subkey, name, "qword", value),
+        this.reg.write(root, subkey, name, value, "qword"),
       deleteValue: (root, subkey, name) =>
         push({
           type: "regDeleteValue",
@@ -437,7 +460,7 @@ export class ScriptBuilder {
           type: "regDeleteKey",
           root: String(root),
           subkey: toExpr(subkey),
-          only_if_empty: typeof onlyIfEmpty === "object" ? Boolean(onlyIfEmpty.onlyIfEmpty) : Boolean(onlyIfEmpty),
+          onlyIfEmpty: typeof onlyIfEmpty === "object" ? Boolean(onlyIfEmpty.onlyIfEmpty) : Boolean(onlyIfEmpty),
         }),
     };
 
@@ -467,18 +490,39 @@ export class ScriptBuilder {
       flush: (file) => push({ type: "iniFlush", file: toPathExpr(file) }),
     };
 
-    /** Environment variables & PATH operations namespace. */
+    /** Environment variables & PATH operations namespace (aligned with `InstallContext.env`). */
     this.env = {
-      set: (scope, name, value) =>
-        push({ type: "envSet", scope: String(scope), name: toExpr(name), value: toExpr(value) }),
-      delete: (scope, name) =>
-        push({ type: "envDelete", scope: String(scope), name: toExpr(name) }),
-      pathAdd: (scope, dir, prepend = false) =>
-        push({ type: "envPathAdd", scope: String(scope), dir: toPathExpr(dir), prepend: Boolean(prepend) }),
-      addPath: (scope, dir, prepend = false) => this.env.pathAdd(scope, dir, prepend),
-      pathRemove: (scope, dir) =>
-        push({ type: "envPathRemove", scope: String(scope), dir: toPathExpr(dir) }),
-      removePath: (scope, dir) => this.env.pathRemove(scope, dir),
+      set: (name, value, scopeOrOptions = "user") =>
+        push({
+          type: "envSet",
+          scope: resolveEnvScope(scopeOrOptions, "set"),
+          name: toExpr(name),
+          value: toExpr(value),
+        }),
+      delete: (name, scopeOrOptions = "user") =>
+        push({
+          type: "envDelete",
+          scope: resolveEnvScope(scopeOrOptions, "delete"),
+          name: toExpr(name),
+        }),
+      remove: (name, scopeOrOptions = "user") => this.env.delete(name, scopeOrOptions),
+      pathAdd: (dir, optionsOrScope = "user", prependArg = undefined) => {
+        const scope = resolveEnvScope(optionsOrScope, "pathAdd");
+        const prepend =
+          typeof optionsOrScope === "object" && optionsOrScope !== null
+            ? Boolean(optionsOrScope.prepend ?? false)
+            : Boolean(prependArg ?? false);
+        return push({ type: "envPathAdd", scope, dir: toPathExpr(dir), prepend });
+      },
+      addPath: (dir, optionsOrScope = "user", prependArg = undefined) =>
+        this.env.pathAdd(dir, optionsOrScope, prependArg),
+      pathRemove: (dir, scopeOrOptions = "user") =>
+        push({
+          type: "envPathRemove",
+          scope: resolveEnvScope(scopeOrOptions, "pathRemove"),
+          dir: toPathExpr(dir),
+        }),
+      removePath: (dir, scopeOrOptions = "user") => this.env.pathRemove(dir, scopeOrOptions),
     };
 
     /** Process & COM DLL operations namespace. */
@@ -493,10 +537,10 @@ export class ScriptBuilder {
       call: (dialogOp, args = [], resultVar = undefined) => {
         const stmt = {
           type: "nsDialog",
-          dialog_op: String(dialogOp),
+          dialogOp: String(dialogOp),
           args: args.map(toExpr),
         };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
       create: (dialogId = 1018, resultVar = undefined) =>
@@ -522,13 +566,13 @@ export class ScriptBuilder {
     /** Start Menu folder page plugin ops. */
     this.startMenu = {
       init: (args = [], resultVar = undefined) => {
-        const stmt = { type: "startMenu", menu_op: "init", args: args.map(toExpr) };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        const stmt = { type: "startMenu", menuOp: "init", args: args.map(toExpr) };
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
       show: (args = [], resultVar = undefined) => {
-        const stmt = { type: "startMenu", menu_op: "show", args: args.map(toExpr) };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        const stmt = { type: "startMenu", menuOp: "show", args: args.map(toExpr) };
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
     };
@@ -537,7 +581,7 @@ export class ScriptBuilder {
     this.langDll = {
       dialog: (args = [], resultVar = undefined) => {
         const stmt = { type: "langDialog", args: args.map(toExpr) };
-        if (resultVar !== undefined) stmt.result_var = String(resultVar);
+        if (resultVar !== undefined) stmt.resultVar = String(resultVar);
         return push(stmt);
       },
     };
@@ -545,11 +589,11 @@ export class ScriptBuilder {
     /** User account info plugin ops. */
     this.userInfo = {
       getAccountType: (resultVar) =>
-        push({ type: "userInfo", info_op: "getAccountType", result_var: String(resultVar) }),
+        push({ type: "userInfo", infoOp: "getAccountType", resultVar: String(resultVar) }),
       getOriginalAccountType: (resultVar) =>
-        push({ type: "userInfo", info_op: "getOriginalAccountType", result_var: String(resultVar) }),
+        push({ type: "userInfo", infoOp: "getOriginalAccountType", resultVar: String(resultVar) }),
       getName: (resultVar) =>
-        push({ type: "userInfo", info_op: "getName", result_var: String(resultVar) }),
+        push({ type: "userInfo", infoOp: "getName", resultVar: String(resultVar) }),
     };
   }
 
@@ -578,8 +622,8 @@ export class ScriptBuilder {
     this._stmts.push({
       type: "if",
       cond: toExpr(cond),
-      then_body: captureBlock(thenFn),
-      else_body: captureBlock(elseFn),
+      thenBody: captureBlock(thenFn),
+      elseBody: captureBlock(elseFn),
     });
     return this;
   }
@@ -587,7 +631,7 @@ export class ScriptBuilder {
   forEach(itemVar, iterable, bodyFn) {
     this._stmts.push({
       type: "forEach",
-      item_var: String(itemVar),
+      itemVar: String(itemVar),
       iterable: toExpr(iterable),
       body: captureBlock(bodyFn),
     });
@@ -606,11 +650,11 @@ export class ScriptBuilder {
   tryCatch(tryFn, catchVar, catchFn) {
     const stmt = {
       type: "try",
-      try_body: captureBlock(tryFn),
-      catch_body: captureBlock(catchFn),
+      tryBody: captureBlock(tryFn),
+      catchBody: captureBlock(catchFn),
     };
     if (catchVar !== undefined && catchVar !== null) {
-      stmt.catch_var = String(catchVar);
+      stmt.catchVar = String(catchVar);
     }
     this._stmts.push(stmt);
     return this;
@@ -668,7 +712,7 @@ export class ScriptBuilder {
       wait: options.wait ?? true,
     };
     if (options.exitCodeVar !== undefined) {
-      stmt.exit_code_var = String(options.exitCodeVar);
+      stmt.exitCodeVar = String(options.exitCodeVar);
     }
     this._stmts.push(stmt);
     return this;
@@ -678,8 +722,8 @@ export class ScriptBuilder {
     const stmt = {
       type: "shellExec",
       verb: toExpr(verb),
-      file: toExpr(file),
-      show_cmd: options.showCmd ?? "showNormal",
+      file: toPathExpr(file),
+      showCmd: options.showCmd ?? "showNormal",
       wait: Boolean(options.wait ?? false),
     };
     if (params !== undefined && params !== null) {

@@ -292,9 +292,9 @@ impl NsiCompiler {
                 );
                 Ok(())
             }
-            other => Err(NsiError::InvalidCommand {
+            _ => Err(NsiError::InvalidCommand {
                 span: span.clone(),
-                command: format!("{other:?}"),
+                command: line.get_str(0).to_string(),
             }),
         }
     }
@@ -554,12 +554,12 @@ impl NsiCompiler {
                 c.bk_mode = TRANSPARENT;
             } else if !bg_str.is_empty() {
                 c.flags |= CC_BK | CC_BKB;
-                c.background = parse_ctl_color(bg_str, &mut c.flags, CC_BK_SYS);
+                c.background = parse_ctl_color(bg_str, &mut c.flags, CC_BK_SYS, span)?;
             }
             let fg_str = line.get_str(a);
             if !fg_str.is_empty() {
                 c.flags |= CC_TEXT;
-                c.text = parse_ctl_color(fg_str, &mut c.flags, CC_TEXT_SYS);
+                c.text = parse_ctl_color(fg_str, &mut c.flags, CC_TEXT_SYS, span)?;
             }
             if is_branding {
                 c.flags |= CC_BK | CC_BKB | CC_TEXT;
@@ -859,6 +859,14 @@ impl NsiCompiler {
                 "expected verb and file",
             ));
         }
+        if line.num_tokens() > to + 5 {
+            return Err(NsiError::WrongArgCount {
+                span: span.clone(),
+                command: cmd.into(),
+                expected: "2..=4".into(),
+                actual: line.num_tokens().saturating_sub(to + 1),
+            });
+        }
 
         let verb = StringExpr::new(line.get_str(to + 1));
         let file = StringExpr::new(line.get_str(to + 2));
@@ -932,7 +940,7 @@ impl NsiCompiler {
                 return Err(NsiError::Plugin {
                     span: span.clone(),
                     message: format!(
-                        "CallInstDLL '{}' is not supported in RSIS; external NSIS plugin DLLs have been removed in favor of built-in native plugins",
+                        "CallInstDLL '{}' is not supported in RSIS; external NSIS plugin DLLs have been removed in favor of built-in zero-DLL native plugins (nsDialogs, StartMenu, LangDLL, UserInfo, and allowlisted System::Call intrinsics)",
                         dll_path.as_str()
                     ),
                 });

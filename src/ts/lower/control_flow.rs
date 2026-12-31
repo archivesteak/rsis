@@ -20,7 +20,7 @@ use super::bindings::{
     builtin_prop_to_global_name, global_name_to_builtin_var, AssignmentSlot, ExprKindHint,
 };
 use super::host_api::host_stmt_return_hint;
-use super::FnLowerer;
+use super::{FnLowerer, MAX_LOWER_DEPTH};
 
 impl<'a, 'c> FnLowerer<'a, 'c> {
     pub(super) fn lower_stmt_slice(&mut self, stmts: &'a [Statement<'a>]) -> Result<Vec<Stmt>, TsError> {
@@ -78,6 +78,23 @@ impl<'a, 'c> FnLowerer<'a, 'c> {
         stmt: &'a Statement<'a>,
         out: &mut Vec<Stmt>,
     ) -> Result<(), TsError> {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return Err(self.err(
+                stmt.span(),
+                format!("statement nesting depth exceeded maximum ({MAX_LOWER_DEPTH}) during VM lowering"),
+            ));
+        }
+        self.depth += 1;
+        let res = self.lower_stmt_inner(stmt, out);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_stmt_inner(
+        &mut self,
+        stmt: &'a Statement<'a>,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), TsError> {
         match stmt {
             Statement::EmptyStatement(_) => Ok(()),
             Statement::BlockStatement(block) => {
@@ -94,6 +111,7 @@ impl<'a, 'c> FnLowerer<'a, 'c> {
             Statement::ForStatement(for_stmt) => self.lower_for_loop(for_stmt, out),
             Statement::WhileStatement(while_stmt) => self.lower_while(while_stmt, out),
             Statement::DoWhileStatement(dw) => self.lower_do_while(dw, out),
+            Statement::SwitchStatement(sw) => self.lower_switch(sw, out),
             Statement::TryStatement(try_stmt) => self.lower_try(try_stmt, out),
             Statement::ThrowStatement(throw_stmt) => {
                 let value = self.lower_throw_arg(&throw_stmt.argument)?;
@@ -899,6 +917,129 @@ impl<'a, 'c> FnLowerer<'a, 'c> {
         out.push(Stmt::While {
             cond: Expr::bool(true),
             body: loop_body,
+        });
+        Ok(())
+    }
+
+    fn lower_switch(
+        &mut self,
+        sw: &'a oxc_ast::ast::SwitchStatement<'a>,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), TsError> {
+        let disc = self.lower_expr(&sw.discriminant)?;
+        self.take_prelude_into(out);
+
+        let disc_tmp = self.bindings.fresh_tmp();
+        let disc_hint = self.infer_hint(&disc);
+        self.bindings.set_hint(&disc_tmp, disc_hint);
+        out.push(Stmt::Let {
+            name: disc_tmp.clone(),
+            value: disc,
+        });
+
+        let hit_tmp = self.bindings.fresh_tmp();
+        self.bindings.set_hint(&hit_tmp, ExprKindHint::Int);
+        let mut default_idx: Option<usize> = None;
+        for (i, case) in sw.cases.iter().enumerate() {
+            if case.test.is_none() {
+                default_idx = Some(i);
+            }
+        }
+        out.push(Stmt::Let {
+            name: hit_tmp.clone(),
+            value: Expr::int(-1),
+        });
+
+        // Evaluate case tests sequentially in source order until the first strict match (`===`).
+        for (i, case) in sw.cases.iter().enumerate() {
+            if let Some(ref test_expr) = case.test {
+                let (test_val, test_pre) = self.lower_expr_with_prelude(test_expr)?;
+                let mut check_body = test_pre;
+                check_body.push(Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinaryOp::StrictEq,
+                        lhs: Box::new(Expr::var(disc_tmp.clone())),
+                        rhs: Box::new(test_val),
+                    },
+                    then_body: vec![Stmt::Set {
+                        name: hit_tmp.clone(),
+                        value: Expr::int(i as i64),
+                    }],
+                    else_body: Vec::new(),
+                });
+                out.push(Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinaryOp::Eq,
+                        lhs: Box::new(Expr::var(hit_tmp.clone())),
+                        rhs: Box::new(Expr::int(-1)),
+                    },
+                    then_body: check_body,
+                    else_body: Vec::new(),
+                });
+            }
+        }
+        if let Some(def_i) = default_idx {
+            out.push(Stmt::If {
+                cond: Expr::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(Expr::var(hit_tmp.clone())),
+                    rhs: Box::new(Expr::int(-1)),
+                },
+                then_body: vec![Stmt::Set {
+                    name: hit_tmp.clone(),
+                    value: Expr::int(def_i as i64),
+                }],
+                else_body: Vec::new(),
+            });
+        }
+
+        // Execute matching and fallthrough cases inside a single-iteration `while (true)` so
+        // `break` exits the `switch` cleanly without disturbing outer loops.
+        let active_tmp = self.bindings.fresh_tmp();
+        self.bindings.set_hint(&active_tmp, ExprKindHint::Bool);
+        let mut sw_body = vec![Stmt::Let {
+            name: active_tmp.clone(),
+            value: Expr::bool(false),
+        }];
+
+        self.bindings.push_scope();
+        let res = (|| -> Result<(), TsError> {
+            for (i, case) in sw.cases.iter().enumerate() {
+                let stmts = self.lower_stmt_slice(&case.consequent)?;
+                if contains_continue(&stmts) {
+                    return Err(self.err(
+                        case.span,
+                        "`continue` directly inside a `switch` case targeting an outer loop is not supported in VM runtime; use `if`/`else if` inside the loop instead",
+                    ));
+                }
+                let mut then_body = vec![Stmt::Set {
+                    name: active_tmp.clone(),
+                    value: Expr::bool(true),
+                }];
+                then_body.extend(stmts);
+                sw_body.push(Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinaryOp::Or,
+                        lhs: Box::new(Expr::var(active_tmp.clone())),
+                        rhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Box::new(Expr::var(hit_tmp.clone())),
+                            rhs: Box::new(Expr::int(i as i64)),
+                        }),
+                    },
+                    then_body,
+                    else_body: Vec::new(),
+                });
+            }
+            Ok(())
+        })();
+        self.bindings.pop_scope();
+        res?;
+
+        sw_body.push(Stmt::Break);
+        out.push(Stmt::While {
+            cond: Expr::bool(true),
+            body: sw_body,
         });
         Ok(())
     }

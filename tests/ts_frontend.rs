@@ -1559,3 +1559,190 @@ export default defineInstaller({
     assert_eq!(exposed.name, "hidden-value");
     std::env::remove_var("RSIS_TEST_SECRET_ENV_FIX7");
 }
+
+#[test]
+fn review3_ts_frontend_security_and_semantics_regressions() {
+    // TS-001: Deeply nested template literal ${...} is rejected before parser stack overflow
+    let mut tpl = String::from("`x`");
+    for _ in 0..160 {
+        tpl = format!("`${{{tpl}}}`");
+    }
+    let tpl_src = format!("export default defineInstaller({{ name: {tpl} }});");
+    assert!(
+        parse_ts_str(&tpl_src, "ts001_tpl.ts", None).is_err(),
+        "TS-001: deeply nested template literal must return Err"
+    );
+
+    // TS-002: Cumulative memory budget is uncatchable by try/catch (repeat & replaceAll)
+    let repeat_bomb = r#"
+let out = "ok";
+try {
+  const big = "x".repeat(10_000_000);
+  out = String(big.length);
+} catch (e) {
+  out = "caught";
+}
+export default defineInstaller({ name: out });
+"#;
+    assert!(
+        parse_ts_str(repeat_bomb, "ts002_repeat.ts", None).is_err(),
+        "TS-002: repeat memory budget overflow must NOT be catchable by try/catch"
+    );
+
+    let replace_bomb = r#"
+let s = "aaaaaaaa";
+try {
+  for (let i = 0; i < 16; i++) {
+    s = s.replaceAll("a", "aaaa");
+  }
+} catch (e) {}
+export default defineInstaller({ name: String(s.length) });
+"#;
+    assert!(
+        parse_ts_str(replace_bomb, "ts002_replace.ts", None).is_err(),
+        "TS-002: replaceAll memory explosion must fail uncatchably"
+    );
+
+    // TS-004: ECMA-262 ToUint32/ToInt32 for all 7 bitwise ops (high-bit Win32 flags)
+    let bitwise_src = r#"
+const hi = 0x80000000;
+const orSigned = hi | 0;
+const ushr0 = (-1) >>> 0;
+const ushr1 = hi >>> 1;
+const not0 = ~0;
+const xorHi = (hi ^ 1) >>> 0;
+const shl31 = 1 << 31;
+const sarHi = hi >> 1;
+export default defineInstaller({
+  name: `${orSigned}|${ushr0}|${ushr1}|${not0}|${xorHi}|${shl31}|${sarHi}`,
+});
+"#;
+    let bw = parse_ts_str(bitwise_src, "ts004_bitwise.ts", None).expect("TS-004 bitwise");
+    assert_eq!(bw.name, "-2147483648|4294967295|1073741824|-1|2147483649|-2147483648|-1073741824");
+
+    // TS-007, TS-010, TS-013: spread args, Math.round(-0.5), typeof undeclared, const immutability, ../../rsis
+    let sem_src = r#"
+import { defineInstaller } from "../../rsis";
+const nums = [5, 1, 9];
+const mn = Math.min(...nums);
+const mx = Math.max(...nums);
+const rNegHalf = Math.round(-0.5);
+const tUndef = typeof neverDeclaredIdent;
+export default defineInstaller({
+  name: `${mn}:${mx}:${rNegHalf}:${tUndef}`,
+});
+"#;
+    let sem = parse_ts_str(sem_src, "ts010_sem.ts", None).expect("TS-007/010/013");
+    assert_eq!(sem.name, "1:9:0:undefined");
+
+    let const_mut = r#"
+const X = 1;
+X = 2;
+export default defineInstaller({ name: String(X) });
+"#;
+    assert!(
+        parse_ts_str(const_mut, "ts010_const.ts", None).is_err(),
+        "TS-010: reassigning compile-time const must fail"
+    );
+}
+
+#[test]
+fn pass2_ts_spanned_unknown_fields_refcell_mutation_type_elision_and_host_env() {
+    // 1. SpannedValue exact file:line:col span on unknown spec field + Levenshtein hint
+    let typo_src = r#"export default defineInstaller({
+  name: "SpanTest",
+  outFil: "bad.exe",
+});
+"#;
+    let err = parse_ts_str(typo_src, "span_typo.ts", None).expect_err("unknown field must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("span_typo.ts:3:"),
+        "expected exact line 3 span for `outFil`, got: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("outFile"),
+        "expected Levenshtein hint for `outFile`, got: {err_msg}"
+    );
+
+    // 2. Reference-semantic array/object mutation, switch, do...while, Array.reduce/sort, String.padStart,
+    //    AND type-only import elision without `import type` via oxc_semantic!
+    let eval_src = r#"
+import { defineInstaller, InstallerConfig } from "./rsis";
+
+const holder = { tags: ["b", "a"] };
+holder.tags.push("c");
+holder.tags.sort();
+holder.tags[0] = holder.tags[0].padStart(3, "0");
+
+let acc = 0;
+let k = 0;
+do {
+  switch (k) {
+    case 0:
+      acc += 10;
+      break;
+    case 1:
+      acc += 20;
+      break;
+    default:
+      acc += 5;
+  }
+  k++;
+} while (k < 3);
+
+const sum = [1, 2, 3, 4].reduce((a, b) => a + b, 0);
+const idx = holder.tags.indexOf("b");
+
+const cfg: InstallerConfig = {
+  name: `${holder.tags.join(",")}|${acc}|${sum}|${idx}`,
+  files: [{ inlineText: "native-ts-inline-text\n", dest: "$INSTDIR\\t.txt" }],
+};
+export default defineInstaller(cfg);
+"#;
+    let spec = parse_ts_str(eval_src, "pass2_eval.ts", None).expect("pass2 eval features succeed");
+    spec.validate().expect("spec validates");
+    assert_eq!(spec.name, "00a,b,c|35|10|1");
+    assert_eq!(
+        spec.files[0].inline_text.as_deref(),
+        Some("native-ts-inline-text\n")
+    );
+
+    // 3. Conflicting page hook aliases (`onCreate` + `pre`) must be rejected
+    let conflict_hooks = r#"
+export default defineInstaller({
+  name: "HookConflict",
+  ui: {
+    pages: [
+      {
+        kind: "custom",
+        pre(ctx) { ctx.log("a"); },
+        onCreate(ctx) { ctx.log("b"); },
+      },
+      { kind: "instFiles" },
+    ],
+  },
+});
+"#;
+    assert!(
+        parse_ts_str(conflict_hooks, "hook_conflict.ts", None).is_err(),
+        "conflicting page hook aliases `pre` + `onCreate` must fail"
+    );
+
+    // 4. `allow_host_env: false` by default vs `allow_host_env: true` opt-in
+    let env_src = r#"
+export default defineInstaller({
+  name: process.env.PATH ? "HAS_HOST_PATH" : "ISOLATED",
+});
+"#;
+    let isolated = parse_ts_str_with_options(env_src, "env.ts", &TsEvalOptions::default())
+        .expect("default isolated env");
+    assert_eq!(isolated.name, "ISOLATED");
+    let opts_allow = TsEvalOptions {
+        allow_host_env: true,
+        ..TsEvalOptions::default()
+    };
+    let with_host = parse_ts_str_with_options(env_src, "env.ts", &opts_allow)
+        .expect("allow_host_env opt-in");
+    assert_eq!(with_host.name, "HAS_HOST_PATH");
+}

@@ -3,7 +3,10 @@
 // ============================================================================
 
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import { normalizeSpec } from "./helpers.mjs";
+
+const MAX_CLI_BUFFER_BYTES = 64 * 1024 * 1024;
 
 export const SDK_PROTOCOL = "rsis-sdk/v1";
 export const SDK_VERSION = "0.1.0";
@@ -118,12 +121,15 @@ function tryParseJson(text) {
   }
 }
 
-function runCliSync(rsisBin, args, input = undefined, cwd = undefined) {
+function runCliSync(rsisBin, args, input = undefined, options = {}) {
+  const cwd = typeof options === "string" ? options : options?.cwd;
+  const timeout = typeof options === "object" && options?.timeoutMs !== undefined ? options.timeoutMs : undefined;
   const res = spawnSync(rsisBin, args, {
     input,
     cwd,
+    timeout,
     encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
+    maxBuffer: MAX_CLI_BUFFER_BYTES,
     windowsHide: true,
   });
   if (res.error) {
@@ -138,8 +144,21 @@ function runCliSync(rsisBin, args, input = undefined, cwd = undefined) {
   };
 }
 
-function runCliAsync(rsisBin, args, input = undefined, cwd = undefined) {
+function runCliAsync(rsisBin, args, input = undefined, options = {}) {
+  const cwd = typeof options === "string" ? options : options?.cwd;
+  const timeoutMs = typeof options === "object" ? options?.timeoutMs : undefined;
+  const signal = typeof options === "object" ? options?.signal : undefined;
+
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(
+        new RsisSdkError(`RSIS CLI invocation aborted before start`, {
+          command: [rsisBin, ...args],
+        }),
+      );
+      return;
+    }
+
     const child = spawn(rsisBin, args, {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
@@ -147,17 +166,94 @@ function runCliAsync(rsisBin, args, input = undefined, cwd = undefined) {
     });
     const stdoutChunks = [];
     const stderrChunks = [];
+    let stdoutLen = 0;
+    let stderrLen = 0;
+    let settled = false;
+    let timer = null;
 
-    child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
-    child.stderr.on("data", (chunk) => stderrChunks.push(chunk));
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        child.kill();
+      } catch {
+        // Ignore kill failures if child already exited.
+      }
+      reject(err);
+    };
+
+    const onAbort = () => {
+      fail(
+        new RsisSdkError(`RSIS CLI invocation aborted`, {
+          command: [rsisBin, ...args],
+        }),
+      );
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (typeof timeoutMs === "number" && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        fail(
+          new RsisSdkError(`RSIS CLI timed out after ${timeoutMs} ms`, {
+            command: [rsisBin, ...args],
+          }),
+        );
+      }, timeoutMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+    }
+
+    child.stdout.on("data", (chunk) => {
+      stdoutLen += chunk.length;
+      if (stdoutLen > MAX_CLI_BUFFER_BYTES) {
+        fail(
+          new RsisSdkError(
+            `RSIS CLI stdout exceeded maxBuffer limit of ${MAX_CLI_BUFFER_BYTES} bytes`,
+            { command: [rsisBin, ...args] },
+          ),
+        );
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrLen += chunk.length;
+      if (stderrLen > MAX_CLI_BUFFER_BYTES) {
+        fail(
+          new RsisSdkError(
+            `RSIS CLI stderr exceeded maxBuffer limit of ${MAX_CLI_BUFFER_BYTES} bytes`,
+            { command: [rsisBin, ...args] },
+          ),
+        );
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
     child.on("error", (err) => {
-      reject(
+      fail(
         new RsisSdkError(`Failed to execute RSIS CLI '${rsisBin}': ${err.message}`, {
           command: [rsisBin, ...args],
         }),
       );
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({
         status: code ?? -1,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
@@ -204,6 +300,20 @@ function handleBuildResult(res, args, rsisBin) {
 
 function handleValidateResult(res, args, rsisBin) {
   const parsed = tryParseJson(res.stdout);
+  if (res.status !== 0 && res.status !== 1) {
+    const message =
+      parsed?.error ||
+      stripBom(res.stderr).trim() ||
+      stripBom(res.stdout).trim() ||
+      `rsis sdk validate failed with exit code ${res.status}`;
+    throw new RsisSdkError(message, {
+      diagnostics: parsed?.diagnostics ?? [],
+      exitCode: res.status,
+      report: parsed,
+      command: [rsisBin, ...args],
+      stderr: res.stderr,
+    });
+  }
   if (parsed && typeof parsed.ok === "boolean") {
     return parsed;
   }
@@ -218,7 +328,7 @@ function handleValidateResult(res, args, rsisBin) {
   });
 }
 
-function handleDumpIrResult(res, args, rsisBin, disasm) {
+function handleDumpIrResult(res, args, rsisBin, disasm, outPath = undefined) {
   if (res.status !== 0) {
     const parsed = tryParseJson(res.stdout);
     const message =
@@ -234,12 +344,27 @@ function handleDumpIrResult(res, args, rsisBin, disasm) {
       stderr: res.stderr,
     });
   }
-  if (disasm) {
-    return stripBom(res.stdout);
+  let rawText = res.stdout;
+  if (outPath && !stripBom(rawText).trim()) {
+    try {
+      rawText = fs.readFileSync(String(outPath), "utf8");
+    } catch (err) {
+      throw new RsisSdkError(
+        `rsis sdk dump-ir wrote to '${outPath}', but reading it back failed: ${err.message}`,
+        {
+          exitCode: res.status,
+          command: [rsisBin, ...args],
+          stderr: res.stderr,
+        },
+      );
+    }
   }
-  const parsed = tryParseJson(res.stdout);
+  if (disasm) {
+    return stripBom(rawText);
+  }
+  const parsed = tryParseJson(rawText);
   if (!parsed) {
-    throw new RsisSdkError(`rsis sdk dump-ir produced non-JSON output: ${res.stdout.slice(0, 200)}`, {
+    throw new RsisSdkError(`rsis sdk dump-ir produced non-JSON output: ${rawText.slice(0, 200)}`, {
       exitCode: res.status,
       command: [rsisBin, ...args],
       stderr: res.stderr,
@@ -287,6 +412,12 @@ function makeBuildArgs(options = {}) {
   if (options.stubDir) args.push("--stub-dir", String(options.stubDir));
   if (options.stub) args.push("--stub", String(options.stub));
   if (options.arch) args.push("--arch", String(options.arch));
+  if (options.compressor) args.push("--compressor", String(options.compressor));
+  if (options.solid === true) args.push("--solid");
+  else if (options.solid === false) args.push("--no-solid");
+  if (options.level !== undefined && options.level !== null) args.push("--level", String(options.level));
+  const dict = options.dictSize ?? options.dictSizeMb;
+  if (dict !== undefined && dict !== null) args.push("--dict-size", String(dict));
   if (options.reproducible) args.push("--reproducible");
   if (options.warningsAsErrors) args.push("--warnings-as-errors");
   return args;
@@ -318,7 +449,7 @@ export async function buildInstaller(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeBuildArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = await runCliAsync(rsisBin, args, payload, options.cwd);
+  const res = await runCliAsync(rsisBin, args, payload, options);
   return handleBuildResult(res, args, rsisBin);
 }
 
@@ -326,7 +457,7 @@ export function buildInstallerSync(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeBuildArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = runCliSync(rsisBin, args, payload, options.cwd);
+  const res = runCliSync(rsisBin, args, payload, options);
   return handleBuildResult(res, args, rsisBin);
 }
 
@@ -334,7 +465,7 @@ export async function validateInstaller(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeValidateArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = await runCliAsync(rsisBin, args, payload, options.cwd);
+  const res = await runCliAsync(rsisBin, args, payload, options);
   return handleValidateResult(res, args, rsisBin);
 }
 
@@ -342,7 +473,7 @@ export function validateInstallerSync(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeValidateArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = runCliSync(rsisBin, args, payload, options.cwd);
+  const res = runCliSync(rsisBin, args, payload, options);
   return handleValidateResult(res, args, rsisBin);
 }
 
@@ -350,43 +481,43 @@ export async function dumpIr(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeDumpIrArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = await runCliAsync(rsisBin, args, payload, options.cwd);
-  return handleDumpIrResult(res, args, rsisBin, Boolean(options.disasm));
+  const res = await runCliAsync(rsisBin, args, payload, options);
+  return handleDumpIrResult(res, args, rsisBin, Boolean(options.disasm), options.out);
 }
 
 export function dumpIrSync(specOrInstaller, options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeDumpIrArgs(options);
   const payload = JSON.stringify(toSdkRequest(specOrInstaller, options));
-  const res = runCliSync(rsisBin, args, payload, options.cwd);
-  return handleDumpIrResult(res, args, rsisBin, Boolean(options.disasm));
+  const res = runCliSync(rsisBin, args, payload, options);
+  return handleDumpIrResult(res, args, rsisBin, Boolean(options.disasm), options.out);
 }
 
 export async function doctor(options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeDoctorArgs(options);
-  const res = await runCliAsync(rsisBin, args, undefined, options.cwd);
+  const res = await runCliAsync(rsisBin, args, undefined, options);
   return handleDoctorResult(res, args, rsisBin);
 }
 
 export function doctorSync(options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = makeDoctorArgs(options);
-  const res = runCliSync(rsisBin, args, undefined, options.cwd);
+  const res = runCliSync(rsisBin, args, undefined, options);
   return handleDoctorResult(res, args, rsisBin);
 }
 
 export async function schema(options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = ["sdk", "schema"];
-  const res = await runCliAsync(rsisBin, args, undefined, options.cwd);
+  const res = await runCliAsync(rsisBin, args, undefined, options);
   return handleSchemaResult(res, args, rsisBin);
 }
 
 export function schemaSync(options = {}) {
   const rsisBin = findRsisBinary(options.rsisPath);
   const args = ["sdk", "schema"];
-  const res = runCliSync(rsisBin, args, undefined, options.cwd);
+  const res = runCliSync(rsisBin, args, undefined, options);
   return handleSchemaResult(res, args, rsisBin);
 }
 

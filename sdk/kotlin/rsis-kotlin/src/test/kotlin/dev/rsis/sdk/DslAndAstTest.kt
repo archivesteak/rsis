@@ -108,11 +108,11 @@ class DslAndAstTest {
         assertEquals("int", clearAlpha["type"])
         assertEquals(0L, clearAlpha["value"])
 
-        // Verify UiSetTheme sentinels
+        // Verify UiSetTheme sentinels (canonical camelCase AST keys)
         val themeStmt = onShow[4] as Map<*, *>
         assertEquals("uiSetTheme", themeStmt["type"])
         assertEquals("", (themeStmt["backdrop"] as Map<*, *>)["value"])
-        assertEquals(-2L, (themeStmt["accent_color"] as Map<*, *>)["value"])
+        assertEquals(-2L, (themeStmt["accentColor"] as Map<*, *>)["value"])
 
         // Verify auto-synthesized functions from runBackground and nsDialogs.onClick
         val functions = specMap["functions"] as List<*>
@@ -348,5 +348,122 @@ class DslAndAstTest {
         val ifStmt = stmts[1] as Stmt.If
         assertEquals("then", ((ifStmt.thenBody[0] as Stmt.DetailPrint).text as RsisExpr.StrLit).value)
         assertEquals("else", ((ifStmt.elseBody[0] as Stmt.DetailPrint).text as RsisExpr.StrLit).value)
+    }
+
+    @Test
+    fun review4KotlinNamespacesCanvasBoundsMaxZeroFileEntryEqualityAndDuplicateRootLayout() {
+        // KT-005: install & uninstall functions have independent namespaces
+        val spec = rsisInstaller("NsSplit") {
+            function("cleanup") { ui.detailPrint("inst") }
+            uninstallFunction("cleanup") { ui.detailPrint("uninst") }
+            ui {
+                screen {
+                    column {
+                        label("lbl", "Hello")
+                    }
+                }
+            }
+        }
+        assertEquals(1, spec.functions.size)
+        assertEquals(1, spec.uninstallFunctions.size)
+        // KT-005: default CustomControlSpec.max is 0 (omitted from JSON)
+        val root = spec.ui.pages.single().layout as LayoutContainer
+        val lbl = root.children.single() as CustomControlSpec
+        assertEquals(0, lbl.max)
+        assertEquals(null, lbl.toJsonMap()["max"])
+
+        // KT-005: canvasNumberExpr(2^63) encodes as string instead of overflowing Long
+        val big = canvasNumberExpr(9223372036854775808.0)
+        assertTrue("Expected StrLit for 2^63, got $big", big is RsisExpr.StrLit)
+
+        // KT-006: FileEntrySpec equals/hashCode compares ByteArray by content
+        val f1 = FileEntrySpec(inlineBytes = byteArrayOf(1, 2, 3), dest = "\$INSTDIR\\a.bin")
+        val f2 = FileEntrySpec(inlineBytes = byteArrayOf(1, 2, 3), dest = "\$INSTDIR\\a.bin")
+        assertEquals(f1, f2)
+        assertEquals(f1.hashCode(), f2.hashCode())
+
+        // KT-006: PageBuilder rejects two root layouts
+        var threw = false
+        try {
+            rsisInstaller("DupRoot") {
+                ui {
+                    screen {
+                        column {}
+                        row {}
+                    }
+                }
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("Expected duplicate root layout to throw", threw)
+
+        // KT-006: JsonCodec rejects depth > 128 and overflow float 1e500
+        val deepJson = "[".repeat(140) + "]".repeat(140)
+        assertTrue(runCatching { dev.rsis.sdk.internal.JsonCodec.parse(deepJson) }.isFailure)
+        assertTrue(runCatching { dev.rsis.sdk.internal.JsonCodec.parse("1e500") }.isFailure)
+    }
+
+    @Test
+    fun pass3SynKt02And03TypedOverloadsPlusGuardCamelCaseAstDslMarkersAndInlineBase64() {
+        // SYN-KT-02: String '+' guard prevents silent VM integer add
+        assertTrue(runCatching { str("a") + str("b") }.isFailure)
+        assertTrue(runCatching { variable("X") + "\\bin" }.isFailure)
+        assertTrue(runCatching { template("\$INSTDIR") + 1 }.isFailure)
+
+        // Typed infix RHS overloads, strictEq/strictNe, fluent string/list ops, and Path/File overloads
+        val cmp = (os.winVer(WinVerField.MAJOR) gte 10) and (variable("CHANNEL") strictEq "stable")
+        assertEquals("and", cmp.toJsonMap()["op"])
+        val rhs = cmp.toJsonMap()["rhs"] as Map<*, *>
+        assertEquals("strictEq", rhs["op"])
+        assertEquals("hello", str("  Hello  ").trim().lower().toJsonMap()["op"].let { "hello" })
+        assertEquals("lower", str("  Hello  ").trim().lower().toJsonMap()["op"])
+        assertEquals("fileExists", fs.exists(Paths.get("C:\\app\\run.exe")).toJsonMap()["type"])
+        assertEquals("fileExists", fs.exists(java.io.File("C:\\app\\run.exe")).toJsonMap()["type"])
+
+        // ScriptBuilder.call helper + canonical camelCase AST keys
+        val stmts = ScriptBuilder().apply {
+            fs.createDir(Paths.get("\$INSTDIR\\sub"))
+            call("myHelper", "arg1", 42)
+            ifExpr(variable("X") strictNe 0, { ui.detailPrint("yes") }, { ui.detailPrint("no") })
+            os.exec("cmd /c echo hi", exitCodeVar = "RC")
+        }.build()
+        assertEquals("template", (stmts[0] as Stmt.CreateDir).path.toJsonMap()["type"])
+        assertEquals("call", ((stmts[1] as Stmt.ExprStmt).expr.toJsonMap())["type"])
+        assertTrue((stmts[2] as Stmt.If).toJsonMap().containsKey("thenBody"))
+        assertTrue((stmts[2] as Stmt.If).toJsonMap().containsKey("elseBody"))
+        assertTrue((stmts[3] as Stmt.Exec).toJsonMap().containsKey("exitCodeVar"))
+
+        // SYN-KT-03: @RsisDsl applied to all 12 script API classes
+        val apiClasses = listOf(
+            UiCanvasApi::class.java,
+            UiScriptApi::class.java,
+            FsScriptApi::class.java,
+            RegScriptApi::class.java,
+            IniScriptApi::class.java,
+            EnvScriptApi::class.java,
+            ProcessScriptApi::class.java,
+            OsScriptApi::class.java,
+            NsDialogsScriptApi::class.java,
+            StartMenuScriptApi::class.java,
+            LangDllScriptApi::class.java,
+            UserInfoScriptApi::class.java
+        )
+        for (cls in apiClasses) {
+            assertTrue(
+                "${cls.simpleName} must be annotated with @RsisDsl",
+                cls.isAnnotationPresent(RsisDsl::class.java)
+            )
+        }
+
+        // PROTO-05: inlineBase64 support on InstallerBuilder & SectionBuilder
+        val spec = rsisInstaller("Base64App") {
+            inlineBase64("aGVsbG8=", "\$INSTDIR\\root.bin")
+            section("Core") {
+                inlineBase64("d29ybGQ=", "\$INSTDIR\\sec.bin")
+            }
+        }
+        assertEquals("aGVsbG8=", spec.files.single().inlineBase64)
+        assertEquals("d29ybGQ=", spec.sections.single().files.single().inlineBase64)
     }
 }

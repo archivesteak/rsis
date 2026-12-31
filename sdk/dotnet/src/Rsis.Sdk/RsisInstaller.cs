@@ -258,6 +258,25 @@ public sealed class RsisInstaller
         return this;
     }
 
+    /// <summary>Adds a top-level base64-encoded inline binary file (<c>inlineBase64</c>).</summary>
+    public RsisInstaller FileBase64(
+        string base64Data,
+        string dest,
+        OverwriteMode overwrite = OverwriteMode.On,
+        bool reserve = false,
+        bool noCompress = false)
+    {
+        _spec.Files.Add(new FileEntrySpec
+        {
+            InlineBase64 = base64Data,
+            Dest = dest,
+            Overwrite = overwrite,
+            Reserve = reserve,
+            NoCompress = noCompress,
+        });
+        return this;
+    }
+
     /// <summary>Adds a top-level recursive file glob.</summary>
     public RsisInstaller FilesGlob(
         string baseDir,
@@ -578,6 +597,14 @@ public sealed class RsisInstaller
     /// <summary>Dumps lowered manifest JSON or VM disassembly asynchronously via <c>rsis sdk dump-ir</c>.</summary>
     public Task<string> DumpIrAsync(BuildOptions? options = null, bool disasm = false, CancellationToken cancellationToken = default) =>
         RsisCli.DumpIrAsync(ToSdkRequest(options), disasm, cancellationToken);
+
+    /// <summary>Dumps and parses the typed <see cref="DumpIrReport"/> via <c>rsis sdk dump-ir</c>.</summary>
+    public DumpIrReport DumpIrReport(BuildOptions? options = null) =>
+        RsisCli.DumpIrReport(ToSdkRequest(options));
+
+    /// <summary>Dumps and parses the typed <see cref="DumpIrReport"/> asynchronously via <c>rsis sdk dump-ir</c>.</summary>
+    public Task<DumpIrReport> DumpIrReportAsync(BuildOptions? options = null, CancellationToken cancellationToken = default) =>
+        RsisCli.DumpIrReportAsync(ToSdkRequest(options), cancellationToken);
 
     /// <summary>Compiles this installer into a Windows executable via <c>rsis sdk build</c>.</summary>
     public BuildReport Build(BuildOptions? options = null) =>

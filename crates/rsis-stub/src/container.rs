@@ -16,11 +16,15 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use rsis_core::compress::{ChunkHeader, CompressionMethod, StreamDecoder, CHUNK_HEADER_SIZE, MAX_CHUNK_LEN};
+use rsis_core::common::ContainerError;
+use rsis_core::compress::{
+    ChunkHeader, CompressionMethod, StreamDecoder, CHUNK_HEADER_SIZE, MAX_STREAM_CHUNK_LEN,
+};
 use rsis_core::identity::RsisAppIdentity;
 use rsis_core::pak::{
-    decode_asset_table, find_overlay, verify_overlay_body, AssetLocation, OverlayLocation,
-    RsisPakHeader, Sha256Sink, ASSET_LOCATION_SIZE, FLAG_NO_INTEGRITY,
+    decode_asset_table, find_overlay, pe_end_hint_from_slice, read_overlay_identity,
+    verify_overlay_body, AssetLocation, OverlayLocation, RsisPakHeader, Sha256Sink,
+    StreamingPeChecksum, ASSET_LOCATION_SIZE, FLAG_NO_INTEGRITY,
 };
 use rsis_core::vm::RsisManifest;
 use windows_sys::Win32::Foundation::{
@@ -44,7 +48,8 @@ use crate::resource_ids::{
 };
 use crate::tchar::{push_u32_dec, to_wide};
 use crate::win32_util::{
-    create_unique_temp_file, get_system_proc, message_loop, my_write_file, Win32Mutex,
+    create_unique_temp_file, get_system_proc, message_loop, my_open_file_no_reparse,
+    my_write_file, Win32Mutex,
 };
 
 /// Standard 64 KiB I/O chunk size.
@@ -253,45 +258,49 @@ impl BcryptSha256 {
         })
     }
 
-    /// Finalize the digest, returning `Err(())` if any CNG step failed.
-    pub fn finalize_checked(mut self) -> Result<[u8; 32], ()> {
+    /// Finalize the digest, returning `Err(ContainerError::CryptoFailed)` if any CNG step failed.
+    pub fn finalize_checked(mut self) -> Result<[u8; 32], ContainerError> {
         if self.failed || self.h_hash.is_null() {
-            return Err(());
+            return Err(ContainerError::CryptoFailed("CNG SHA-256 handle unavailable"));
         }
         let Some(finish_fn) = self.finish_hash_fn else {
-            return Err(());
+            return Err(ContainerError::CryptoFailed("BCryptFinishHash unavailable"));
         };
         let mut out = [0u8; 32];
         let status = unsafe { finish_fn(self.h_hash, out.as_mut_ptr(), 32, 0) };
         if status != 0 {
             self.failed = true;
-            return Err(());
+            return Err(ContainerError::CryptoFailed("BCryptFinishHash failed"));
         }
         Ok(out)
     }
 }
 
 impl Sha256Sink for BcryptSha256 {
-    fn update(&mut self, data: &[u8]) {
-        if self.failed || data.is_empty() {
-            return;
+    fn update(&mut self, data: &[u8]) -> Result<(), ContainerError> {
+        if self.failed {
+            return Err(ContainerError::CryptoFailed("CNG SHA-256 previously failed"));
+        }
+        if data.is_empty() {
+            return Ok(());
         }
         let Some(hash_fn) = self.hash_data_fn else {
             self.failed = true;
-            return;
+            return Err(ContainerError::CryptoFailed("BCryptHashData unavailable"));
         };
         for chunk in data.chunks(0x7FFF_FFFF) {
             let status =
                 unsafe { hash_fn(self.h_hash, chunk.as_ptr() as *mut u8, chunk.len() as u32, 0) };
             if status != 0 {
                 self.failed = true;
-                return;
+                return Err(ContainerError::CryptoFailed("BCryptHashData failed"));
             }
         }
+        Ok(())
     }
 
-    fn finalize(self) -> [u8; 32] {
-        self.finalize_checked().unwrap_or([0xFFu8; 32])
+    fn finalize(self) -> Result<[u8; 32], ContainerError> {
+        self.finalize_checked()
     }
 }
 
@@ -308,97 +317,28 @@ impl Drop for BcryptSha256 {
     }
 }
 
-/// Wrapper around [`BcryptSha256`] that propagates any CNG error to an [`AtomicBool`] so
-/// `find_overlay` and `verify_overlay_body` always fail closed.
-struct TrackedBcryptSha256<'a> {
-    inner: BcryptSha256,
-    cng_failed: &'a AtomicBool,
-}
-
-impl<'a> TrackedBcryptSha256<'a> {
-    fn new(cng_failed: &'a AtomicBool) -> Self {
-        let inner = BcryptSha256::new();
-        if inner.failed {
-            cng_failed.store(true, Ordering::Release);
-        }
-        Self { inner, cng_failed }
-    }
-}
-
-impl Sha256Sink for TrackedBcryptSha256<'_> {
-    fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
-        if self.inner.failed {
-            self.cng_failed.store(true, Ordering::Release);
-        }
-    }
-
-    fn finalize(self) -> [u8; 32] {
-        match self.inner.finalize_checked() {
-            Ok(d) => d,
-            Err(()) => {
-                self.cng_failed.store(true, Ordering::Release);
-                [0xFFu8; 32]
-            }
-        }
-    }
-}
-
 // ============================================================================
-// PE Checksum, Authenticode Stripping, Icon Patching, and PE End Hint
+// PE Checksum (Single-Source `StreamingPeChecksum`), Authenticode Stripping,
+// Icon Patching, and PE End Hint
 // ============================================================================
 
-/// Streaming Windows PE CheckSum accumulator (`CheckSumMappedFile` / `MapFileAndCheckSum`).
-///
-/// Feed the PE header buffer with its 4-byte `OptionalHeader.CheckSum` already zeroed, followed by
-/// the rest of the file bytes, then call [`Self::finalize`].
-pub struct PeChecksum {
-    sum: u32,
-    len: u32,
-    odd: Option<u8>,
-}
+/// Zero-cost thin alias over `rsis_core::pak::StreamingPeChecksum` for already-zeroed PE buffers.
+pub struct PeChecksum(StreamingPeChecksum);
 
 impl PeChecksum {
+    #[inline]
     pub const fn new() -> Self {
-        Self {
-            sum: 0,
-            len: 0,
-            odd: None,
-        }
+        Self(StreamingPeChecksum::new(u64::MAX))
     }
 
     #[inline]
-    fn add_word(&mut self, w: u16) {
-        self.sum += w as u32;
-        self.sum = (self.sum & 0xFFFF) + (self.sum >> 16);
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u32);
-        if let Some(prev) = self.odd.take() {
-            if let Some((&first, rest)) = data.split_first() {
-                self.add_word(u16::from_le_bytes([prev, first]));
-                data = rest;
-            } else {
-                self.odd = Some(prev);
-                return;
-            }
-        }
-        let (pairs, rem) = data.as_chunks::<2>();
-        for &[lo, hi] in pairs {
-            self.add_word(u16::from_le_bytes([lo, hi]));
-        }
-        if let Some(&last) = rem.first() {
-            self.odd = Some(last);
-        }
-    }
-
-    pub fn finalize(mut self) -> u32 {
-        if let Some(last) = self.odd.take() {
-            self.add_word(u16::from_le_bytes([last, 0]));
-        }
-        let folded = (self.sum & 0xFFFF) + (self.sum >> 16);
-        folded.wrapping_add(self.len)
+    #[inline]
+    pub fn finalize(self) -> u32 {
+        self.0.finalize()
     }
 }
 
@@ -487,54 +427,15 @@ pub fn apply_uninstaller_icon_patches(filebuf: &mut [u8], unicon_data: &[u8]) {
     }
 }
 
-/// Parses the PE section table of `source` to compute the O(1) overlay start hint (the highest
-/// `PointerToRawData + SizeOfRawData` across all sections). Returns `None` on non-PE or malformed
-/// headers so `find_overlay` falls back cleanly to 512-byte scanning.
+/// Parses the PE section table of `source` to compute the O(1) overlay start hint via
+/// [`rsis_core::pak::pe_end_hint_from_slice`]. Returns `None` on non-PE or malformed headers.
 pub fn pe_end_hint_from_source(source: &ImageSource, file_len: u64) -> Option<u64> {
     if file_len < 64 {
         return None;
     }
-    let mut dos = [0u8; 64];
-    source.read_exact_at(0, &mut dos).ok()?;
-    if &dos[0..2] != b"MZ" {
-        return None;
-    }
-    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
-    let pe_hdr_end = e_lfanew.checked_add(24)?;
-    if pe_hdr_end > file_len {
-        return None;
-    }
-    let mut pe_hdr = [0u8; 24];
-    source.read_exact_at(e_lfanew, &mut pe_hdr).ok()?;
-    if &pe_hdr[0..4] != b"PE\0\0" {
-        return None;
-    }
-    let num_sections = u16::from_le_bytes([pe_hdr[6], pe_hdr[7]]) as usize;
-    let size_of_opt = u16::from_le_bytes([pe_hdr[20], pe_hdr[21]]) as u64;
-    if num_sections == 0 || num_sections > 96 {
-        return None;
-    }
-    let sec_table_off = pe_hdr_end.checked_add(size_of_opt)?;
-    let sec_table_len = (num_sections as u64).checked_mul(40)?;
-    let sec_table_end = sec_table_off.checked_add(sec_table_len)?;
-    if sec_table_end > file_len {
-        return None;
-    }
-
-    let sec_bytes = source.read_vec_at(sec_table_off, sec_table_len as usize).ok()?;
-    let mut max_end = sec_table_end;
-    for chunk in sec_bytes.as_chunks::<40>().0 {
-        let size_of_raw = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]) as u64;
-        let ptr_to_raw = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]) as u64;
-        if size_of_raw > 0 {
-            if let Some(end) = ptr_to_raw.checked_add(size_of_raw) {
-                if end > max_end && end <= file_len {
-                    max_end = end;
-                }
-            }
-        }
-    }
-    Some(max_end)
+    let header_len = file_len.min(64 * 1024) as usize;
+    let hdr = source.read_vec_at(0, header_len).ok()?;
+    pe_end_hint_from_slice(&hdr, file_len)
 }
 
 // ============================================================================
@@ -1185,6 +1086,12 @@ impl ContainerReader {
         self.header.codec
     }
 
+    /// Returns a cloned handle to the pinned backing [`ImageSource`] of this running executable.
+    #[inline]
+    pub(crate) fn image_source(&self) -> ImageSource {
+        self.source.clone()
+    }
+
     /// Reads the stub PE prefix (`0..overlay_offset`) directly from the shared self-file handle.
     pub fn read_stub_pe_prefix(&self) -> io::Result<Vec<u8>> {
         if self.overlay_offset > MAX_STUB_PE_PREFIX_LEN {
@@ -1274,7 +1181,7 @@ impl ContainerReader {
         mut on_progress: Option<&mut dyn FnMut(u32)>,
     ) -> Result<u64, i32> {
         let loc = *self.assets.get(asset_id as usize).ok_or(-3)?;
-        if loc.uncompressed_len > MAX_CHUNK_LEN {
+        if loc.uncompressed_len > MAX_STREAM_CHUNK_LEN {
             return Err(-4);
         }
         if self.io_buf.len() < IO_BUF_SIZE {
@@ -1315,7 +1222,7 @@ impl ContainerReader {
                     let mut written = 0u64;
                     let mut last_tick = unsafe { GetTickCount() };
                     while left > 0 {
-                        let to_read = (left as usize).min(io_buf.len());
+                        let to_read = left.min(io_buf.len() as u64) as usize;
                         self.source
                             .read_exact_at(cur_off, &mut io_buf[..to_read])
                             .map_err(|_| -3)?;
@@ -1449,7 +1356,7 @@ impl ContainerReader {
                 }
 
                 let entry_len = u64::from_le_bytes(len_bytes);
-                if entry_len != loc.uncompressed_len || entry_len > MAX_CHUNK_LEN {
+                if entry_len != loc.uncompressed_len || entry_len > MAX_STREAM_CHUNK_LEN {
                     return Err(-4);
                 }
                 if cur_pos.checked_add(entry_len).is_none_or(|e| e > effective_max_frontier) {
@@ -1464,7 +1371,7 @@ impl ContainerReader {
                 if cur_pos < *frontier && left > 0 {
                     let mut cached_rem = (*frontier - cur_pos).min(left);
                     while cached_rem > 0 {
-                        let chunk = (cached_rem as usize).min(io_buf.len());
+                        let chunk = cached_rem.min(io_buf.len() as u64) as usize;
                         cache
                             .read_exact_at(cur_pos - *cache_base, &mut io_buf[..chunk])
                             .map_err(|_| -3)?;
@@ -1485,7 +1392,7 @@ impl ContainerReader {
                     let mut produced = 0u64;
                     let mut last_tick = unsafe { GetTickCount() };
                     while left > 0 {
-                        let to_read = (left as usize).min(io_buf.len());
+                        let to_read = left.min(io_buf.len() as u64) as usize;
                         let n = decoder.read(&mut io_buf[..to_read]).map_err(|_| -3)?;
                         if n == 0 {
                             return Err(-3);
@@ -1663,14 +1570,8 @@ pub fn load_container_from_source(
     let pe_hint = pe_end_hint_from_source(&source, file_len);
     let mut cursor = ImageCursor::new(source.clone(), file_len);
 
-    let cng_failed = AtomicBool::new(false);
-    let overlay = find_overlay(&mut cursor, file_len, pe_hint, || {
-        TrackedBcryptSha256::new(&cng_failed)
-    })
-    .map_err(|_| ContainerStubError::InvalidIntegrity)?;
-    if cng_failed.load(Ordering::Acquire) {
-        return Err(ContainerStubError::InvalidIntegrity);
-    }
+    let overlay = find_overlay(&mut cursor, file_len, pe_hint, BcryptSha256::new)
+        .map_err(|_| ContainerStubError::InvalidIntegrity)?;
 
     // Enforce integrity policy: FLAG_FORCE_INTEGRITY always overrides /NCRC.
     let skip_requested = (cl_flags & FLAG_NO_INTEGRITY) != 0;
@@ -1680,13 +1581,13 @@ pub fn load_container_from_source(
         let verify_res = verify_overlay_body(
             &mut cursor,
             &overlay,
-            TrackedBcryptSha256::new(&cng_failed),
+            BcryptSha256::new(),
             |hashed, total| {
                 ver_dlg.update(hashed, total);
             },
         );
         ver_dlg.close();
-        if verify_res.is_err() || cng_failed.load(Ordering::Acquire) {
+        if verify_res.is_err() {
             return Err(ContainerStubError::InvalidIntegrity);
         }
     }
@@ -1701,12 +1602,12 @@ pub fn load_container_from_source(
     let assets = decode_asset_table(&table_bytes, overlay.header.asset_count)
         .map_err(|_| ContainerStubError::Format)?;
 
-    let body_offset = overlay.body_offset();
+    let payload_offset = overlay.payload_offset();
     let asset_table_offset = overlay.asset_table_file_offset();
     let manifest_len = overlay.header.manifest_uncompressed_len as usize;
 
     let (manifest, mode) = if overlay.header.is_solid() {
-        let bounded = BoundedSource::new(source.clone(), body_offset, asset_table_offset, None);
+        let bounded = BoundedSource::new(source.clone(), payload_offset, asset_table_offset, None);
         let mut decoder = StreamDecoder::new(bounded, overlay.header.codec)
             .map_err(|_| ContainerStubError::Format)?;
 
@@ -1718,9 +1619,8 @@ pub fn load_container_from_source(
             return Err(ContainerStubError::Format);
         }
 
-        let mut manifest_bytes = vec![0u8; manifest_len];
-        read_exact_solid(&mut decoder, &mut manifest_bytes)
-            .map_err(|_| ContainerStubError::Format)?;
+        let manifest_bytes =
+            read_exact_bounded_incremental(&mut decoder, manifest_len).map_err(|_| ContainerStubError::Format)?;
         let manifest =
             RsisManifest::decode(&manifest_bytes).map_err(|_| ContainerStubError::Format)?;
 
@@ -1748,7 +1648,7 @@ pub fn load_container_from_source(
             },
         )
     } else {
-        let manifest_end = body_offset
+        let manifest_end = payload_offset
             .checked_add(overlay.header.manifest_stored_len)
             .ok_or(ContainerStubError::Format)?;
         if manifest_end > asset_table_offset {
@@ -1756,11 +1656,10 @@ pub fn load_container_from_source(
         }
 
         let manifest_bytes = if overlay.header.is_manifest_compressed() {
-            let bounded = BoundedSource::new(source.clone(), body_offset, manifest_end, None);
+            let bounded = BoundedSource::new(source.clone(), payload_offset, manifest_end, None);
             let mut dec = StreamDecoder::new(bounded, overlay.header.codec)
                 .map_err(|_| ContainerStubError::Format)?;
-            let mut buf = vec![0u8; manifest_len];
-            dec.read_exact(&mut buf)
+            let buf = read_exact_bounded_incremental(&mut dec, manifest_len)
                 .map_err(|_| ContainerStubError::Format)?;
             // Reject any trailing decompressed bytes beyond declared manifest length.
             let mut extra = [0u8; 1];
@@ -1773,7 +1672,7 @@ pub fn load_container_from_source(
                 return Err(ContainerStubError::Format);
             }
             source
-                .read_vec_at(body_offset, manifest_len)
+                .read_vec_at(payload_offset, manifest_len)
                 .map_err(|_| ContainerStubError::Format)?
         };
 
@@ -1819,11 +1718,26 @@ pub enum RsisContainerProbe {
     Rsis(Option<RsisAppIdentity>),
 }
 
+fn read_exact_bounded_incremental<R: Read>(reader: &mut R, expected_len: usize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::with_capacity(expected_len.min(IO_BUF_SIZE));
+    let mut chunk = [0u8; 8192];
+    while out.len() < expected_len {
+        let want = (expected_len - out.len()).min(chunk.len());
+        let n = reader.read(&mut chunk[..want]).map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
 /// Inspects an already-open [`ImageSource`] (read-only, zero execution, zero UI, single hash pass)
 /// to verify its `RSISPAK` v1 SHA-256 integrity and extract its build-time [`RsisAppIdentity`].
 ///
-/// Only returns `RsisContainerProbe::Rsis(None)` when the container codec is unsupported in this
-/// stub build; corrupt or malformed manifests return `RsisContainerProbe::Tampered`.
+/// Prefers the uncompressed pre-manifest `FLAG_HAS_METADATA_TLV` block (O(1), codec-agnostic,
+/// enabling cross-codec Zstd <-> LZMA upgrades), falling back to manifest decode only for legacy
+/// containers without TLV metadata.
 #[inline(never)]
 pub fn probe_rsis_container_from_source(source: &ImageSource) -> RsisContainerProbe {
     if get_or_init_sha256_provider().is_none() {
@@ -1835,36 +1749,29 @@ pub fn probe_rsis_container_from_source(source: &ImageSource) -> RsisContainerPr
     let pe_hint = pe_end_hint_from_source(source, file_len);
     let mut cursor = ImageCursor::new(source.clone(), file_len);
 
-    let cng_failed = AtomicBool::new(false);
-    let Ok(overlay) = find_overlay(&mut cursor, file_len, pe_hint, || {
-        TrackedBcryptSha256::new(&cng_failed)
-    }) else {
+    let Ok(overlay) = find_overlay(&mut cursor, file_len, pe_hint, BcryptSha256::new) else {
         return RsisContainerProbe::NonRsis;
     };
-    if cng_failed.load(Ordering::Acquire) {
-        return RsisContainerProbe::Tampered;
-    }
 
     // Always verify `body_sha256` unconditionally when inspecting another binary for identity.
-    if verify_overlay_body(
-        &mut cursor,
-        &overlay,
-        TrackedBcryptSha256::new(&cng_failed),
-        |_, _| {},
-    )
-    .is_err()
-        || cng_failed.load(Ordering::Acquire)
-    {
+    if verify_overlay_body(&mut cursor, &overlay, BcryptSha256::new(), |_, _| {}).is_err() {
         return RsisContainerProbe::Tampered;
     }
 
-    // Decode manifest directly from the already-verified overlay (no redundant second hash pass).
-    let body_offset = overlay.body_offset();
+    // Fast path (ARCH-CORE-01): O(1) uncompressed TLV metadata identity probe (codec-agnostic!).
+    match read_overlay_identity(&mut cursor, &overlay) {
+        Ok(Some(identity)) => return RsisContainerProbe::Rsis(Some(identity)),
+        Err(_) => return RsisContainerProbe::Tampered,
+        Ok(None) => {}
+    }
+
+    // Legacy fallback: decode manifest directly from the already-verified overlay.
+    let payload_offset = overlay.payload_offset();
     let asset_table_offset = overlay.asset_table_file_offset();
     let manifest_len = overlay.header.manifest_uncompressed_len as usize;
 
     let manifest_bytes_res: Result<Vec<u8>, bool> = if overlay.header.is_solid() {
-        let bounded = BoundedSource::new(source.clone(), body_offset, asset_table_offset, None);
+        let bounded = BoundedSource::new(source.clone(), payload_offset, asset_table_offset, None);
         match StreamDecoder::new(bounded, overlay.header.codec) {
             Ok(mut decoder) => {
                 let mut len_buf = [0u8; 8];
@@ -1873,34 +1780,28 @@ pub fn probe_rsis_container_from_source(source: &ImageSource) -> RsisContainerPr
                 {
                     Err(false)
                 } else {
-                    let mut buf = vec![0u8; manifest_len];
-                    if read_exact_solid(&mut decoder, &mut buf).is_ok() {
-                        Ok(buf)
-                    } else {
-                        Err(false)
-                    }
+                    read_exact_bounded_incremental(&mut decoder, manifest_len).map_err(|_| false)
                 }
             }
             Err(rsis_core::compress::CompressError::UnsupportedMethod(_)) => Err(true),
             Err(_) => Err(false),
         }
     } else {
-        let Some(manifest_end) = body_offset.checked_add(overlay.header.manifest_stored_len) else {
+        let Some(manifest_end) = payload_offset.checked_add(overlay.header.manifest_stored_len)
+        else {
             return RsisContainerProbe::Tampered;
         };
         if manifest_end > asset_table_offset {
             return RsisContainerProbe::Tampered;
         }
         if overlay.header.is_manifest_compressed() {
-            let bounded = BoundedSource::new(source.clone(), body_offset, manifest_end, None);
+            let bounded = BoundedSource::new(source.clone(), payload_offset, manifest_end, None);
             match StreamDecoder::new(bounded, overlay.header.codec) {
                 Ok(mut dec) => {
-                    let mut buf = vec![0u8; manifest_len];
                     let mut extra = [0u8; 1];
-                    if dec.read_exact(&mut buf).is_ok() && dec.read(&mut extra).unwrap_or(1) == 0 {
-                        Ok(buf)
-                    } else {
-                        Err(false)
+                    match read_exact_bounded_incremental(&mut dec, manifest_len) {
+                        Ok(buf) if dec.read(&mut extra).unwrap_or(1) == 0 => Ok(buf),
+                        _ => Err(false),
                     }
                 }
                 Err(rsis_core::compress::CompressError::UnsupportedMethod(_)) => Err(true),
@@ -1909,7 +1810,7 @@ pub fn probe_rsis_container_from_source(source: &ImageSource) -> RsisContainerPr
         } else if overlay.header.manifest_stored_len != overlay.header.manifest_uncompressed_len as u64 {
             Err(false)
         } else {
-            source.read_vec_at(body_offset, manifest_len).map_err(|_| false)
+            source.read_vec_at(payload_offset, manifest_len).map_err(|_| false)
         }
     };
 
@@ -1926,22 +1827,12 @@ pub fn probe_rsis_container_from_source(source: &ImageSource) -> RsisContainerPr
 /// Inspects an external executable on disk (read-only, zero execution, zero UI) to verify its
 /// `RSISPAK` v1 SHA-256 integrity and extract its build-time [`RsisAppIdentity`].
 #[inline(never)]
+#[allow(dead_code)]
 pub fn probe_rsis_container_from_exe(exe_path: &str) -> RsisContainerProbe {
     if exe_path.trim().is_empty() {
         return RsisContainerProbe::NonRsis;
     }
-    let exe_w = to_wide(exe_path);
-    let h_file = unsafe {
-        CreateFileW(
-            exe_w.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_SEQUENTIAL_SCAN,
-            null_mut(),
-        )
-    };
+    let h_file = my_open_file_no_reparse(exe_path, GENERIC_READ, OPEN_EXISTING);
     if h_file == INVALID_HANDLE_VALUE {
         return RsisContainerProbe::NonRsis;
     }

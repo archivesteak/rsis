@@ -14,8 +14,8 @@ use rsis_core::identity::{constant_time_eq_ascii, hex_encode_32, normalize_sha25
 use sha2::{Digest, Sha256};
 
 use crate::fs_secure::{
-    create_private_temp_file, is_symlink_or_reparse, is_unc_path, is_windows_device_path,
-    open_pinned_read_file, rename_atomic,
+    create_staged_installer_temp_file, is_canonical_extended_drive_path, is_symlink_or_reparse,
+    is_unc_path, is_windows_device_path, open_pinned_read_file, rename_atomic,
 };
 use crate::UpdaterError;
 
@@ -31,6 +31,9 @@ pub struct DownloadOptions {
     /// Permit UNC paths (`\\server\share` / `file://host/...`) when `allow_local_files` is `true`
     /// (default `false` to prevent unintended SMB/NetNTLMv2 authentication).
     pub allow_unc_paths: bool,
+    /// Permit HTTPS downloads from loopback, RFC 1918 private, or link-local hosts (default
+    /// `false` for SSRF defense; opt-in for internal enterprise update mirrors).
+    pub allow_private_hosts: bool,
     /// Request timeout in milliseconds for connect/send/receive (default `30_000`).
     pub timeout_ms: u32,
 }
@@ -40,6 +43,7 @@ impl Default for DownloadOptions {
         Self {
             allow_local_files: false,
             allow_unc_paths: false,
+            allow_private_hosts: false,
             timeout_ms: 30_000,
         }
     }
@@ -181,14 +185,35 @@ fn parse_nonzero_port(p_str: &str, url: &str) -> Result<u16, UpdaterError> {
     Ok(port)
 }
 
+/// Returns `true` if `lower_trimmed` ends with a numeric/hex IPv4-style label (`inet_aton`
+/// decimal integer, `0x` hex, octal, or shorthand dotted form like `127.1`) that is NOT a
+/// canonical dotted-quad IPv4 literal. Per RFC 1123/3696, legitimate DNS TLDs are never numeric.
+fn is_non_canonical_ipv4_host(lower_trimmed: &str) -> bool {
+    let Some(last_label) = lower_trimmed.rsplit('.').next() else {
+        return false;
+    };
+    if last_label.is_empty() {
+        return false;
+    }
+    let last_is_num = last_label.bytes().all(|b| b.is_ascii_digit())
+        || (last_label.len() > 2
+            && last_label.starts_with("0x")
+            && last_label[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+    last_is_num && lower_trimmed.parse::<std::net::Ipv4Addr>().is_err()
+}
+
 /// Returns `true` if `host` is a loopback, private (RFC 1918 / ULA), link-local (metadata),
-/// unspecified, multicast, or `localhost` target disallowed for HTTP redirects.
+/// unspecified, multicast, reserved, non-canonical numeric IPv4 literal, or `localhost` target
+/// disallowed for HTTP downloads and redirects.
 pub fn is_restricted_redirect_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
+    if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if is_non_canonical_ipv4_host(&lower) {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
         return is_restricted_ip(ip);
     }
     false
@@ -197,21 +222,71 @@ pub fn is_restricted_redirect_host(host: &str) -> bool {
 fn is_restricted_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let oct = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || v4.octets()[0] == 0
+                || oct[0] == 0
                 // Carrier-grade NAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+                // IETF protocol assignments 192.0.0.0/24
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                // Documentation TEST-NETs
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+                // Benchmarking 198.18.0.0/15
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                // Reserved / Class E 240.0.0.0/4
+                || oct[0] >= 240
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_restricted_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible `::/96` (includes `::` and `::1`).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            // IPv4-translated `::ffff:0:0/96`.
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xFFFF && segs[5] == 0 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xFF) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xFF) as u8,
+                );
+                return is_restricted_ip(IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix `64:ff9b::/96`.
+            if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2..6] == [0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xFF) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xFF) as u8,
+                );
+                return is_restricted_ip(IpAddr::V4(v4));
+            }
+            // NAT64 local-use prefix `64:ff9b:1::/48`.
+            if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 `2002::/16` (embedded IPv4 in segs[1..3]).
+            if segs[0] == 0x2002 {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    (segs[1] & 0xFF) as u8,
+                    (segs[2] >> 8) as u8,
+                    (segs[2] & 0xFF) as u8,
+                );
+                return is_restricted_ip(IpAddr::V4(v4));
+            }
+            let seg0 = segs[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -219,37 +294,121 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
                 || (seg0 & 0xFE00) == 0xFC00
                 // Link-local fe80::/10
                 || (seg0 & 0xFFC0) == 0xFE80
+                // Deprecated site-local fec0::/10
+                || (seg0 & 0xFFC0) == 0xFEC0
         }
     }
 }
 
-/// Resolve and validate a `Location` redirect target relative to `current`.
+fn has_uri_scheme(loc: &str) -> bool {
+    let Some(colon) = loc.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let before = &loc[..colon];
+    if before.contains('/') || before.contains('?') {
+        return false;
+    }
+    let b = before.as_bytes();
+    b[0].is_ascii_alphabetic()
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let (raw_path, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let trailing_slash = raw_path.ends_with('/') || raw_path.ends_with("/.") || raw_path.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in raw_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+fn format_origin(current: &ParsedHttpsUrl) -> String {
+    let host_fmt = if current.host.contains(':') {
+        format!("[{}]", current.host)
+    } else {
+        current.host.clone()
+    };
+    if current.port == 443 {
+        format!("https://{host_fmt}")
+    } else {
+        format!("https://{host_fmt}:{}", current.port)
+    }
+}
+
+/// Resolve and validate a `Location` redirect target relative to `current` (strict SSRF policy).
 pub fn resolve_redirect_url(
     current: &ParsedHttpsUrl,
     location: &str,
+) -> Result<ParsedHttpsUrl, UpdaterError> {
+    resolve_redirect_url_with_policy(current, location, false)
+}
+
+/// Resolve and validate a `Location` redirect target relative to `current` with optional
+/// private-host override.
+pub fn resolve_redirect_url_with_policy(
+    current: &ParsedHttpsUrl,
+    location: &str,
+    allow_private_hosts: bool,
 ) -> Result<ParsedHttpsUrl, UpdaterError> {
     let loc = location.trim();
     if loc.is_empty() {
         return Err(UpdaterError::Download("empty redirect Location header".into()));
     }
     let next = if loc.starts_with('/') && !loc.starts_with("//") {
-        let host_fmt = if current.host.contains(':') {
-            format!("[{}]", current.host)
-        } else {
-            current.host.clone()
-        };
-        let full = if current.port == 443 {
-            format!("https://{host_fmt}{loc}")
-        } else {
-            format!("https://{host_fmt}:{}{loc}", current.port)
-        };
-        parse_https_url(&full)?
+        let origin = format_origin(current);
+        parse_https_url(&format!("{origin}{loc}"))?
     } else if loc.starts_with("//") {
         parse_https_url(&format!("https:{loc}"))?
-    } else {
+    } else if loc.starts_with('?') {
+        let cur_path = current
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/");
+        let origin = format_origin(current);
+        parse_https_url(&format!("{origin}{cur_path}{loc}"))?
+    } else if has_uri_scheme(loc) {
         parse_https_url(loc)?
+    } else {
+        // RFC 9110 directory-relative redirect target (e.g. `v2/setup.exe` or `./setup.exe`).
+        let cur_path = current
+            .path_and_query
+            .split('?')
+            .next()
+            .unwrap_or("/");
+        let base_dir = match cur_path.rfind('/') {
+            Some(idx) => &cur_path[..=idx],
+            None => "/",
+        };
+        let joined = normalize_url_path(&format!("{base_dir}{loc}"));
+        let origin = format_origin(current);
+        parse_https_url(&format!("{origin}{joined}"))?
     };
-    if is_restricted_redirect_host(&next.host) {
+    if !allow_private_hosts && is_restricted_redirect_host(&next.host) {
         return Err(UpdaterError::Download(format!(
             "refusing redirect to restricted/private host '{}'",
             next.host
@@ -268,8 +427,7 @@ pub fn validate_artifact_url(url: &str, allow_local_files: bool) -> Result<(), U
             url,
             &DownloadOptions {
                 allow_local_files: true,
-                allow_unc_paths: false,
-                timeout_ms: 30_000,
+                ..DownloadOptions::default()
             },
         )?
         .is_some()
@@ -315,12 +473,43 @@ pub fn download_verified_file_with_options(
         UpdaterError::InvalidConfig(format!("invalid expected sha256 '{expected_sha256}'"))
     })?;
 
+    let dest_str = dest_path.to_string_lossy();
+    if dest_str.is_empty() {
+        return Err(UpdaterError::InvalidConfig("empty destination path".into()));
+    }
+    if is_windows_device_path(&dest_str) && !is_canonical_extended_drive_path(&dest_str) {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing device destination path '{}'",
+            dest_path.display()
+        )));
+    }
+    if is_unc_path(&dest_str) && !options.allow_unc_paths {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing UNC destination path '{}' (allow_unc_paths is false)",
+            dest_path.display()
+        )));
+    }
     if is_symlink_or_reparse(dest_path) {
         return Err(UpdaterError::InvalidConfig(format!(
             "refusing to overwrite symlink/reparse point '{}'",
             dest_path.display()
         )));
     }
+
+    // Validate URL and SSRF host policy BEFORE touching the filesystem.
+    let local_opt = parse_file_url_or_local(url, options)?;
+    let parsed_https = if local_opt.is_none() {
+        let parsed = parse_https_url(url)?;
+        if !options.allow_private_hosts && is_restricted_redirect_host(&parsed.host) {
+            return Err(UpdaterError::Download(format!(
+                "refusing download from restricted/private host '{}'",
+                parsed.host
+            )));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
 
     let parent = dest_path
         .parent()
@@ -329,15 +518,20 @@ pub fn download_verified_file_with_options(
     fs::create_dir_all(parent)
         .map_err(|e| UpdaterError::Io(format!("create_dir_all '{}': {e}", parent.display())))?;
 
-    let (mut tmp_file, tmp_path) = create_private_temp_file(parent, ".rsis-dl")?;
+    let (mut tmp_file, tmp_path) = create_staged_installer_temp_file(parent, ".rsis-dl")?;
 
     let res = (|| -> Result<(u64, String), UpdaterError> {
-        let local_opt = parse_file_url_or_local(url, options)?;
-        let (actual_size, actual_hex) = if let Some(local_src) = local_opt {
-            copy_and_hash(&local_src, &mut tmp_file, expected_size, options.allow_unc_paths)?
+        let (actual_size, actual_hex) = if let Some(ref local_src) = local_opt {
+            copy_and_hash(local_src, &mut tmp_file, expected_size, options.allow_unc_paths)?
         } else {
-            let parsed = parse_https_url(url)?;
-            download_https_winhttp(&parsed, &mut tmp_file, expected_size, options.timeout_ms)?
+            let parsed = parsed_https.as_ref().expect("parsed HTTPS URL");
+            download_https_winhttp(
+                parsed,
+                &mut tmp_file,
+                expected_size,
+                options.timeout_ms,
+                options.allow_private_hosts,
+            )?
         };
         if actual_size != expected_size {
             return Err(UpdaterError::HashMismatch {
@@ -413,7 +607,10 @@ fn parse_file_url_or_local(
     url: &str,
     options: &DownloadOptions,
 ) -> Result<Option<PathBuf>, UpdaterError> {
-    let is_file_scheme = url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://");
+    let is_file_scheme = url
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"));
     let has_other_scheme = !is_file_scheme && url.contains("://");
 
     if has_other_scheme {
@@ -539,9 +736,12 @@ fn download_https_winhttp(
     out: &mut File,
     max_size: u64,
     timeout_ms: u32,
+    allow_private_hosts: bool,
 ) -> Result<(u64, String), UpdaterError> {
     use std::ffi::c_void;
+    use std::net::ToSocketAddrs;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
     use std::sync::OnceLock;
 
     use windows_sys::Win32::System::LibraryLoader::{
@@ -581,7 +781,12 @@ fn download_https_winhttp(
         unsafe extern "system" fn(HInternet, u32, *const c_void, u32) -> i32;
     type WinHttpSetTimeoutsFn =
         unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> i32;
+    type WinHttpStatusCallbackFn =
+        unsafe extern "system" fn(HInternet, usize, u32, *mut c_void, u32);
+    type WinHttpSetStatusCallbackFn =
+        unsafe extern "system" fn(HInternet, Option<WinHttpStatusCallbackFn>, u32, usize) -> usize;
 
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
@@ -592,6 +797,33 @@ fn download_https_winhttp(
     const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0000_0800;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x0000_2000;
+    const WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER: u32 = 0x0000_0200;
+
+    unsafe extern "system" fn connected_peer_ssrf_callback(
+        _h_internet: HInternet,
+        dw_context: usize,
+        dw_status: u32,
+        status_info: *mut c_void,
+        status_info_len: u32,
+    ) {
+        if dw_status == WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER
+            && dw_context != 0
+            && !status_info.is_null()
+            && status_info_len > 0
+        {
+            let units = (status_info_len as usize).min(128);
+            let slice = unsafe { std::slice::from_raw_parts(status_info as *const u16, units) };
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let ip_s = String::from_utf16_lossy(&slice[..nul_pos]);
+            let trimmed = ip_s.trim().trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                if is_restricted_ip(ip) {
+                    let flag = unsafe { &*(dw_context as *const AtomicBool) };
+                    flag.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+        }
+    }
 
     struct WinHttpApi {
         open: WinHttpOpenFn,
@@ -604,6 +836,7 @@ fn download_https_winhttp(
         close: WinHttpCloseHandleFn,
         set_option: WinHttpSetOptionFn,
         set_timeouts: WinHttpSetTimeoutsFn,
+        set_status_callback: Option<WinHttpSetStatusCallbackFn>,
     }
 
     static WINHTTP_CACHE: OnceLock<Option<WinHttpApi>> = OnceLock::new();
@@ -648,6 +881,9 @@ fn download_https_winhttp(
                     set_timeouts: std::mem::transmute::<FarProc, WinHttpSetTimeoutsFn>(get(
                         b"WinHttpSetTimeouts\0",
                     )?),
+                    set_status_callback: get(b"WinHttpSetStatusCallback\0").map(|p| {
+                        std::mem::transmute::<FarProc, WinHttpSetStatusCallbackFn>(p)
+                    }),
                 })
             }
         })
@@ -658,7 +894,7 @@ fn download_https_winhttp(
     let ua_w = to_w("RSIS-Updater/1.0");
     let verb_w = to_w("GET");
 
-    let session = unsafe {
+    let mut session = unsafe {
         (api.open)(
             ua_w.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -667,6 +903,18 @@ fn download_https_winhttp(
             0,
         )
     };
+    if session.is_null() {
+        // Fallback for Windows 7 where WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (4) is unavailable.
+        session = unsafe {
+            (api.open)(
+                ua_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        };
+    }
     if session.is_null() {
         return Err(UpdaterError::Download("WinHttpOpen failed".into()));
     }
@@ -719,6 +967,25 @@ fn download_https_winhttp(
 
         let mut current = initial.clone();
         for hop in 0..=MAX_REDIRECTS {
+            if !allow_private_hosts {
+                if is_restricted_redirect_host(&current.host) {
+                    return Err(UpdaterError::Download(format!(
+                        "refusing connection to restricted/private host '{}'",
+                        current.host
+                    )));
+                }
+                if let Ok(addrs) = (current.host.as_str(), current.port).to_socket_addrs() {
+                    for addr in addrs {
+                        if is_restricted_ip(addr.ip()) {
+                            return Err(UpdaterError::Download(format!(
+                                "refusing connection: host '{}' resolved to restricted IP '{}'",
+                                current.host,
+                                addr.ip()
+                            )));
+                        }
+                    }
+                }
+            }
             let host_w = to_w(&current.host);
             let path_w = to_w(&current.path_and_query);
             let conn = unsafe { (api.connect)(session, host_w.as_ptr(), current.port, 0) };
@@ -745,11 +1012,36 @@ fn download_https_winhttp(
                     return Err(UpdaterError::Download("WinHttpOpenRequest failed".into()));
                 }
 
+                let peer_blocked = AtomicBool::new(false);
+                if !allow_private_hosts {
+                    if let Some(set_cb) = api.set_status_callback {
+                        unsafe {
+                            let _ = set_cb(
+                                req,
+                                Some(connected_peer_ssrf_callback),
+                                WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER,
+                                0,
+                            );
+                        }
+                    }
+                }
+
                 let req_res = (|| -> Result<Option<(u64, String)>, UpdaterError> {
-                    if unsafe { (api.send)(req, null(), 0, null(), 0, 0, 0) == 0 } {
+                    let ctx = if allow_private_hosts {
+                        0usize
+                    } else {
+                        &peer_blocked as *const AtomicBool as usize
+                    };
+                    if unsafe { (api.send)(req, null(), 0, null(), 0, 0, ctx) == 0 } {
                         return Err(UpdaterError::Download(format!(
                             "HTTPS request failed for 'https://{}:{}'",
                             current.host, current.port
+                        )));
+                    }
+                    if peer_blocked.load(AtomicOrdering::SeqCst) {
+                        return Err(UpdaterError::Download(format!(
+                            "refusing connection: peer IP for '{}' is restricted/private",
+                            current.host
                         )));
                     }
                     if unsafe { (api.recv)(req, null_mut()) == 0 } {
@@ -820,7 +1112,11 @@ fn download_https_winhttp(
                         let loc_str = String::from_utf16_lossy(
                             slice.split(|&c| c == 0).next().unwrap_or(&[]),
                         );
-                        current = resolve_redirect_url(&current, &loc_str)?;
+                        current = resolve_redirect_url_with_policy(
+                            &current,
+                            &loc_str,
+                            allow_private_hosts,
+                        )?;
                         return Ok(None);
                     }
 
@@ -866,6 +1162,13 @@ fn download_https_winhttp(
                     Ok(Some((total, hex_encode_32(&digest))))
                 })();
 
+                if !allow_private_hosts {
+                    if let Some(set_cb) = api.set_status_callback {
+                        unsafe {
+                            let _ = set_cb(req, None, 0, 0);
+                        }
+                    }
+                }
                 unsafe {
                     let _ = (api.close)(req);
                 }
@@ -896,6 +1199,7 @@ fn download_https_winhttp(
     _out: &mut File,
     _max_size: u64,
     _timeout_ms: u32,
+    _allow_private_hosts: bool,
 ) -> Result<(u64, String), UpdaterError> {
     Err(UpdaterError::Download(format!(
         "built-in HTTPS transport is Windows-native (WinHTTP); download 'https://{}:{}{}' with your app's HTTP client and call verify_installer_file",
@@ -964,6 +1268,7 @@ mod tests {
         let allow_local = DownloadOptions {
             allow_local_files: true,
             allow_unc_paths: false,
+            allow_private_hosts: false,
             timeout_ms: 5_000,
         };
         assert!(parse_file_url_or_local("file:///C:/foo.exe", &allow_local).is_ok());

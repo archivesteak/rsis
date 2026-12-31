@@ -525,7 +525,7 @@ impl NsiCompiler {
             TokenId::LogSet | TokenId::LogText => Err(NsiError::InvalidCommand {
                 span: span.clone(),
                 command: format!(
-                    "{} specified, NSIS_CONFIG_LOG not defined",
+                    "{} is not supported in RSIS (install-log builds are disabled; use DetailPrint instead)",
                     line.get_str(0)
                 ),
             }),

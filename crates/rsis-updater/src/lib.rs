@@ -17,6 +17,7 @@
 pub mod authenticode;
 pub mod container;
 pub mod download;
+#[cfg(feature = "ffi")]
 pub mod ffi;
 pub mod fs_secure;
 
@@ -35,6 +36,8 @@ use rsis_core::update::{
     canonical_arch_name, verify_release_with_options, verify_root_chain, ReleaseArtifact,
     ReleaseMetadata, ReleaseVerifyOptions, RootMetadata, SignedEnvelope, UpdateError,
 };
+#[cfg(windows)]
+use rsis_win32_sec::quote_win32_arg;
 use serde::{Deserialize, Serialize};
 
 pub use authenticode::{
@@ -42,7 +45,10 @@ pub use authenticode::{
     verify_authenticode_file_with_options, verify_authenticode_handle_with_options,
     AuthenticodeOptions, AuthenticodeReport,
 };
-pub use container::{inspect_installer_identity, inspect_installer_identity_handle};
+pub use container::{
+    inspect_installer_identity, inspect_installer_identity_handle, inspect_pe_header_handle,
+    pe_machine_to_arch,
+};
 pub use download::{
     download_verified_file, download_verified_file_with_options, hash_file_sha256,
     hash_file_sha256_handle, validate_artifact_url, DownloadOptions,
@@ -125,13 +131,18 @@ impl From<UpdateError> for UpdaterError {
     }
 }
 
-/// Complete inspection report of an RSIS installer executable (Authenticode + `RsisAppIdentity`).
+/// Complete inspection report of an RSIS installer executable (PE machine/arch, Authenticode,
+/// and build-time `RsisAppIdentity`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerInspection {
     pub path: String,
     pub size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub pe_machine: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_arch: Option<String>,
     pub authenticode: AuthenticodeReport,
     pub identity: Option<RsisAppIdentity>,
 }
@@ -160,13 +171,11 @@ impl std::ops::Deref for VerifiedRelease {
     }
 }
 
-/// Proof-carrying descriptor returned ONLY after an installer has passed every verification step.
-///
-/// On Windows, retains the `FILE_SHARE_READ`-locked `File` handle across launch so the executable
-/// cannot be modified, deleted, or swapped between verification and `CreateProcessW`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Serializable, non-launchable summary DTO produced from a [`VerifiedInstaller`] for logging,
+/// telemetry, or JSON display. Cannot be converted back into a launchable [`VerifiedInstaller`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VerifiedInstaller {
+pub struct VerifiedInstallerSummary {
     pub path: PathBuf,
     pub app_id: String,
     pub version: String,
@@ -176,8 +185,101 @@ pub struct VerifiedInstaller {
     pub size: u64,
     pub authenticode: AuthenticodeReport,
     pub manifest_identity: Option<RsisAppIdentity>,
+}
+
+/// Sealed proof-carrying descriptor returned ONLY after an installer has passed every
+/// cryptographic verification step (TUF root/release, SHA-256, Windows Authenticode SPKI,
+/// and `RSISPAK` signed `RsisAppIdentity`).
+///
+/// All fields are private and `Deserialize` is intentionally NOT implemented, preventing callers
+/// from forging or mutating a `VerifiedInstaller` before [`RsisUpdater::launch_verified`].
+/// On Windows, retains the `FILE_SHARE_READ`-locked `File` handle across launch and resolves the
+/// executable path directly from the locked handle via `GetFinalPathNameByHandleW`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedInstaller {
+    path: PathBuf,
+    app_id: String,
+    version: String,
+    metadata_version: u64,
+    arch: String,
+    sha256: String,
+    size: u64,
+    authenticode: AuthenticodeReport,
+    manifest_identity: Option<RsisAppIdentity>,
     #[serde(skip)]
-    pinned_file: Option<Arc<Mutex<File>>>,
+    pinned_file: Arc<Mutex<File>>,
+}
+
+impl VerifiedInstaller {
+    /// Canonical absolute path of the verified installer executable.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Verified reverse-DNS application identifier (`app_id`).
+    #[inline]
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    /// Verified release version string.
+    #[inline]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Verified TUF release `metadata_version`.
+    #[inline]
+    pub fn metadata_version(&self) -> u64 {
+        self.metadata_version
+    }
+
+    /// Verified canonical architecture (`"x64"`, `"x86"`, or `"arm64"`).
+    #[inline]
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// Verified lowercase 64-hex SHA-256 digest of the installer file.
+    #[inline]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Verified exact byte length of the installer file.
+    #[inline]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Verified Windows Authenticode report.
+    #[inline]
+    pub fn authenticode(&self) -> &AuthenticodeReport {
+        &self.authenticode
+    }
+
+    /// Verified build-time signed `RsisAppIdentity` extracted from the container.
+    #[inline]
+    pub fn manifest_identity(&self) -> Option<&RsisAppIdentity> {
+        self.manifest_identity.as_ref()
+    }
+
+    /// Produce a serializable, non-launchable [`VerifiedInstallerSummary`] snapshot.
+    pub fn summary(&self) -> VerifiedInstallerSummary {
+        VerifiedInstallerSummary {
+            path: self.path.clone(),
+            app_id: self.app_id.clone(),
+            version: self.version.clone(),
+            metadata_version: self.metadata_version,
+            arch: self.arch.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+            authenticode: self.authenticode.clone(),
+            manifest_identity: self.manifest_identity.clone(),
+        }
+    }
 }
 
 impl PartialEq for VerifiedInstaller {
@@ -209,6 +311,7 @@ pub fn inspect_installer_file_with_options(
     auth_options: &AuthenticodeOptions,
 ) -> Result<InstallerInspection, UpdaterError> {
     let (mut file, canon) = open_pinned_read_file(path)?;
+    let (pe_machine, _) = inspect_pe_header_handle(&mut file)?;
     let (size, sha256) = hash_file_sha256_handle(&mut file)?;
     let authenticode = verify_authenticode_handle_with_options(&mut file, &canon, auth_options);
     let identity = inspect_installer_identity_handle(&mut file)?;
@@ -216,6 +319,8 @@ pub fn inspect_installer_file_with_options(
         path: canon.display().to_string(),
         size,
         sha256,
+        pe_machine,
+        pe_arch: pe_machine_to_arch(pe_machine).map(ToString::to_string),
         authenticode,
         identity,
     })
@@ -364,27 +469,13 @@ impl RsisUpdater {
         Ok(self.expected_channel.as_str())
     }
 
-    fn check_release_policy_invariants(&self, release: &ReleaseMetadata, now: i64) -> Result<(), UpdaterError> {
-        release.validate()?;
+    fn ensure_not_expired(&self, release: &VerifiedRelease) -> Result<(), UpdaterError> {
+        let now = self.effective_now_unix()?;
         if now >= self.active_root.expires_unix {
             return Err(UpdateError::MetadataExpired {
                 role: "root",
                 expires_unix: self.active_root.expires_unix,
                 now_unix: now,
-            }
-            .into());
-        }
-        if release.app_id != self.active_root.app_id {
-            return Err(UpdaterError::AppIdMismatch {
-                expected: self.active_root.app_id.clone(),
-                actual: release.app_id.clone(),
-            });
-        }
-        let expected_ch = self.validate_expected_channel()?;
-        if release.channel != expected_ch {
-            return Err(UpdateError::ChannelMismatch {
-                expected: expected_ch.to_string(),
-                actual: release.channel.clone(),
             }
             .into());
         }
@@ -396,34 +487,11 @@ impl RsisUpdater {
             }
             .into());
         }
-        if release.metadata_version < self.min_metadata_version {
-            return Err(UpdateError::MetadataRollback {
-                role: "release",
-                min_version: self.min_metadata_version,
-                actual: release.metadata_version,
-            }
-            .into());
-        }
-        let cur = self.current_version.trim();
-        if !cur.is_empty() {
-            if let Some(ref min_from) = release.min_from_version {
-                if !min_from.trim().is_empty()
-                    && compare_versions(cur, min_from) == Ordering::Less
-                {
-                    return Err(UpdateError::InvalidMetadata(format!(
-                        "installed version '{cur}' is older than release minFromVersion '{min_from}'"
-                    ))
-                    .into());
-                }
-            }
-            let effective_allow_downgrade = self.allow_downgrade && release.allow_downgrade;
-            if !effective_allow_downgrade && compare_versions(&release.version, cur) == Ordering::Less
-            {
-                return Err(UpdaterError::DowngradeBlocked {
-                    current: cur.to_string(),
-                    candidate: release.version.clone(),
-                });
-            }
+        if release.app_id != self.active_root.app_id {
+            return Err(UpdaterError::AppIdMismatch {
+                expected: self.active_root.app_id.clone(),
+                actual: release.app_id.clone(),
+            });
         }
         Ok(())
     }
@@ -446,6 +514,16 @@ impl RsisUpdater {
         &self,
         signed_release: &SignedEnvelope<ReleaseMetadata>,
     ) -> Result<VerifiedRelease, UpdaterError> {
+        if self.require_pinned_spki
+            && self
+                .active_root
+                .authorized_authenticode_spki_sha256
+                .is_empty()
+        {
+            return Err(UpdaterError::InvalidConfig(
+                "active root has empty authorizedAuthenticodeSpkiSha256 while pinned SPKI is required".into(),
+            ));
+        }
         let expected_ch = self.validate_expected_channel()?;
         let now = self.effective_now_unix()?;
         let rel = verify_release_with_options(
@@ -472,31 +550,27 @@ impl RsisUpdater {
         Ok(self.verify_signed_release(signed_release)?.into_inner())
     }
 
-    /// Steps 2–6 using a proof-carrying [`VerifiedRelease`] returned by
-    /// [`Self::verify_signed_release`].
+    /// Alias for [`Self::verify_installer_file`] using a proof-carrying [`VerifiedRelease`].
     pub fn verify_installer_for_verified_release(
         &self,
         release: &VerifiedRelease,
         installer_path: &Path,
     ) -> Result<VerifiedInstaller, UpdaterError> {
-        self.verify_installer_file(release.release(), installer_path)
+        self.verify_installer_file(release, installer_path)
     }
 
-    /// Steps 2–6: Verify an already-downloaded installer executable against a previously verified
-    /// [`ReleaseMetadata`] and `self.active_root`.
+    /// Steps 2–6: Verify an already-downloaded installer executable against a proof-carrying
+    /// [`VerifiedRelease`] returned by [`Self::verify_signed_release`] and `self.active_root`.
     ///
-    /// Prefer [`Self::verify_installer_for_verified_release`] with a proof-carrying
-    /// [`VerifiedRelease`] in new Rust callers. This method defensively re-checks expiration,
-    /// channel binding, `metadata_version`, `min_from_version`, and downgrade policy, and runs
-    /// hashing, Authenticode (`WinVerifyTrust` with `h_file`), and `RSISPAK` inspection against a
-    /// single `FILE_SHARE_READ`-locked file handle retained inside [`VerifiedInstaller`].
+    /// Runs hashing, Authenticode (`WinVerifyTrust` with `h_file`), and `RSISPAK` inspection
+    /// against a single `FILE_SHARE_READ`-locked file handle retained inside the sealed
+    /// [`VerifiedInstaller`].
     pub fn verify_installer_file(
         &self,
-        release: &ReleaseMetadata,
+        release: &VerifiedRelease,
         installer_path: &Path,
     ) -> Result<VerifiedInstaller, UpdaterError> {
-        let now = self.effective_now_unix()?;
-        self.check_release_policy_invariants(release, now)?;
+        self.ensure_not_expired(release)?;
 
         let artifact: &ReleaseArtifact = release.find_artifact(&self.arch)?;
         let canon_arch = canonical_arch_name(&artifact.arch).ok_or_else(|| {
@@ -615,20 +689,19 @@ impl RsisUpdater {
             size: actual_size,
             authenticode: auth,
             manifest_identity,
-            pinned_file: Some(Arc::new(Mutex::new(file))),
+            pinned_file: Arc::new(Mutex::new(file)),
         })
     }
 
-    /// Download the matching architecture artifact into a unique private staging file inside
-    /// `dest_dir` and execute the full verification pipeline. Deletes only the staging file
-    /// automatically if any check fails.
+    /// Download the matching architecture artifact for a proof-carrying [`VerifiedRelease`] into
+    /// a unique private staging file inside `dest_dir` and execute the full verification pipeline.
+    /// Deletes only the staging file automatically if any check fails.
     pub fn download_and_verify(
         &self,
-        release: &ReleaseMetadata,
+        release: &VerifiedRelease,
         dest_dir: &Path,
     ) -> Result<VerifiedInstaller, UpdaterError> {
-        let now = self.effective_now_unix()?;
-        self.check_release_policy_invariants(release, now)?;
+        self.ensure_not_expired(release)?;
 
         let artifact = release.find_artifact(&self.arch)?;
         let canon_arch = canonical_arch_name(&artifact.arch).ok_or_else(|| {
@@ -657,6 +730,7 @@ impl RsisUpdater {
         let dl_opts = DownloadOptions {
             allow_local_files: self.allow_local_urls,
             allow_unc_paths: false,
+            allow_private_hosts: false,
             timeout_ms: 30_000,
         };
         download_verified_file_with_options(
@@ -675,8 +749,10 @@ impl RsisUpdater {
         }
     }
 
-    /// Step 7: Re-verify the installer's SHA-256 on the pinned handle immediately before spawning
-    /// the canonical absolute path while keeping the handle locked across `CreateProcessW`.
+    /// Step 7: Re-verify the installer's PE header, `.exe` extension, and SHA-256 on the pinned
+    /// handle immediately before spawning the handle's canonical absolute path while keeping the
+    /// handle locked across `CreateProcessW` (falling back to `ShellExecuteExW("runas")` on
+    /// Windows `ERROR_ELEVATION_REQUIRED`).
     pub fn launch_verified(
         &self,
         verified: &VerifiedInstaller,
@@ -684,59 +760,208 @@ impl RsisUpdater {
         extra_args: &[&str],
         wait: bool,
     ) -> Result<u32, UpdaterError> {
-        let (_local_guard, launch_path): (Option<File>, PathBuf) =
-            if let Some(ref shared) = verified.pinned_file {
-                let mut f = shared
-                    .lock()
-                    .map_err(|_| UpdaterError::LaunchFailed("pinned file mutex poisoned".into()))?;
-                let (actual_size, actual_hash) = hash_file_sha256_handle(&mut f)?;
-                if actual_size != verified.size
-                    || !constant_time_eq_ascii(&verified.sha256, &actual_hash)
-                {
-                    return Err(UpdaterError::HashMismatch {
-                        expected: verified.sha256.clone(),
-                        actual: actual_hash,
-                    });
-                }
-                if !verified.path.is_absolute() {
-                    return Err(UpdaterError::InvalidConfig(
-                        "verified installer path must be absolute".into(),
-                    ));
-                }
-                (None, verified.path.clone())
-            } else {
-                let (mut f, canon) = open_pinned_read_file(&verified.path)?;
-                let (actual_size, actual_hash) = hash_file_sha256_handle(&mut f)?;
-                if actual_size != verified.size
-                    || !constant_time_eq_ascii(&verified.sha256, &actual_hash)
-                {
-                    return Err(UpdaterError::HashMismatch {
-                        expected: verified.sha256.clone(),
-                        actual: actual_hash,
-                    });
-                }
-                (Some(f), canon)
-            };
+        let mut f = verified
+            .pinned_file
+            .lock()
+            .map_err(|_| UpdaterError::LaunchFailed("pinned file mutex poisoned".into()))?;
+        let _ = inspect_pe_header_handle(&mut f)?;
+        let (actual_size, actual_hash) = hash_file_sha256_handle(&mut f)?;
+        if actual_size != verified.size || !constant_time_eq_ascii(&verified.sha256, &actual_hash) {
+            return Err(UpdaterError::HashMismatch {
+                expected: verified.sha256.clone(),
+                actual: actual_hash,
+            });
+        }
 
-        let mut cmd = Command::new(&launch_path);
+        // Derive the launch path directly from the pinned handle on Windows so the spawned binary
+        // is provably the locked handle (zero path/handle divergence).
+        #[cfg(windows)]
+        let launch_path = crate::fs_secure::final_path_from_handle(&f)?;
+        #[cfg(not(windows))]
+        let launch_path = {
+            if !verified.path.is_absolute() {
+                return Err(UpdaterError::InvalidConfig(
+                    "verified installer path must be absolute".into(),
+                ));
+            }
+            verified.path.clone()
+        };
+
+        let mut args: Vec<&str> = Vec::with_capacity(extra_args.len() + usize::from(silent));
         if silent {
-            cmd.arg("/S");
+            args.push("/S");
         }
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
+        args.extend_from_slice(extra_args);
+        launch_verified_exe_path(&launch_path, &args, wait)
+    }
+}
 
-        if wait {
-            let status = cmd
-                .status()
-                .map_err(|e| UpdaterError::LaunchFailed(e.to_string()))?;
-            Ok(status.code().unwrap_or(1) as u32)
-        } else {
-            cmd.spawn()
-                .map_err(|e| UpdaterError::LaunchFailed(e.to_string()))?;
-            Ok(0)
+pub(crate) fn launch_verified_exe_path(
+    launch_path: &Path,
+    args: &[&str],
+    wait: bool,
+) -> Result<u32, UpdaterError> {
+    let is_exe = launch_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing to launch non-.exe verified installer '{}'",
+            launch_path.display()
+        )));
+    }
+
+    let mut cmd = Command::new(launch_path);
+    for arg in args {
+        cmd.arg(arg);
+    }
+
+    if wait {
+        match cmd.status() {
+            Ok(status) => Ok(status.code().unwrap_or(1) as u32),
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(740) => {
+                launch_elevated_shellexec(launch_path, args, true)
+            }
+            Err(e) => Err(UpdaterError::LaunchFailed(e.to_string())),
+        }
+    } else {
+        match cmd.spawn() {
+            Ok(_) => Ok(0),
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(740) => {
+                launch_elevated_shellexec(launch_path, args, false)
+            }
+            Err(e) => Err(UpdaterError::LaunchFailed(e.to_string())),
         }
     }
+}
+
+#[cfg(windows)]
+fn launch_elevated_shellexec(
+    launch_path: &Path,
+    args: &[&str],
+    wait: bool,
+) -> Result<u32, UpdaterError> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    };
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: HWND,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: HINSTANCE,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_monitor: HANDLE,
+        h_process: HANDLE,
+    }
+
+    type FarProc = unsafe extern "system" fn() -> isize;
+    type ShellExecuteExWFn = unsafe extern "system" fn(*mut ShellExecuteInfoW) -> i32;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let dll_w: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+    let hmod =
+        unsafe { LoadLibraryExW(dll_w.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if hmod.is_null() {
+        return Err(UpdaterError::LaunchFailed(
+            "failed to load shell32.dll for UAC elevation".into(),
+        ));
+    }
+    let proc = unsafe { GetProcAddress(hmod, b"ShellExecuteExW\0".as_ptr()) }.ok_or_else(|| {
+        UpdaterError::LaunchFailed("ShellExecuteExW not found in shell32.dll".into())
+    })?;
+    let shell_exec: ShellExecuteExWFn =
+        unsafe { std::mem::transmute::<FarProc, ShellExecuteExWFn>(proc) };
+
+    let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file_w: Vec<u16> = launch_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_str: String = args
+        .iter()
+        .map(|a| quote_win32_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_w: Vec<u16> = params_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_w: Option<Vec<u16>> = launch_path.parent().map(|p| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+
+    let mut sei = ShellExecuteInfoW {
+        cb_size: size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: null_mut(),
+        lp_verb: verb_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: if params_str.is_empty() {
+            null()
+        } else {
+            params_w.as_ptr()
+        },
+        lp_directory: dir_w.as_ref().map_or(null(), |d| d.as_ptr()),
+        n_show: SW_SHOWNORMAL,
+        h_inst_app: null_mut(),
+        lp_id_list: null_mut(),
+        lp_class: null(),
+        hkey_class: null_mut(),
+        dw_hot_key: 0,
+        h_monitor: null_mut(),
+        h_process: null_mut(),
+    };
+
+    if unsafe { shell_exec(&mut sei) } == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(UpdaterError::LaunchFailed(format!(
+            "ShellExecuteExW(runas) failed: {err}"
+        )));
+    }
+
+    let mut exit_code = 0u32;
+    if !sei.h_process.is_null() {
+        if wait {
+            unsafe {
+                WaitForSingleObject(sei.h_process, INFINITE);
+                GetExitCodeProcess(sei.h_process, &mut exit_code);
+            }
+        }
+        unsafe {
+            CloseHandle(sei.h_process);
+        }
+    }
+    Ok(exit_code)
 }
 
 fn spki_list_contains(list: &[String], actual_spki: &str) -> bool {

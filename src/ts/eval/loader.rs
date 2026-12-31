@@ -187,8 +187,8 @@ impl<'a> EvalEngine<'a, '_> {
                 default: Some(eval_val.clone()),
                 named: IndexMap::new(),
             };
-            if let EvalValue::Object(ref map) = eval_val {
-                for (k, v) in map {
+            if let EvalValue::Object(ref obj) = eval_val {
+                for (k, v) in &obj.borrow().entries {
                     exports.named.insert(k.clone(), v.clone());
                 }
             }
@@ -253,8 +253,9 @@ pub(super) fn read_file_limited(
     })
 }
 
-/// Reject pathologically nested `(`, `[`, or `{` runs before invoking `oxc_parser` so
-/// untrusted input cannot trigger a native stack overflow inside the parser on small stacks.
+/// Reject pathologically nested `(`, `[`, or `{` runs (including inside template-literal `${...}`
+/// interpolations) before invoking `oxc_parser`, while tracking string, comment, and regex literals
+/// accurately so untrusted input cannot bypass the guard or trigger a native parser stack overflow.
 fn check_source_nesting_depth(
     file_display: &str,
     source: &str,
@@ -264,8 +265,11 @@ fn check_source_nesting_depth(
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
+    let mut in_template = false;
+    let mut template_brace_depths: Vec<usize> = Vec::new();
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut prev_allows_regex = true;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -292,6 +296,35 @@ fn check_source_nesting_depth(
             }
             if b == q {
                 quote = None;
+                prev_allows_regex = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_template {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+                prev_allows_regex = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(TsError::parse(
+                        TsSpan::from_offset(file_display, source, i as u32),
+                        format!("source nesting depth exceeded maximum ({max_depth})"),
+                    ));
+                }
+                template_brace_depths.push(depth);
+                in_template = false;
+                prev_allows_regex = true;
+                i += 2;
+                continue;
             }
             i += 1;
             continue;
@@ -306,8 +339,84 @@ fn check_source_nesting_depth(
             i += 2;
             continue;
         }
+        if b == b'/' && prev_allows_regex {
+            // Skip JS regex literal `/pattern/flags` (honoring escapes and `[...]` char classes).
+            let mut j = i + 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while j < bytes.len() {
+                let rb = bytes[j];
+                if rb == b'\n' || rb == b'\r' {
+                    break;
+                }
+                if rb == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if rb == b'[' {
+                    in_class = true;
+                } else if rb == b']' && in_class {
+                    in_class = false;
+                } else if rb == b'/' && !in_class {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                i = j;
+                prev_allows_regex = false;
+                continue;
+            }
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            prev_allows_regex = matches!(
+                ident,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "else"
+                    | "do"
+                    | "yield"
+                    | "await"
+            );
+            continue;
+        }
+        if b.is_ascii_digit() {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            prev_allows_regex = false;
+            continue;
+        }
         match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'\'' | b'"' => quote = Some(b),
+            b'`' => in_template = true,
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 if depth > max_depth {
@@ -316,11 +425,29 @@ fn check_source_nesting_depth(
                         format!("source nesting depth exceeded maximum ({max_depth})"),
                     ));
                 }
+                prev_allows_regex = true;
             }
-            b')' | b']' | b'}' => {
+            b'}' => {
+                if template_brace_depths.last() == Some(&depth) {
+                    template_brace_depths.pop();
+                    depth = depth.saturating_sub(1);
+                    in_template = true;
+                } else {
+                    depth = depth.saturating_sub(1);
+                    prev_allows_regex = true;
+                }
+            }
+            b')' | b']' => {
                 depth = depth.saturating_sub(1);
+                prev_allows_regex = false;
             }
-            _ => {}
+            b',' | b';' | b':' | b'?' | b'=' | b'!' | b'&' | b'|' | b'^' | b'~' | b'+'
+            | b'-' | b'*' | b'%' | b'<' | b'>' | b'/' => {
+                prev_allows_regex = true;
+            }
+            _ => {
+                prev_allows_regex = false;
+            }
         }
         i += 1;
     }

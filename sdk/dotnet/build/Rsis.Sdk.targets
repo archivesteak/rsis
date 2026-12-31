@@ -47,9 +47,31 @@
             for (int i = 0; i < raw.Length; i++)
             {
                 char c = raw[i];
-                if (c == '\\' && i + 1 < raw.Length && (raw[i + 1] == '"' || raw[i + 1] == '\\'))
+                if (c == '\\')
                 {
-                    current.Append(raw[++i]);
+                    int bs = 0;
+                    while (i + bs < raw.Length && raw[i + bs] == '\\')
+                    {
+                        bs++;
+                    }
+                    if (i + bs < raw.Length && raw[i + bs] == '"')
+                    {
+                        current.Append('\\', bs / 2);
+                        if ((bs % 2) == 1)
+                        {
+                            current.Append('"');
+                        }
+                        else
+                        {
+                            inQuotes = !inQuotes;
+                        }
+                        i += bs;
+                    }
+                    else
+                    {
+                        current.Append('\\', bs);
+                        i += bs - 1;
+                    }
                     hasToken = true;
                 }
                 else if (c == '"')
@@ -152,19 +174,34 @@
             }
         }
 
-        var argBuilder = new StringBuilder();
-        for (int i = 0; i < args.Count; i++)
-        {
-            if (i > 0) argBuilder.Append(' ');
-            argBuilder.Append(QuoteArg(args[i]));
-        }
-
         var psi = new ProcessStartInfo
         {
             FileName = "dotnet",
-            Arguments = argBuilder.ToString(),
-            UseShellExecute = false
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
         };
+
+        var argListProp = typeof(ProcessStartInfo).GetProperty("ArgumentList");
+        var argListObj = argListProp != null ? argListProp.GetValue(psi, null) as System.Collections.Generic.ICollection<string> : null;
+        if (argListObj != null)
+        {
+            foreach (var arg in args)
+            {
+                argListObj.Add(arg);
+            }
+        }
+        else
+        {
+            var argBuilder = new StringBuilder();
+            for (int i = 0; i < args.Count; i++)
+            {
+                if (i > 0) argBuilder.Append(' ');
+                argBuilder.Append(QuoteArg(args[i]));
+            }
+            psi.Arguments = argBuilder.ToString();
+        }
 
         if (!string.IsNullOrEmpty(RsisBin)) psi.EnvironmentVariables["RSIS_BIN"] = RsisBin;
         if (!string.IsNullOrEmpty(RsisStubDir)) psi.EnvironmentVariables["RSIS_STUBS_DIR"] = RsisStubDir;
@@ -175,18 +212,64 @@
             psi.EnvironmentVariables["RSIS_REPRODUCIBLE"] = "true";
         }
 
-        using (var proc = Process.Start(psi))
+        var stderrLines = new List<string>();
+        var stderrLock = new object();
+
+        using (var proc = new Process { StartInfo = psi })
         {
-            if (proc == null)
+            proc.OutputDataReceived += (_, e) =>
+            {
+                if (e.Data != null)
+                {
+                    Log.LogMessage(MessageImportance.Normal, e.Data);
+                }
+            };
+            proc.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data != null)
+                {
+                    lock (stderrLock)
+                    {
+                        stderrLines.Add(e.Data);
+                    }
+                }
+            };
+
+            if (!proc.Start())
             {
                 Log.LogError("Failed to start 'dotnet' to build RSIS installer.");
                 return false;
             }
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
             proc.WaitForExit();
             if (proc.ExitCode != 0)
             {
+                lock (stderrLock)
+                {
+                    foreach (var line in stderrLines)
+                    {
+                        if (!string.IsNullOrWhiteSpace(line))
+                        {
+                            Log.LogError(line);
+                        }
+                    }
+                }
                 Log.LogError("RSIS installer build exited with code {0}.", proc.ExitCode);
                 return false;
+            }
+            else
+            {
+                lock (stderrLock)
+                {
+                    foreach (var line in stderrLines)
+                    {
+                        if (!string.IsNullOrWhiteSpace(line))
+                        {
+                            Log.LogMessage(MessageImportance.High, line);
+                        }
+                    }
+                }
             }
         }
       ]]></Code>

@@ -276,13 +276,15 @@ fn parse_sltg_tlb_header(data: &[u8]) -> Option<(u32, u32)> {
 
 #[inline]
 fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
-    let slice = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let slice = data.get(off..end)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 #[inline]
 fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
-    let slice = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let slice = data.get(off..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 

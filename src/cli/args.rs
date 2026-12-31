@@ -17,9 +17,19 @@ use crate::spec::{CompressionCodecSpec, TargetArchSpec};
     about = "Safe Rust Windows installer compiler, VM toolchain, and RSISPAK v1 binary inspector",
     long_about = "Safe Rust Windows installer compiler, VM toolchain, and RSISPAK v1 binary inspector.\n\n\
                   Supports declarative TOML specs (.toml), zero-Node TypeScript/JavaScript (.ts/.mts/.js/.mjs),\n\
-                  CMake/CPack External 1.0 integration, Pure Rust builders, and legacy NSIS scripts (.nsi)."
+                  CMake/CPack External 1.0 integration, Pure Rust builders, multi-language SDKs (rsis sdk),\n\
+                  TUF-signed update metadata (rsis update), and legacy NSIS scripts (.nsi).\n\n\
+                  Exit codes: 0 = success, 1 = build/validation/verification/diff failure, 2 = CLI usage error."
 )]
 pub struct Cli {
+    /// Suppress non-essential human-readable progress output (does not affect `--json` stdout).
+    #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    /// Emit additional diagnostic details where supported.
+    #[arg(short = 'v', long, global = true, conflicts_with = "quiet")]
+    pub verbose: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -45,7 +55,7 @@ pub enum Commands {
     /// Build lean `stub` PE variants (`zstd`, `lzma`, optional `all-codecs`) for requested Windows architectures.
     BuildStubs(BuildStubsArgs),
 
-    /// Scaffold a new RSIS installer project (`ts`, `toml`, `nsi`, `rust`, or `cmake`).
+    /// Scaffold a new RSIS installer project (`toml`, `ts`, `rust`, `nsi`, `cmake`, `csharp`, `go`, `python`, `kotlin`, or `gradle`).
     Init(InitArgs),
 
     /// Emit standalone `"noLib": true` TypeScript definitions (`rsis.d.ts`) to stdout or `--out`.
@@ -57,7 +67,7 @@ pub enum Commands {
     /// Machine-to-machine multi-language SDK protocol (`rsis-sdk/v1`: `build`, `validate`, `dump-ir`, `doctor`, `schema`).
     Sdk(SdkArgs),
 
-    /// Manage TUF-style signed update metadata (`keygen`, `init-root`, `sign-release`, `verify`).
+    /// Manage TUF-style signed update metadata (`keygen`, `init-root`, `rotate-root`, `sign-release`, `verify`).
     Update(UpdateArgs),
 }
 
@@ -99,6 +109,17 @@ pub enum ArchArg {
     /// 64-bit ARM64 / AArch64 (`aarch64`).
     #[value(alias = "aarch64")]
     Arm64,
+}
+
+impl ArchArg {
+    /// Canonical lowercase architecture string (`"x86"`, `"x64"`, `"arm64"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X64 => "x64",
+            Self::Arm64 => "arm64",
+        }
+    }
 }
 
 impl From<ArchArg> for TargetArch {
@@ -166,17 +187,51 @@ pub enum InitTemplateArg {
     Rust,
     /// CMake integration starter (`CMakeLists.txt` + `installer.toml` + `rsis.schema.json`).
     Cmake,
-    /// C# / .NET SDK starter (`Installer.cs` + `Installer.csproj`).
+    /// C# / .NET SDK starter (`Program.cs` + `Installer.csproj`).
     #[value(alias = "dotnet")]
     Csharp,
     /// Go SDK starter (`main.go` + `go.mod`).
     Go,
     /// Python SDK starter (`build_installer.py`).
     Python,
-    /// Raw Kotlin SDK starter (`build-installer.main.kts` / `Installer.kt`).
+    /// Kotlin SDK starter (`Installer.kt`).
     Kotlin,
     /// Gradle Kotlin DSL plugin starter (`build.gradle.kts` + `settings.gradle.kts`).
     Gradle,
+}
+
+impl InitTemplateArg {
+    /// Canonical CLI flag value (`"toml"`, `"ts"`, `"csharp"`, etc.).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ts => "ts",
+            Self::Toml => "toml",
+            Self::Nsi => "nsi",
+            Self::Rust => "rust",
+            Self::Cmake => "cmake",
+            Self::Csharp => "csharp",
+            Self::Go => "go",
+            Self::Python => "python",
+            Self::Kotlin => "kotlin",
+            Self::Gradle => "gradle",
+        }
+    }
+
+    /// Human-readable template name for terminal messages (never Rust `Debug`).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Ts => "TypeScript",
+            Self::Toml => "TOML",
+            Self::Nsi => "NSIS (.nsi)",
+            Self::Rust => "Rust",
+            Self::Cmake => "CMake",
+            Self::Csharp => "C#",
+            Self::Go => "Go",
+            Self::Python => "Python",
+            Self::Kotlin => "Kotlin",
+            Self::Gradle => "Gradle",
+        }
+    }
 }
 
 /// Arguments for `rsis build`.
@@ -276,6 +331,10 @@ pub struct BuildArgs {
     /// Print a concise size and compression breakdown after compilation.
     #[arg(long)]
     pub stats: bool,
+
+    /// Allow TypeScript/JS configs to read host environment variables via `process.env` (default: off; `-D` defines remain available via `RSIS_DEFINES`).
+    #[arg(long = "allow-host-env")]
+    pub allow_host_env: bool,
 }
 
 /// Arguments for `rsis cpack`.
@@ -407,6 +466,10 @@ pub struct DumpIrArgs {
     /// Treat frontend warnings as fatal errors (also accepts `-W` / `-Werror`).
     #[arg(short = 'W', long = "warnings-as-errors", alias = "Werror")]
     pub warnings_as_errors: bool,
+
+    /// Allow TypeScript/JS configs to read host environment variables via `process.env` (default: off).
+    #[arg(long = "allow-host-env")]
+    pub allow_host_env: bool,
 }
 
 /// Arguments for `rsis inspect`.
@@ -448,13 +511,17 @@ pub struct DiffArgs {
     /// Continue diffing even if `body_sha256` verification fails.
     #[arg(long = "ignore-integrity", alias = "ignore-crc")]
     pub ignore_integrity: bool,
+
+    /// Exit with status code 1 when structural differences are detected (default behavior; explicit CI flag).
+    #[arg(long = "fail-on-diff", alias = "exit-code")]
+    pub fail_on_diff: bool,
 }
 
 /// Arguments for `rsis build-stubs`.
 #[derive(Debug, Args)]
 pub struct BuildStubsArgs {
     /// Destination directory where compiled stubs are copied (defaults to `<workspace>/target/stubs`).
-    #[arg(long = "out-dir", value_name = "DIR")]
+    #[arg(short = 'o', long = "out-dir", value_name = "DIR")]
     pub out_dir: Option<PathBuf>,
 
     /// Comma-separated Windows architectures to build (`x64`, `x86`, `arm64`; default `x64,x86`).
@@ -477,7 +544,11 @@ pub struct BuildStubsArgs {
 /// Arguments for `rsis init`.
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Project template (`ts`, `toml`, `nsi`, `rust`, or `cmake`).
+    /// Optional target output directory (positional shorthand for `--dir`; defaults to current working directory).
+    #[arg(value_name = "DIR", conflicts_with = "dir")]
+    pub dir_pos: Option<PathBuf>,
+
+    /// Project template (`toml`, `ts`, `rust`, `nsi`, `cmake`, `csharp`, `go`, `python`, `kotlin`, or `gradle`).
     #[arg(short = 't', long = "template", value_enum, default_value_t = InitTemplateArg::Toml)]
     pub template: InitTemplateArg,
 
@@ -492,6 +563,13 @@ pub struct InitArgs {
     /// Overwrite existing files if they already exist.
     #[arg(short = 'f', long = "force")]
     pub force: bool,
+}
+
+impl InitArgs {
+    /// Resolve the explicit target directory from either positional `[DIR]` or `--dir`.
+    pub fn resolved_dir(&self) -> Option<&std::path::Path> {
+        self.dir.as_deref().or(self.dir_pos.as_deref())
+    }
 }
 
 /// Arguments for `rsis types`.
@@ -539,6 +617,10 @@ pub enum SdkCommand {
 /// Arguments for `rsis sdk build`.
 #[derive(Debug, Args)]
 pub struct SdkBuildArgs {
+    /// Optional positional path to the `rsis-sdk/v1` JSON request file (shorthand for `--request`).
+    #[arg(value_name = "REQUEST.JSON", conflicts_with = "request")]
+    pub request_pos: Option<PathBuf>,
+
     /// Path to the `rsis-sdk/v1` JSON request file (defaults to stdin when omitted).
     #[arg(long = "request", value_name = "PATH")]
     pub request: Option<PathBuf>,
@@ -567,6 +649,26 @@ pub struct SdkBuildArgs {
     #[arg(long, value_enum)]
     pub arch: Option<ArchArg>,
 
+    /// Override compression codec (`zstd`, `lzma`, or `none`).
+    #[arg(long = "compressor", alias = "compression", value_enum)]
+    pub compressor: Option<CompressorArg>,
+
+    /// Enable solid stream compression (overrides request options and spec).
+    #[arg(long, conflicts_with = "no_solid")]
+    pub solid: bool,
+
+    /// Disable solid stream compression (overrides request options and spec).
+    #[arg(long = "no-solid", conflicts_with = "solid")]
+    pub no_solid: bool,
+
+    /// Override compression level (`1..=22` for zstd, `0..=9` for lzma).
+    #[arg(long, value_name = "LEVEL")]
+    pub level: Option<u32>,
+
+    /// Override LZMA dictionary size in MiB (`1..=256`).
+    #[arg(long = "dict-size", alias = "dict-size-mb", value_name = "MB")]
+    pub dict_size: Option<u32>,
+
     /// Produce deterministic, reproducible installer output (`SOURCE_DATE_EPOCH`, or `0` if unset).
     #[arg(long)]
     pub reproducible: bool,
@@ -576,9 +678,19 @@ pub struct SdkBuildArgs {
     pub warnings_as_errors: bool,
 }
 
+impl SdkBuildArgs {
+    pub fn resolved_request(&self) -> Option<&std::path::Path> {
+        self.request.as_deref().or(self.request_pos.as_deref())
+    }
+}
+
 /// Arguments for `rsis sdk validate`.
 #[derive(Debug, Args)]
 pub struct SdkValidateArgs {
+    /// Optional positional path to the `rsis-sdk/v1` JSON request file (shorthand for `--request`).
+    #[arg(value_name = "REQUEST.JSON", conflicts_with = "request")]
+    pub request_pos: Option<PathBuf>,
+
     /// Path to the `rsis-sdk/v1` JSON request file (defaults to stdin when omitted).
     #[arg(long = "request", value_name = "PATH")]
     pub request: Option<PathBuf>,
@@ -592,9 +704,19 @@ pub struct SdkValidateArgs {
     pub base_dir: Option<PathBuf>,
 }
 
+impl SdkValidateArgs {
+    pub fn resolved_request(&self) -> Option<&std::path::Path> {
+        self.request.as_deref().or(self.request_pos.as_deref())
+    }
+}
+
 /// Arguments for `rsis sdk dump-ir`.
 #[derive(Debug, Args)]
 pub struct SdkDumpIrArgs {
+    /// Optional positional path to the `rsis-sdk/v1` JSON request file (shorthand for `--request`).
+    #[arg(value_name = "REQUEST.JSON", conflicts_with = "request")]
+    pub request_pos: Option<PathBuf>,
+
     /// Path to the `rsis-sdk/v1` JSON request file (defaults to stdin when omitted).
     #[arg(long = "request", value_name = "PATH")]
     pub request: Option<PathBuf>,
@@ -614,6 +736,12 @@ pub struct SdkDumpIrArgs {
     /// Output file path (writes to stdout when omitted).
     #[arg(short = 'o', long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
+}
+
+impl SdkDumpIrArgs {
+    pub fn resolved_request(&self) -> Option<&std::path::Path> {
+        self.request.as_deref().or(self.request_pos.as_deref())
+    }
 }
 
 /// Arguments for `rsis sdk doctor`.
@@ -639,6 +767,9 @@ pub enum UpdateCommand {
 
     /// Create (and optionally sign for rotation) a TUF `RootMetadata` trust root (`root.json`).
     InitRoot(UpdateInitRootArgs),
+
+    /// Rotate an existing TUF root (`version = prev.version + 1`), preserving `app_id` and verifying the full TUF root chain before writing.
+    RotateRoot(UpdateRotateRootArgs),
 
     /// Hash built installer artifact(s), validate their `RsisAppIdentity`, and sign `release.json`.
     SignRelease(UpdateSignReleaseArgs),
@@ -711,6 +842,50 @@ pub struct UpdateInitRootArgs {
     pub sign_keys: Vec<PathBuf>,
 
     /// Output file path (prints JSON to stdout when omitted).
+    #[arg(short = 'o', long = "out", value_name = "PATH")]
+    pub out: Option<PathBuf>,
+}
+
+/// Arguments for `rsis update rotate-root`.
+#[derive(Debug, Args)]
+pub struct UpdateRotateRootArgs {
+    /// Path to the previous active root (`RootMetadata` or `SignedEnvelope<RootMetadata>`).
+    #[arg(long = "prev-root", value_name = "PATH")]
+    pub prev_root: PathBuf,
+
+    /// New root signing threshold (defaults to previous root's threshold when omitted).
+    #[arg(long = "root-threshold")]
+    pub root_threshold: Option<u32>,
+
+    /// Replacement authorized Ed25519 root public key(s) (inherits previous root keys when omitted).
+    #[arg(long = "root-key", action = clap::ArgAction::Append)]
+    pub root_keys: Vec<String>,
+
+    /// New release signing threshold (defaults to previous root's threshold when omitted).
+    #[arg(long = "release-threshold")]
+    pub release_threshold: Option<u32>,
+
+    /// Replacement authorized Ed25519 release public key(s) (inherits previous release keys when omitted).
+    #[arg(long = "release-key", action = clap::ArgAction::Append)]
+    pub release_keys: Vec<String>,
+
+    /// Replacement authorized Authenticode publisher SPKI SHA-256 pin(s) (inherits previous pins when omitted).
+    #[arg(long = "spki", action = clap::ArgAction::Append)]
+    pub spki: Vec<String>,
+
+    /// Permit producing a rotated root with empty SPKI pins (dev/testing only).
+    #[arg(long = "allow-unpinned-spki")]
+    pub allow_unpinned_spki: bool,
+
+    /// Validity period in days from now (default `1825` = 5 years).
+    #[arg(long = "expires-days", default_value_t = 1825)]
+    pub expires_days: i64,
+
+    /// Signing keypair JSON file(s) — must satisfy BOTH previous AND new root thresholds.
+    #[arg(long = "sign-key", required = true, action = clap::ArgAction::Append)]
+    pub sign_keys: Vec<PathBuf>,
+
+    /// Output file path (prints signed JSON envelope to stdout when omitted).
     #[arg(short = 'o', long = "out", value_name = "PATH")]
     pub out: Option<PathBuf>,
 }
@@ -798,13 +973,17 @@ pub struct UpdateVerifyArgs {
     #[arg(long = "current-version", default_value = "")]
     pub current_version: String,
 
+    /// Explicitly allow omitting `--current-version` (skips installed-version rollback protection).
+    #[arg(long = "allow-empty-current-version")]
+    pub allow_empty_current_version: bool,
+
     /// Expected release channel (default `"stable"`).
     #[arg(long, default_value = "stable")]
     pub channel: String,
 
-    /// Target architecture (`x64`, `x86`, `arm64`; default `x64`).
-    #[arg(long, default_value = "x64")]
-    pub arch: String,
+    /// Target architecture (`x86`, `x64`, `arm64`; default `x64`).
+    #[arg(long, value_enum, default_value_t = ArchArg::X64)]
+    pub arch: ArchArg,
 
     /// Last-seen minimum release metadata version (default `1`).
     #[arg(long = "min-metadata-version", default_value_t = 1)]

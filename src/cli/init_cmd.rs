@@ -124,10 +124,11 @@ pub fn plan_init_files(template: InitTemplateArg, app_name: &str) -> Result<Vec<
     Ok(files)
 }
 
-/// Execute `rsis init --template <ts|toml|nsi|rust|cmake>`.
+/// Execute `rsis init [DIR] [--template <...>]`.
 pub fn run_init(args: InitArgs) -> Result<()> {
     let dir = args
-        .dir
+        .resolved_dir()
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let planned = plan_init_files(args.template, &args.name)?;
 
@@ -166,7 +167,11 @@ pub fn run_init(args: InitArgs) -> Result<()> {
         written.push(target);
     }
 
-    println!("Initialized RSIS {:?} project in {}:", args.template, dir.display());
+    println!(
+        "Initialized RSIS {} project in {}:",
+        args.template.display_name(),
+        dir.display()
+    );
     for path in written {
         println!("  created {}", path.display());
     }
@@ -257,18 +262,197 @@ fn nsi_escape(s: &str) -> String {
         .replace('\n', "$\\n")
 }
 
+/// Sanitize an application name for use as a single Windows directory / shortcut filename
+/// segment (removing illegal path/template characters and guarding reserved device names).
+fn sanitize_install_folder(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '$' | '`' | ';'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "MyApp".to_string();
+    }
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = base.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("{trimmed}_")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Escape a string for a regular C# double-quoted string literal (`"..."`).
+fn csharp_string_escape(s: &str) -> String {
+    toml_escape(s)
+}
+
+/// Convert a slug into a valid C# `<RootNamespace>` identifier (no hyphens, no leading digit).
+fn csharp_namespace_ident(slug: &str) -> String {
+    let mut ident = String::with_capacity(slug.len());
+    let mut cap_next = true;
+    for ch in slug.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if cap_next {
+                ident.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                ident.push(ch);
+            }
+        } else {
+            cap_next = true;
+        }
+    }
+    if ident.is_empty() {
+        return "MyApp".to_string();
+    }
+    if ident.as_bytes()[0].is_ascii_digit() {
+        ident.insert(0, '_');
+    }
+    ident
+}
+
+/// Escape a string for a Go double-quoted string literal (`"..."`).
+fn go_string_escape(s: &str) -> String {
+    toml_escape(s)
+}
+
+/// Escape a string for a Kotlin / Gradle Kotlin DSL double-quoted string literal (`"..."`),
+/// neutralizing `$` so `${...}` template interpolation cannot be injected.
+fn kotlin_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a string for a CMake double-quoted argument (`"..."`), neutralizing `$` and `;`.
+fn cmake_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            ';' => out.push_str("\\;"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a string for a Rust double-quoted string literal (`"..."`), emitting `\u{XXXX}`
+/// for control characters (valid Rust syntax, unlike TOML's `\uXXXX`).
+fn rust_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape literal `$` signs as `$$` for RSIS template strings (`expr::template`).
+fn template_escape_dollar(s: &str) -> String {
+    s.replace('$', "$$")
+}
+
+/// Convert a slug into a valid CMake `project(<NAME>)` identifier (alphanumeric + underscores,
+/// never starting with a digit or containing whitespace).
+fn cmake_project_ident(slug: &str) -> String {
+    let mut ident = String::with_capacity(slug.len());
+    for ch in slug.chars() {
+        if ch.is_ascii_alphanumeric() {
+            ident.push(ch);
+        } else if !ident.ends_with('_') && !ident.is_empty() {
+            ident.push('_');
+        }
+    }
+    let trimmed = ident.trim_matches('_');
+    if trimmed.is_empty() {
+        return "myapp".to_string();
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("app_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn render_toml_template(name: &str, slug: &str) -> String {
     let esc_name = toml_escape(name);
+    let folder = toml_escape(&sanitize_install_folder(name));
     format!(
         r#"#:schema ./{RSIS_SCHEMA_FILENAME}
 schemaVersion = 1
+id = "com.example.{slug}"
 name = "{esc_name}"
 version = "1.0.0"
 publisher = "Acme Corp"
 description = "{esc_name} Windows Installer"
 outFile = "{slug}-setup.exe"
 arch = "x64"
-installDir = "$PROGRAMFILES64\\{esc_name}"
+installDir = "$LOCALAPPDATA\\{folder}"
 autoUninstall = true
 
 [compression]
@@ -277,7 +461,7 @@ level = 6
 solid = false
 
 [pe]
-requestExecutionLevel = "admin"
+requestExecutionLevel = "user"
 dpiAware = "perMonitor"
 crcCheck = "on"
 
@@ -292,13 +476,19 @@ text = "This wizard will guide you through installing {esc_name}."
 title = "{esc_name} Installation Complete"
 text = "{esc_name} has been installed on your computer."
 
+[arp]
+enabled = true
+registryRoot = "HKCU"
+noModify = true
+noRepair = true
+
 [[files]]
-# Replace `inlineBytes` with `source = "dist/{slug}.exe"` once your binary is built.
-inlineBytes = [72, 101, 108, 108, 111, 32, 82, 83, 73, 83, 10]
+# Replace `inlineText` with `source = "dist/{slug}.exe"` once your binary is built.
+inlineText = "Hello from {esc_name}\n"
 dest = "$INSTDIR\\README.txt"
 
 [[shortcuts]]
-link = "$SMPROGRAMS\\{esc_name}\\{esc_name}.lnk"
+link = "$SMPROGRAMS\\{folder}\\{folder}.lnk"
 target = "$INSTDIR\\README.txt"
 "#
     )
@@ -306,14 +496,17 @@ target = "$INSTDIR\\README.txt"
 
 fn render_ts_template(name: &str, slug: &str) -> String {
     let esc_name = toml_escape(name);
+    let esc_folder = toml_escape(&sanitize_install_folder(name));
     format!(
         r#"import {{ defineInstaller }} from "./rsis";
 
 const APP_ID = "com.example.{slug}" as const;
 const APP_NAME = "{esc_name}" as const;
+const APP_FOLDER = "{esc_folder}" as const;
 const APP_EXE = "{slug}.exe" as const;
 const APP_PUBLISHER = "Acme Corp" as const;
-const APP_VERSION = process.env.APP_VERSION ?? "1.0.0";
+// Override at build time via: rsis build installer.ts -D APP_VERSION=2.0.0
+const APP_VERSION = RSIS_DEFINES.APP_VERSION ?? "1.0.0";
 
 export default defineInstaller({{
   schemaVersion: 1,
@@ -323,7 +516,7 @@ export default defineInstaller({{
   publisher: APP_PUBLISHER,
   outFile: "{slug}-setup.exe",
   arch: "x64",
-  installDir: `$LOCALAPPDATA\\${{APP_NAME}}`,
+  installDir: `$LOCALAPPDATA\\${{APP_FOLDER}}`,
   autoUninstall: true,
 
   compression: {{
@@ -397,7 +590,7 @@ export default defineInstaller({{
       shortcuts: [
         {{
           // Update `target` to `$INSTDIR\\${{APP_EXE}}` once your binary is built.
-          link: `$SMPROGRAMS\\${{APP_NAME}}.lnk`,
+          link: `$SMPROGRAMS\\${{APP_FOLDER}}.lnk`,
           target: "$INSTDIR\\README.txt",
         }},
       ],
@@ -409,7 +602,7 @@ export default defineInstaller({{
       selected: false,
       shortcuts: [
         {{
-          link: `$DESKTOP\\${{APP_NAME}}.lnk`,
+          link: `$DESKTOP\\${{APP_FOLDER}}.lnk`,
           target: "$INSTDIR\\README.txt",
         }},
       ],
@@ -422,12 +615,13 @@ export default defineInstaller({{
 
 fn render_nsi_template(name: &str, slug: &str) -> String {
     let esc_name = nsi_escape(name);
+    let folder = nsi_escape(&sanitize_install_folder(name));
     format!(
         r#"; RSIS Windows Installer Script ({esc_name})
 Unicode true
 Name "{esc_name}"
 OutFile "{slug}-setup.exe"
-InstallDir "$PROGRAMFILES64\{esc_name}"
+InstallDir "$PROGRAMFILES64\{folder}"
 RequestExecutionLevel admin
 SetCompressor /SOLID zstd
 
@@ -452,18 +646,17 @@ SectionEnd
 }
 
 fn render_rust_template(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let esc_name = rust_string_escape(name);
+    let tpl_name = rust_string_escape(&template_escape_dollar(name));
+    let folder = rust_string_escape(&sanitize_install_folder(name));
     format!(
-        r#"//! Pure-Rust RSIS installer definition using the fluent + scripting DSL.
+        r#"//! Pure-Rust RSIS installer definition using classic native Win32 MUI2 styling.
 //!
-//! Compile with `rsis` as a dependency (`default-features = false, features = ["compiler"]`):
-//!   let report = build_installer().compile(&CompileOptions::new())?;
+//! Add `rsis = {{ version = "0.1", default-features = false, features = ["compiler"] }}`
+//! to your `Cargo.toml`, build stubs (`rsis build-stubs --out-dir target/stubs`), and run:
+//!   cargo run --bin installer
 
-use rsis::spec::{{
-    expr, CompressionCodecSpec, Installer, LayoutAlignSpec, PageKindSpec, SpecPage,
-    TargetArchSpec, UiBackdropSpec, UiColorSchemeSpec, UiCornerPreferenceSpec,
-    UninstallerPayloadMode, UpgradeFailurePolicySpec, UpgradeModeSpec,
-}};
+use rsis::prelude::*;
 
 pub fn build_installer() -> Installer {{
     Installer::new("{esc_name}")
@@ -471,53 +664,35 @@ pub fn build_installer() -> Installer {{
         .version("1.0.0")
         .publisher("Acme Corp")
         .out_file("{slug}-setup.exe")
-        .arch(TargetArchSpec::X64)
-        .install_dir("$LOCALAPPDATA\\{esc_name}")
-        .compression(CompressionCodecSpec::Zstd, Some(6))
+        .arch(Arch::X64)
+        .install_dir("$LOCALAPPDATA\\{folder}")
+        .execution_level(ExecLevel::User)
+        .compression(Codec::Zstd, Some(6))
         .variable("CHANNEL", "stable")
-        .ui_config(|u| {{
+        .with_ui(|u| {{
             u.mui2()
-                .color_scheme(UiColorSchemeSpec::Dark)
-                .backdrop(UiBackdropSpec::Mica)
-                .corner_preference(UiCornerPreferenceSpec::Round)
-                .welcome("Welcome to {esc_name} Setup", "Modern installer powered by RSIS.")
+                .welcome(
+                    "Welcome to {esc_name} Setup",
+                    "This wizard will guide you through installing {esc_name}.",
+                )
                 .finish(|f| {{
-                    f.title("{esc_name} Installed")
-                        .text("Installation completed successfully.")
+                    f.title("{esc_name} Installation Complete")
+                        .text("{esc_name} has been installed on your computer.")
                 }})
         }})
-        .page(SpecPage::new(PageKindSpec::Welcome))
-        .screen(|s| {{
-            s.caption("Configuration")
-                .header("Configuration", "Choose your install options.")
-                .layout(|l| {{
-                    l.column(|col| {{
-                        col.gap(8)
-                            .padding(12)
-                            .align(LayoutAlignSpec::Stretch)
-                            .card(|card| {{
-                                card.padding(10)
-                                    .border_radius(6)
-                                    .label("lbl_info", "Channel: stable")
-                                    .checkbox("chk_cfg", "Create default config.ini", true)
-                            }})
-                    }})
-                }})
-        }})
-        .page(SpecPage::new(PageKindSpec::InstFiles))
-        .page(SpecPage::new(PageKindSpec::Finish))
-        .upgrade_config(|u| {{
-            u.mode(UpgradeModeSpec::Reinstall)
-                .on_failure(UpgradeFailurePolicySpec::Prompt)
+        .with_arp(|a| a.registry_root(RegRoot::Hkcu).no_modify(true).no_repair(true))
+        .with_upgrade(|u| {{
+            u.mode(UpgradeMode::Reinstall)
+                .on_failure(UpgradeFailure::Prompt)
                 .verify_publisher(true)
         }})
         .section("Core", |s| {{
             s.id("core")
                 .read_only()
                 .file_text("Hello from {esc_name}\n", "$INSTDIR\\README.txt")
-                .shortcut("$SMPROGRAMS\\{esc_name}\\{esc_name}.lnk", "$INSTDIR\\README.txt")
+                .shortcut("$SMPROGRAMS\\{folder}\\{folder}.lnk", "$INSTDIR\\README.txt")
                 .run(|ctx| {{
-                    ctx.detail_print(expr::template("Installing {esc_name} to $INSTDIR..."));
+                    ctx.detail_print(expr::template("Installing {tpl_name} to $INSTDIR..."));
                     ctx.ini_write(
                         expr::template("$INSTDIR\\config.ini"),
                         "App",
@@ -527,13 +702,24 @@ pub fn build_installer() -> Installer {{
                 }})
         }})
         .auto_uninstall(true)
-        .uninstaller_payload(UninstallerPayloadMode::Compact)
+        .uninstaller_payload(UninstallerPayload::Compact)
+}}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {{
+    let report = build_installer().compile(&CompileOptions::discover())?;
+    println!(
+        "Built {{}} ({{}} bytes)",
+        report.out_path.display(),
+        report.total_size
+    );
+    Ok(())
 }}
 "#
     )
 }
 
 fn render_csharp_csproj(slug: &str) -> String {
+    let ns = csharp_namespace_ident(slug);
     format!(
         r#"<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -541,7 +727,7 @@ fn render_csharp_csproj(slug: &str) -> String {
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <RootNamespace>{slug}</RootNamespace>
+    <RootNamespace>{ns}</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Rsis.Sdk" Version="0.1.0" />
@@ -552,22 +738,23 @@ fn render_csharp_csproj(slug: &str) -> String {
 }
 
 fn render_csharp_template(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let cs_name = csharp_string_escape(name);
+    let cs_folder = csharp_string_escape(&sanitize_install_folder(name));
     format!(
         r#"using Rsis.Sdk;
 
-var installer = new RsisInstaller("{esc_name}")
+var installer = new RsisInstaller("{cs_name}")
     .Id("com.example.{slug}")
     .Version("1.0.0")
     .Publisher("Acme Corp")
     .OutFile("{slug}-setup.exe")
     .Arch(TargetArch.X64)
-    .InstallDir(@"$LOCALAPPDATA\{esc_name}")
+    .InstallDir("$LOCALAPPDATA\\{cs_folder}")
     .AutoUninstall(true)
     .Section("Core", s => s
         .ReadOnly()
-        .FileText("Hello from {esc_name}\n", @"$INSTDIR\README.txt")
-        .Run(ctx => ctx.DetailPrint("Installing {esc_name}...")));
+        .FileText("Hello from {cs_name}\n", @"$INSTDIR\README.txt")
+        .Run(ctx => ctx.DetailPrint("Installing {cs_name}...")));
 
 var report = await installer.BuildAsync();
 Console.WriteLine($"Built {{report.OutPath}} ({{report.TotalSize}} bytes)");
@@ -587,7 +774,8 @@ require github.com/archivesteak/rsis/sdk/go v0.1.0
 }
 
 fn render_go_template(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let go_name = go_string_escape(name);
+    let go_folder = go_string_escape(&sanitize_install_folder(name));
     format!(
         r#"package main
 
@@ -600,19 +788,19 @@ import (
 )
 
 func main() {{
-	inst := rsis.NewInstaller("{esc_name}").
+	inst := rsis.NewInstaller("{go_name}").
 		ID("com.example.{slug}").
 		Version("1.0.0").
 		Publisher("Acme Corp").
 		OutFile("{slug}-setup.exe").
 		Arch(rsis.ArchX64).
-		InstallDir(`$LOCALAPPDATA\{esc_name}`).
+		InstallDir("$LOCALAPPDATA\\{go_folder}").
 		AutoUninstall(true).
 		Section("Core", func(s *rsis.SectionBuilder) {{
-			s.ReadOnly().
-				FileText(`$INSTDIR\README.txt`, "Hello from {esc_name}\n").
-				Run(func(ctx *rsis.ScriptBuilder) {{
-					ctx.DetailPrint(rsis.Str("Installing {esc_name}..."))
+			s.ReadOnly(true).
+				InlineText("Hello from {go_name}\n", `$INSTDIR\README.txt`).
+				Steps(func(ctx *rsis.ScriptBuilder) {{
+					ctx.DetailPrint(rsis.Str("Installing {go_name}..."))
 				}})
 		}})
 
@@ -628,6 +816,7 @@ func main() {{
 
 fn render_python_template(name: &str, slug: &str) -> String {
     let esc_name = toml_escape(name);
+    let folder = toml_escape(&sanitize_install_folder(name));
     format!(
         r#"from rsis import Arch, Installer
 
@@ -638,7 +827,7 @@ installer = Installer(
     publisher="Acme Corp",
     out_file="{slug}-setup.exe",
     arch=Arch.X64,
-    install_dir="$LOCALAPPDATA\\{esc_name}",
+    install_dir="$LOCALAPPDATA\\{folder}",
     auto_uninstall=True,
 )
 
@@ -654,25 +843,26 @@ print(f"Built {{report.out_path}} ({{report.total_size}} bytes)")
 }
 
 fn render_kotlin_template(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let kt_name = kotlin_string_escape(name);
+    let kt_folder = kotlin_string_escape(&sanitize_install_folder(name));
     format!(
         r#"import dev.rsis.sdk.RsisCli
 import dev.rsis.sdk.rsisInstaller
 
 fun main() {{
-    val spec = rsisInstaller("{esc_name}") {{
+    val spec = rsisInstaller("{kt_name}") {{
         id = "com.example.{slug}"
         version = "1.0.0"
         publisher = "Acme Corp"
         outFile = "{slug}-setup.exe"
-        installDir = "${{'$'}}LOCALAPPDATA\\{esc_name}"
+        installDir = "${{'$'}}LOCALAPPDATA\\{kt_folder}"
         autoUninstall = true
 
         section("Core") {{
             readOnly = true
-            inlineFile("Hello from {esc_name}\n", "${{'$'}}INSTDIR\\README.txt")
+            inlineFile("Hello from {kt_name}\n", "${{'$'}}INSTDIR\\README.txt")
             run {{
-                ui.detailPrint("Installing {esc_name}...")
+                ui.detailPrint("Installing {kt_name}...")
             }}
         }}
     }}
@@ -692,7 +882,8 @@ fn render_gradle_settings(slug: &str) -> String {
 }
 
 fn render_gradle_build(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let kt_name = kotlin_string_escape(name);
+    let kt_folder = kotlin_string_escape(&sanitize_install_folder(name));
     format!(
         r#"plugins {{
     id("io.github.archivesteak.rsis") version "0.1.0"
@@ -701,18 +892,18 @@ fn render_gradle_build(name: &str, slug: &str) -> String {
 rsis {{
     outputFile.set(layout.buildDirectory.file("rsis/{slug}-setup.exe"))
 
-    installer("{esc_name}") {{
+    installer("{kt_name}") {{
         id = "com.example.{slug}"
         version = "1.0.0"
         publisher = "Acme Corp"
-        installDir = "${{'$'}}LOCALAPPDATA\\{esc_name}"
+        installDir = "${{'$'}}LOCALAPPDATA\\{kt_folder}"
         autoUninstall = true
 
         section("Core") {{
             readOnly = true
-            inlineFile("Hello from {esc_name}\n", "${{'$'}}INSTDIR\\README.txt")
+            inlineFile("Hello from {kt_name}\n", "${{'$'}}INSTDIR\\README.txt")
             run {{
-                ui.detailPrint("Installing {esc_name}...")
+                ui.detailPrint("Installing {kt_name}...")
             }}
         }}
     }}
@@ -722,16 +913,17 @@ rsis {{
 }
 
 fn render_cmake_template(name: &str, slug: &str) -> String {
-    let esc_name = toml_escape(name);
+    let proj_ident = cmake_project_ident(slug);
+    let cmake_desc = cmake_string_escape(name);
     format!(
         r#"cmake_minimum_required(VERSION 3.20)
-project("{esc_name}" VERSION 1.0.0 LANGUAGES C)
+project({proj_ident} VERSION 1.0.0 DESCRIPTION "{cmake_desc}" LANGUAGES C)
 
 # Locate RsisConfig.cmake (pass -DCMAKE_PREFIX_PATH=<rsis_root>/cmake or include directly)
 find_package(Rsis REQUIRED)
 
 # Option 1: Build installer directly from your declarative TOML spec
-rsis_add_installer({slug}_installer
+rsis_add_installer({proj_ident}_installer
     SPEC "${{CMAKE_CURRENT_SOURCE_DIR}}/installer.toml"
     OUTPUT "${{CMAKE_BINARY_DIR}}/{slug}-$<CONFIG>-setup.exe"
 )

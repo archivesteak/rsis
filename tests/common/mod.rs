@@ -27,7 +27,7 @@ use rsis::ir::{FrontendOptions, InstallerIr};
 use rsis::nsi::NsiFrontend;
 use rsis::pak::{
     decode_asset_table, find_overlay, verify_overlay_body, AssetLocation, OverlayLocation,
-    RustSha256, RSISPAK_HEADER_SIZE,
+    RustSha256,
 };
 use rsis::pe::{
     ParsedVersionInfo, PeFile, ResourceEditor, ResourceId, ANY_LANG_ID,
@@ -322,13 +322,13 @@ impl ParsedInstaller {
             .map_err(|e| format!("decode_asset_table: {e}"))?;
 
         let manifest_bytes = if overlay.header.is_solid() {
-            let body = &bytes[overlay.body_offset() as usize..tbl_start];
+            let body = &bytes[overlay.payload_offset() as usize..tbl_start];
             let mut sr = SolidStreamReader::new(Cursor::new(body), overlay.header.codec)
                 .map_err(|e| format!("SolidStreamReader::new: {e}"))?;
             sr.read_entry_required()
                 .map_err(|e| format!("solid read manifest entry: {e}"))?
         } else {
-            let man_start = (overlay.offset as usize) + RSISPAK_HEADER_SIZE;
+            let man_start = overlay.payload_offset() as usize;
             let man_end = man_start + (overlay.header.manifest_stored_len as usize);
             if overlay.header.is_manifest_compressed() {
                 decompress_raw(&bytes[man_start..man_end], overlay.header.codec)
@@ -384,7 +384,7 @@ impl ParsedInstaller {
         let tbl_start = self.overlay.asset_table_file_offset() as usize;
 
         if self.overlay.header.is_solid() {
-            let body = &self.raw_bytes[self.overlay.body_offset() as usize..tbl_start];
+            let body = &self.raw_bytes[self.overlay.payload_offset() as usize..tbl_start];
             let mut sr = SolidStreamReader::new(Cursor::new(body), self.overlay.header.codec)
                 .map_err(|e| format!("SolidStreamReader: {e}"))?;
             while sr.uncompressed_bytes_read() < loc.offset {

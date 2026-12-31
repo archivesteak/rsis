@@ -219,11 +219,21 @@ pub fn parse_cpack_file(path: &Path) -> Result<CPackExternalJson, CPackError> {
 /// Load a CPack External Generator JSON file and convert it into an [`InstallerSpec`],
 /// applying `--staging-dir` and optional `--merge` overlay.
 pub fn from_cpack_file(json_path: &Path, opts: &CPackOptions) -> Result<InstallerSpec, CPackError> {
+    let (spec, _warnings) = from_cpack_file_with_warnings(json_path, opts)?;
+    Ok(spec)
+}
+
+/// Load a CPack External Generator JSON file and convert it into an [`InstallerSpec`] along with
+/// non-fatal compatibility warnings (e.g., unsupported CPack fields).
+pub fn from_cpack_file_with_warnings(
+    json_path: &Path,
+    opts: &CPackOptions,
+) -> Result<(InstallerSpec, Vec<String>), CPackError> {
     let doc = parse_cpack_file(json_path)?;
     let json_dir = json_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
-    cpack_to_spec_with_base_dir(&doc, opts, json_dir)
+    cpack_to_spec_with_base_dir_and_warnings(&doc, opts, json_dir)
 }
 
 /// Convert a parsed [`CPackExternalJson`] document plus [`CPackOptions`] into an [`InstallerSpec`].
@@ -231,7 +241,8 @@ pub fn cpack_to_spec(
     cpack: &CPackExternalJson,
     opts: &CPackOptions,
 ) -> Result<InstallerSpec, CPackError> {
-    cpack_to_spec_with_base_dir(cpack, opts, None)
+    let (spec, _warnings) = cpack_to_spec_with_base_dir_and_warnings(cpack, opts, None)?;
+    Ok(spec)
 }
 
 /// Convert a parsed [`CPackExternalJson`] document plus [`CPackOptions`] and an optional CPack
@@ -242,6 +253,17 @@ pub fn cpack_to_spec_with_base_dir(
     opts: &CPackOptions,
     json_dir: Option<&Path>,
 ) -> Result<InstallerSpec, CPackError> {
+    let (spec, _warnings) = cpack_to_spec_with_base_dir_and_warnings(cpack, opts, json_dir)?;
+    Ok(spec)
+}
+
+/// Convert a parsed [`CPackExternalJson`] document plus [`CPackOptions`] into an [`InstallerSpec`]
+/// and any compatibility warnings.
+pub fn cpack_to_spec_with_base_dir_and_warnings(
+    cpack: &CPackExternalJson,
+    opts: &CPackOptions,
+    json_dir: Option<&Path>,
+) -> Result<(InstallerSpec, Vec<String>), CPackError> {
     if cpack.format_version_major != 1 {
         return Err(CPackError::UnsupportedFormatVersion {
             major: cpack.format_version_major,
@@ -300,17 +322,18 @@ pub fn cpack_to_spec_with_base_dir(
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned);
 
-    // Output executable path.
+    // Output executable path (always ensure `.exe` suffix even when version contains dots).
     if let Some(ref explicit_out) = opts.out_file {
         spec.out_file = explicit_out.clone();
     } else if let Some(ref file_name) = cpack.package_file_name {
         let trimmed = file_name.trim();
         if !trimmed.is_empty() {
-            let mut out = PathBuf::from(trimmed);
-            if out.extension().is_none() {
-                out.set_extension("exe");
-            }
-            spec.out_file = out;
+            let with_ext = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.exe")
+            };
+            spec.out_file = PathBuf::from(with_ext);
         }
     } else {
         let default_exe = match &spec.version {
@@ -320,26 +343,19 @@ pub fn cpack_to_spec_with_base_dir(
         spec.out_file = PathBuf::from(default_exe);
     }
 
-    // Default install directory honoring `packageInstallDirectory`.
-    if let Some(ref dir) = cpack.package_install_directory {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            let normalized = trimmed.replace('/', "\\");
-            let is_drive_abs = normalized.len() >= 2
-                && normalized.as_bytes()[0].is_ascii_alphabetic()
-                && normalized.as_bytes()[1] == b':';
-            if normalized.starts_with('$') || normalized.starts_with("\\\\") || is_drive_abs {
-                spec.install_dir = Some(normalized);
-            } else {
-                let pf = match spec.arch {
-                    TargetArchSpec::X86 => "$PROGRAMFILES32",
-                    TargetArchSpec::X64 | TargetArchSpec::Arm64 => "$PROGRAMFILES64",
-                };
-                spec.install_dir = Some(format!("{pf}\\{normalized}"));
-            }
+    let mut warnings: Vec<String> = Vec::new();
+    for (comp_key, comp) in &cpack.components {
+        if !comp.dependencies.is_empty() {
+            warnings.push(format!(
+                "CPack component '{comp_key}' declares dependencies ({:?}), which are not automatically enforced by RSIS section selection",
+                comp.dependencies
+            ));
         }
-    } else if spec.arch == TargetArchSpec::X86 {
-        spec.install_dir = Some(format!("$PROGRAMFILES32\\{pkg_name}"));
+        if comp.is_downloaded {
+            warnings.push(format!(
+                "CPack component '{comp_key}' sets isDownloaded=true, which is not supported by RSIS offline packaging"
+            ));
+        }
     }
 
     // Populate PE version info and optional icon.
@@ -431,13 +447,40 @@ pub fn cpack_to_spec_with_base_dir(
     // Build sections from CPack componentGroups + components, or monolithic staging tree.
     spec.sections = build_cpack_sections(cpack, &staging_dir, &inst_type_index)?;
 
-    // Apply optional `--merge <spec>` overlay.
+    // Apply optional `--merge <spec>` overlay first so post-merge `arch` governs default
+    // `$PROGRAMFILES32` vs `$PROGRAMFILES64` when the overlay did not explicitly set `installDir`.
+    let mut overlay_set_install_dir = false;
     if let Some(ref merge_path) = opts.merge_spec {
-        spec = apply_merge_overlay(spec, merge_path)?;
+        let (merged, set_install_dir) = apply_merge_overlay(spec, merge_path)?;
+        spec = merged;
+        overlay_set_install_dir = set_install_dir;
+    }
+
+    if !overlay_set_install_dir {
+        let pf = match spec.arch {
+            TargetArchSpec::X86 => "$PROGRAMFILES32",
+            TargetArchSpec::X64 | TargetArchSpec::Arm64 => "$PROGRAMFILES64",
+        };
+        if let Some(ref dir) = cpack.package_install_directory {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let normalized = trimmed.replace('/', "\\");
+                let is_drive_abs = normalized.len() >= 2
+                    && normalized.as_bytes()[0].is_ascii_alphabetic()
+                    && normalized.as_bytes()[1] == b':';
+                if normalized.starts_with('$') || normalized.starts_with("\\\\") || is_drive_abs {
+                    spec.install_dir = Some(normalized);
+                } else {
+                    spec.install_dir = Some(format!("{pf}\\{normalized}"));
+                }
+            }
+        } else if spec.arch == TargetArchSpec::X86 {
+            spec.install_dir = Some(format!("$PROGRAMFILES32\\{pkg_name}"));
+        }
     }
 
     spec.validate()?;
-    Ok(spec)
+    Ok((spec, warnings))
 }
 
 fn resolve_cpack_asset_path(raw: &str, json_dir: Option<&Path>, staging_dir: &Path) -> PathBuf {
@@ -552,33 +595,17 @@ fn build_cpack_sections(
         }
     }
 
-    // Determine whether CPack staged components in `<staging_dir>/<component>` subdirectories.
-    let mut grouped_components: HashSet<String> = HashSet::new();
-    for group in cpack.component_groups.values() {
-        for comp_name in &group.components {
-            grouped_components.insert(comp_name.clone());
-        }
-    }
-    for (key, comp) in &cpack.components {
-        if let Some(ref grp) = comp.group {
-            if !grp.is_empty() && cpack.component_groups.contains_key(grp) {
-                grouped_components.insert(key.clone());
-                if !comp.name.is_empty() {
-                    grouped_components.insert(comp.name.clone());
-                }
-            }
-        }
-    }
-
     let mut sections = Vec::new();
+    let mut visiting_groups: HashSet<String> = HashSet::new();
     let mut visited_groups: HashSet<String> = HashSet::new();
+    let mut emitted_components: HashSet<String> = HashSet::new();
 
-    // Top-level component groups (those with no parentGroup or unknown parentGroup).
+    // Top-level component groups (those with no parentGroup matching any key or group.name).
     for (group_key, group) in &cpack.component_groups {
         let has_parent = group
             .parent_group
             .as_deref()
-            .is_some_and(|p| !p.is_empty() && cpack.component_groups.contains_key(p));
+            .is_some_and(|p| !p.is_empty() && find_group_key(&cpack.component_groups, p).is_some());
         if !has_parent {
             if let Some(sec) = build_group_section(
                 group_key,
@@ -586,7 +613,9 @@ fn build_cpack_sections(
                 staging_dir,
                 inst_type_index,
                 is_single_component,
+                &mut visiting_groups,
                 &mut visited_groups,
+                &mut emitted_components,
             )? {
                 sections.push(sec);
             }
@@ -607,12 +636,9 @@ fn build_cpack_sections(
     }
 
     // Any remaining ungrouped components.
-    let mut emitted_components: HashSet<String> = HashSet::new();
-    collect_section_ids(&sections, &mut emitted_components);
-
     for (comp_key, comp) in &cpack.components {
         let id = effective_component_id(comp_key, comp);
-        if emitted_components.contains(&id) || emitted_components.contains(comp_key) {
+        if !emitted_components.insert(id) {
             continue;
         }
         sections.push(build_component_section(
@@ -627,13 +653,17 @@ fn build_cpack_sections(
     Ok(sections)
 }
 
-fn collect_section_ids(sections: &[SpecSection], out: &mut HashSet<String>) {
-    for sec in sections {
-        if let Some(ref id) = sec.id {
-            out.insert(id.clone());
-        }
-        collect_section_ids(&sec.children, out);
+fn find_group_key<'a>(
+    groups: &'a IndexMap<String, CPackComponentGroup>,
+    name_or_key: &str,
+) -> Option<&'a str> {
+    if let Some((k, _)) = groups.get_key_value(name_or_key) {
+        return Some(k.as_str());
     }
+    groups
+        .iter()
+        .find(|(_, g)| !g.name.is_empty() && g.name == name_or_key)
+        .map(|(k, _)| k.as_str())
 }
 
 fn effective_component_id(key: &str, comp: &CPackComponent) -> String {
@@ -644,20 +674,30 @@ fn effective_component_id(key: &str, comp: &CPackComponent) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_group_section(
     group_key: &str,
     cpack: &CPackExternalJson,
     staging_dir: &Path,
     inst_type_index: &IndexMap<String, usize>,
     is_single_component: bool,
+    visiting_groups: &mut HashSet<String>,
     visited_groups: &mut HashSet<String>,
+    emitted_components: &mut HashSet<String>,
 ) -> Result<Option<SpecSection>, CPackError> {
-    if !visited_groups.insert(group_key.to_string()) {
+    if visiting_groups.contains(group_key) {
+        return Err(CPackError::CyclicComponentGroups {
+            groups: group_key.to_string(),
+        });
+    }
+    if visited_groups.contains(group_key) {
         return Ok(None);
     }
     let Some(group) = cpack.component_groups.get(group_key) else {
         return Ok(None);
     };
+    visiting_groups.insert(group_key.to_string());
+
     let display = group
         .display_name
         .as_deref()
@@ -676,12 +716,12 @@ fn build_group_section(
     sec.expanded = group.is_expanded_by_default;
     sec.group = true;
 
-    // Collect direct member components listed either in group.components or via comp.group.
-    let mut added_comps: HashSet<String> = HashSet::new();
+    // Collect direct member components listed either in group.components or via comp.group,
+    // deduplicating globally across all groups so duplicate section IDs are never emitted.
     for comp_name in &group.components {
         if let Some((ck, comp)) = find_component(&cpack.components, comp_name) {
             let cid = effective_component_id(ck, comp);
-            if added_comps.insert(cid) {
+            if emitted_components.insert(cid) {
                 sec.children.push(build_component_section(
                     ck,
                     comp,
@@ -697,7 +737,7 @@ fn build_group_section(
             || (!group.name.is_empty() && comp.group.as_deref() == Some(group.name.as_str()))
         {
             let cid = effective_component_id(ck, comp);
-            if added_comps.insert(cid) {
+            if emitted_components.insert(cid) {
                 sec.children.push(build_component_section(
                     ck,
                     comp,
@@ -709,8 +749,16 @@ fn build_group_section(
         }
     }
 
-    // Collect nested subgroups.
-    let mut sub_keys: Vec<String> = group.subgroups.clone();
+    // Collect nested subgroups (resolving by key or `group.name` consistently).
+    let mut sub_keys: Vec<String> = Vec::new();
+    for raw_sub in &group.subgroups {
+        if let Some(resolved) = find_group_key(&cpack.component_groups, raw_sub) {
+            let owned = resolved.to_string();
+            if !sub_keys.contains(&owned) {
+                sub_keys.push(owned);
+            }
+        }
+    }
     for (sk, sg) in &cpack.component_groups {
         if (sg.parent_group.as_deref() == Some(group_key)
             || (!group.name.is_empty() && sg.parent_group.as_deref() == Some(group.name.as_str())))
@@ -726,12 +774,16 @@ fn build_group_section(
             staging_dir,
             inst_type_index,
             is_single_component,
+            visiting_groups,
             visited_groups,
+            emitted_components,
         )? {
             sec.children.push(child);
         }
     }
 
+    visiting_groups.remove(group_key);
+    visited_groups.insert(group_key.to_string());
     Ok(Some(sec))
 }
 
@@ -814,10 +866,11 @@ fn build_component_section(
 /// Merge an external TOML partial overlay onto a CPack-generated [`InstallerSpec`].
 ///
 /// Rejects `.json` overlays cleanly: RSIS declarative specs and overlays use TOML only.
+/// Returns `(merged_spec, overlay_explicitly_set_install_dir)`.
 fn apply_merge_overlay(
     base: InstallerSpec,
     merge_path: &Path,
-) -> Result<InstallerSpec, CPackError> {
+) -> Result<(InstallerSpec, bool), CPackError> {
     if merge_path
         .extension()
         .and_then(|e| e.to_str())
@@ -850,12 +903,14 @@ fn apply_merge_overlay(
         message: err.to_string(),
     })?;
 
-    if !overlay_val.is_object() {
+    let Some(overlay_obj) = overlay_val.as_object() else {
         return Err(CPackError::Merge {
             path: merge_path.to_path_buf(),
             message: "merge overlay root must be a table/object".to_string(),
         });
-    }
+    };
+    let overlay_set_install_dir =
+        overlay_obj.contains_key("installDir") || overlay_obj.contains_key("install_dir");
 
     let mut base_val = serde_json::to_value(&base)?;
     deep_merge_json(&mut base_val, overlay_val, false);
@@ -873,7 +928,7 @@ fn apply_merge_overlay(
             .map(Path::to_path_buf);
     }
 
-    Ok(merged)
+    Ok((merged, overlay_set_install_dir))
 }
 
 /// Keys whose immediate object children are user-defined string dictionaries rather than
@@ -889,6 +944,8 @@ fn is_user_map_field(key: &str) -> bool {
             | "extraKeys"
             | "extra_keys"
             | "strings"
+            | "entries"
+            | "bindings"
     )
 }
 
@@ -896,9 +953,13 @@ fn is_user_map_field(key: &str) -> bool {
 ///
 /// Object tables are merged recursively (normalizing snake_case schema field names to match
 /// camelCase fields in `target` so TOML snake_case overlays never trigger duplicate-field errors);
-/// arrays and scalar values from `overlay` replace `target` except additive top-level arrays
-/// (`shortcuts`, `registry`, `ini`, `envVars`, `dirs`, `steps`, `files`, `filesGlob`,
-/// `functions`, `uninstallFunctions`, `languages`) which append cleanly.
+/// arrays and scalar values from `overlay` replace `target` except:
+/// - `sections` / `children`: overlay sections matching an existing section's `id` (or `name`
+///   when `id` is absent) merge recursively in-place, while new sections are appended cleanly so
+///   overlay `[[sections]]` never wipes out CPack component sections;
+/// - additive top-level/section arrays (`shortcuts`, `registry`, `ini`, `envVars`, `dirs`,
+///   `steps`, `files`, `filesGlob`, `functions`, `uninstallFunctions`, `languages`) which append
+///   cleanly.
 fn deep_merge_json(target: &mut serde_json::Value, overlay: serde_json::Value, preserve_keys: bool) {
     match (target, overlay) {
         (serde_json::Value::Object(t_map), serde_json::Value::Object(o_map)) => {
@@ -918,10 +979,16 @@ fn deep_merge_json(target: &mut serde_json::Value, overlay: serde_json::Value, p
                 let child_preserve = is_user_map_field(&k);
                 match t_map.get_mut(&k) {
                     Some(t_v) => {
-                        if t_v.is_array() && o_v.is_array() && is_additive_array_field(&k) {
+                        if t_v.is_array() && o_v.is_array() && (k == "sections" || k == "children")
+                        {
+                            merge_sections_array(t_v, o_v);
+                        } else if t_v.is_array() && o_v.is_array() && is_additive_array_field(&k) {
                             if let (Some(ta), serde_json::Value::Array(oa)) = (t_v.as_array_mut(), o_v)
                             {
-                                ta.extend(oa);
+                                ta.extend(
+                                    oa.into_iter()
+                                        .map(|item| normalize_json_keys(item, child_preserve)),
+                                );
                             }
                         } else {
                             deep_merge_json(t_v, o_v, child_preserve);
@@ -936,6 +1003,84 @@ fn deep_merge_json(target: &mut serde_json::Value, overlay: serde_json::Value, p
         (t_slot, o_val) => {
             *t_slot = normalize_json_keys(o_val, preserve_keys);
         }
+    }
+}
+
+fn find_section_by_id_mut<'a>(
+    sections: &'a mut [serde_json::Value],
+    id: &str,
+) -> Option<&'a mut serde_json::Value> {
+    for sec in sections.iter_mut() {
+        let matched = sec
+            .as_object()
+            .and_then(|obj| obj.get("id"))
+            .and_then(|v| v.as_str())
+            == Some(id);
+        if matched {
+            return Some(sec);
+        }
+        if let Some(children) = sec.get_mut("children").and_then(|v| v.as_array_mut()) {
+            if let Some(found) = find_section_by_id_mut(children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_section_by_name_mut<'a>(
+    sections: &'a mut [serde_json::Value],
+    name: &str,
+) -> Option<&'a mut serde_json::Value> {
+    for sec in sections.iter_mut() {
+        let matched = sec
+            .as_object()
+            .and_then(|obj| obj.get("name"))
+            .and_then(|v| v.as_str())
+            == Some(name);
+        if matched {
+            return Some(sec);
+        }
+        if let Some(children) = sec.get_mut("children").and_then(|v| v.as_array_mut()) {
+            if let Some(found) = find_section_by_name_mut(children, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn merge_sections_array(target: &mut serde_json::Value, overlay: serde_json::Value) {
+    let (Some(target_arr), serde_json::Value::Array(overlay_arr)) = (target.as_array_mut(), overlay)
+    else {
+        return;
+    };
+    for overlay_sec in overlay_arr {
+        let overlay_id = overlay_sec
+            .as_object()
+            .and_then(|m| m.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let overlay_name = overlay_sec
+            .as_object()
+            .and_then(|m| m.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref id) = overlay_id {
+            if let Some(existing) = find_section_by_id_mut(target_arr, id) {
+                deep_merge_json(existing, overlay_sec, false);
+                continue;
+            }
+        } else if let Some(ref name) = overlay_name {
+            if let Some(existing) = find_section_by_name_mut(target_arr, name) {
+                deep_merge_json(existing, overlay_sec, false);
+                continue;
+            }
+        }
+        target_arr.push(normalize_json_keys(overlay_sec, false));
     }
 }
 
@@ -967,7 +1112,8 @@ fn normalize_json_keys(val: serde_json::Value, preserve_keys: bool) -> serde_jso
 fn is_additive_array_field(key: &str) -> bool {
     matches!(
         key,
-        "files"
+        "sections"
+            | "files"
             | "filesGlob"
             | "dirs"
             | "registry"

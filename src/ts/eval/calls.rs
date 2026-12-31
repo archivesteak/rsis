@@ -1,20 +1,25 @@
-//! Compile-time function dispatch, argument binding, recursion guards, and mutating array methods.
+//! Compile-time function dispatch, argument binding, and recursion guards.
+//!
+//! Because `EvalValue::Array` and `EvalValue::Object` are `Rc<RefCell<...>>`-backed reference
+//! values (`ARCH-TS-04`), in-place mutations (`push`, `pop`, `reverse`, `sort`, `Object.assign`,
+//! member assignments) naturally propagate through aliases and helper function parameters.
 
 use oxc_ast::ast::{Argument, ArrowFunctionBody, CallExpression, Expression, FormalParameters};
 use oxc_span::Span;
 
+use super::builtins::is_static_builtin;
 use super::value::js_parse_int;
 use super::{
     BuiltinHelper, ClosureFn, ControlFlow, EvalEngine, EvalErr, EvalValue, FnAst, ModuleId, ScopeId,
 };
 use crate::ts::error::TsError;
-use crate::ts::lower_vm::unwrap_ts_expr;
+use crate::ts::lower::unwrap_ts_expr;
 
 // Unlike loops, recursive helper calls can exhaust the Rust stack before the step budget.
 const MAX_HELPER_DEPTH: usize = 32;
 
 impl<'a> EvalEngine<'a, '_> {
-    fn eval_call_args(
+    pub(super) fn eval_call_args(
         &mut self,
         mid: ModuleId,
         call: &'a CallExpression<'a>,
@@ -24,7 +29,15 @@ impl<'a> EvalEngine<'a, '_> {
         for arg in &call.arguments {
             match arg {
                 Argument::SpreadElement(sp) => match self.eval_expr(mid, &sp.argument, env)? {
-                    EvalValue::Array(items) => out.extend(items),
+                    EvalValue::Array(arr) => {
+                        let items = arr.borrow().items.clone();
+                        self.check_collection_alloc(
+                            mid,
+                            sp.span,
+                            out.len().saturating_add(items.len()),
+                        )?;
+                        out.extend(items);
+                    }
                     _ => {
                         return Err(TsError::eval(
                             self.span(mid, sp.span),
@@ -55,15 +68,12 @@ impl<'a> EvalEngine<'a, '_> {
         if let Expression::StaticMemberExpression(mem) = callee {
             let method = mem.property.name.as_str();
             if let Expression::Identifier(obj_id) = unwrap_ts_expr(&mem.object) {
-                if self.bindings.get(env, obj_id.name.as_str()).is_none() {
+                let ns = obj_id.name.as_str();
+                if self.bindings.get(env, ns).is_none() && is_static_builtin(ns, method) {
                     let args = self.eval_call_args(mid, call, env)?;
-                    if let Some(res) = self.eval_static_builtin_call(
-                        mid,
-                        obj_id.name.as_str(),
-                        method,
-                        &args,
-                        call.span,
-                    )? {
+                    if let Some(res) =
+                        self.eval_static_builtin_call(mid, ns, method, &args, call.span)?
+                    {
                         return Ok(res);
                     }
                 }
@@ -85,37 +95,19 @@ impl<'a> EvalEngine<'a, '_> {
             let args = self.eval_call_args(mid, call, env)?;
 
             // Object method stored as function value
-            if let EvalValue::Object(ref map) = receiver {
-                if let Some(prop_val) = map.get(method) {
+            if let EvalValue::Object(ref obj) = receiver {
+                let prop_val = obj.borrow().entries.get(method).cloned();
+                if let Some(prop_val) = prop_val {
                     if call.optional && prop_val.is_nullish() {
                         return Ok(EvalValue::Undefined);
                     }
-                    return self.invoke_value(mid, prop_val.clone(), args, call.span);
+                    return self.invoke_value(mid, prop_val, args, call.span);
                 }
                 if method == "toString" {
                     return Ok(EvalValue::String("[object Object]".to_string()));
                 }
                 if call.optional {
                     return Ok(EvalValue::Undefined);
-                }
-            }
-
-            // Mutating `Array.push` / `Array.pop` write back to identifier bindings
-            if matches!(method, "push" | "pop") {
-                if let EvalValue::Array(mut arr) = receiver {
-                    let ret = match method {
-                        "push" => {
-                            arr.extend(args);
-                            EvalValue::Number(arr.len() as f64)
-                        }
-                        "pop" => arr.pop().unwrap_or(EvalValue::Undefined),
-                        _ => unreachable!(),
-                    };
-                    if let Expression::Identifier(id) = unwrap_ts_expr(&mem.object) {
-                        self.bindings
-                            .set_existing(env, id.name.as_str(), EvalValue::Array(arr));
-                    }
-                    return Ok(ret);
                 }
             }
 
@@ -161,6 +153,18 @@ impl<'a> EvalEngine<'a, '_> {
                 let radix = args.get(1).and_then(EvalValue::to_number);
                 Ok(EvalValue::Number(js_parse_int(&s, radix)))
             }
+            EvalValue::Builtin(BuiltinHelper::ErrorCtor) => {
+                let msg = args
+                    .first()
+                    .filter(|v| !matches!(v, EvalValue::Undefined))
+                    .map(EvalValue::to_js_string)
+                    .unwrap_or_default();
+                let mut map = indexmap::IndexMap::new();
+                map.insert("name".to_string(), EvalValue::String("Error".to_string()));
+                map.insert("message".to_string(), EvalValue::String(msg));
+                Ok(EvalValue::object(map))
+            }
+            EvalValue::Builtin(BuiltinHelper::ConsoleNoop) => Ok(EvalValue::Undefined),
             EvalValue::Function(closure) => {
                 if self.call_depth >= MAX_HELPER_DEPTH {
                     return Err(TsError::eval(
@@ -245,7 +249,7 @@ impl<'a> EvalEngine<'a, '_> {
             } else {
                 Vec::new()
             };
-            self.bind_pattern(mid, &rest.rest.argument, EvalValue::Array(tail), env)?;
+            self.bind_pattern(mid, &rest.rest.argument, EvalValue::array(tail), env)?;
         }
         Ok(())
     }

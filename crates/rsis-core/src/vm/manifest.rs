@@ -1,30 +1,47 @@
 //! Binary [`RsisManifest`] schema: pages, sections, localized templates, UI colors, uninstaller,
-//! and compiled [`VmModule`].
+//! upgrade plans, and compiled [`VmModule`].
 //!
-//! Zero `serde` / `thiserror` dependency under `stub-core`; serializes cleanly via
-//! [`CursorWriter`] / [`CursorReader`] with hard safety caps.
+//! Zero `serde` / `thiserror` dependency with `default-features = false`; serializes cleanly via
+//! [`CursorWriter`] / [`CursorReader`] with TLV-framed trailing extensions and hard safety caps.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
     BgFont, CallbackKind, ContainerError, CtlColorsSpec, CursorReader, CursorWriter,
-    CustomControlKind, LayoutNode, PageKind, RegRoot, COLOR_BTNFACE,
+    CustomControlKind, LayoutNode, PageKind, RegRoot, COLOR_BTNFACE, TLV_FLAG_CRITICAL,
 };
 
-use super::isa::{KnownFolderId, VmModule};
+use super::isa::{KnownFolderId, LegacyMigrationPolicy, UpgradeMode, VmInstr, VmModule};
 use super::ui_strings::UI_STRING_COUNT;
-use crate::identity::{RsisAppIdentity, MANIFEST_IDENTITY_MAGIC};
+use crate::identity::{
+    RsisAppIdentity, MANIFEST_IDENTITY_MAGIC, MAX_AUTHORIZED_SPKI_KEYS, MAX_IDENTITY_STR_LEN,
+};
 
-/// Binary magic header for an encoded [`RsisManifest`] (`"RSISMAN\x01"`).
-const MANIFEST_MAGIC: [u8; 8] = *b"RSISMAN\x01";
+/// Legacy binary magic header for an unframed v1 [`RsisManifest`] (`"RSISMAN\x01"`).
+const MANIFEST_MAGIC_V1: [u8; 8] = *b"RSISMAN\x01";
+
+/// Current binary magic header for a TLV-framed v2 [`RsisManifest`] (`"RSISMAN\x02"`).
+const MANIFEST_MAGIC_V2: [u8; 8] = *b"RSISMAN\x02";
 
 /// Legacy v1 trailing extension magic for native MUI2 UI metadata (`"RSISUI\x01\0"`).
 const MANIFEST_UI_V1_MAGIC: [u8; 8] = *b"RSISUI\x01\0";
 
-/// v2 trailing extension magic carrying MUI2 metadata, Flex/Grid layout, D2D/WIC styling,
-/// window chrome (dark mode, Windows 11 Mica/Acrylic, rounded corners, custom size, resizing).
+/// Legacy v2 trailing extension magic for MUI2 metadata (`"RSISUI\x02\0"`).
 const MANIFEST_UI_V2_MAGIC: [u8; 8] = *b"RSISUI\x02\0";
+
+/// TLV extension tag carrying build-time [`RsisAppIdentity`] inside `RSISMAN\x02`.
+pub const MANIFEST_TLV_TAG_IDENTITY: [u8; 4] = *b"RSID";
+
+/// TLV extension tag carrying [`ManifestMui2Meta`] v2 payload inside `RSISMAN\x02`.
+pub const MANIFEST_TLV_TAG_UI_V2: [u8; 4] = *b"UI02";
+
+/// TLV extension tag carrying structured [`ManifestUpgradePlan`] table inside `RSISMAN\x02`.
+pub const MANIFEST_TLV_TAG_UPGRADE_PLANS: [u8; 4] = *b"UPGD";
+
+const MAX_TLV_EXT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UPGRADE_PLANS: usize = 256;
+const MAX_UPGRADE_CLOSE_PROCS: usize = 256;
 
 const MAX_TEMPLATE_PARTS: usize = 65_536;
 const MAX_STRING_LEN: usize = 16 * 1024 * 1024;
@@ -74,13 +91,13 @@ impl StringTemplate {
         self.0.is_empty()
     }
 
-    pub fn write_to(&self, w: &mut CursorWriter) {
-        w.write_u32(self.0.len() as u32);
+    pub fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        w.try_write_count(self.0.len(), "StringTemplate")?;
         for part in &self.0 {
             match part {
                 TemplatePart::Literal(s) => {
                     w.write_u8(0);
-                    w.write_str(s);
+                    w.try_write_str(s)?;
                 }
                 TemplatePart::Global(slot) => {
                     w.write_u8(1);
@@ -96,6 +113,7 @@ impl StringTemplate {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
@@ -126,14 +144,18 @@ impl StringTemplate {
     }
 }
 
-fn write_opt_template(w: &mut CursorWriter, opt: Option<&StringTemplate>) {
+fn write_opt_template(
+    w: &mut CursorWriter,
+    opt: Option<&StringTemplate>,
+) -> Result<(), ContainerError> {
     match opt {
         Some(t) => {
             w.write_bool(true);
-            t.write_to(w);
+            t.write_to(w)?;
         }
         None => w.write_bool(false),
     }
+    Ok(())
 }
 
 fn read_opt_template(r: &mut CursorReader<'_>) -> Result<Option<StringTemplate>, ContainerError> {
@@ -474,15 +496,15 @@ pub struct ControlStyleMeta {
 }
 
 impl ControlStyleMeta {
-    fn write_to(&self, w: &mut CursorWriter) {
-        w.write_opt_str(self.font_name.as_deref());
+    fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        w.try_write_opt_str(self.font_name.as_deref())?;
         w.write_u16(self.font_size);
         w.write_bool(self.bold);
         write_opt_u32(w, self.color);
         write_opt_u32(w, self.bg_color);
         w.write_bool(self.bg_transparent);
-        write_opt_template(w, self.placeholder.as_ref());
-        write_opt_template(w, self.tooltip.as_ref());
+        write_opt_template(w, self.placeholder.as_ref())?;
+        write_opt_template(w, self.tooltip.as_ref())?;
         w.write_u16(self.border_radius);
         write_opt_u32(w, self.border_color);
         write_opt_u32(w, self.gradient_to);
@@ -495,6 +517,7 @@ impl ControlStyleMeta {
         w.write_bool(self.marquee);
         w.write_bool(self.initially_disabled);
         w.write_bool(self.initially_hidden);
+        Ok(())
     }
 
     fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
@@ -627,7 +650,7 @@ impl Default for ManifestMui2Meta {
 }
 
 impl ManifestMui2Meta {
-    fn write_to_v2(&self, w: &mut CursorWriter) {
+    fn write_to_v2(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
         w.write_u32(self.bg_color);
         w.write_u32(self.text_color);
         w.write_bool(self.header_transparent);
@@ -646,30 +669,31 @@ impl ManifestMui2Meta {
         write_opt_u32(w, self.accent_color);
         write_opt_u32(w, self.welcome_image_asset);
         write_opt_u32(w, self.header_image_asset);
-        w.write_u32(self.pages.len() as u32);
+        w.try_write_count(self.pages.len(), "manifest.mui2.pages")?;
         for p in &self.pages {
-            write_opt_template(w, p.header_title.as_ref());
-            write_opt_template(w, p.header_subtitle.as_ref());
+            write_opt_template(w, p.header_title.as_ref())?;
+            write_opt_template(w, p.header_subtitle.as_ref())?;
             w.write_bool(p.full_window);
             w.write_bool(p.finish_run_checked);
             w.write_bool(p.finish_readme_checked);
-            write_opt_template(w, p.finish_link_url.as_ref());
+            write_opt_template(w, p.finish_link_url.as_ref())?;
             match &p.layout {
                 Some(l) => {
                     w.write_bool(true);
-                    l.write_to(w);
+                    l.write_to(w)?;
                 }
                 None => w.write_bool(false),
             }
-            w.write_u32(p.control_styles.len() as u32);
+            w.try_write_count(p.control_styles.len(), "manifest.mui2.control_styles")?;
             for cs in &p.control_styles {
-                cs.write_to(w);
+                cs.write_to(w)?;
             }
         }
-        w.write_u32(self.section_descriptions.len() as u32);
+        w.try_write_count(self.section_descriptions.len(), "manifest.mui2.sections")?;
         for desc in &self.section_descriptions {
-            write_opt_template(w, desc.as_ref());
+            write_opt_template(w, desc.as_ref())?;
         }
+        Ok(())
     }
 
     fn read_from_v1(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
@@ -788,6 +812,98 @@ impl ManifestMui2Meta {
     }
 }
 
+/// Structured upgrade plan stored in [`RsisManifest::upgrade_plans`] and invoked via
+/// `HostOp::UpgradePrevious(plan_idx)` (eliminating the legacy 11-argument positional stack ABI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ManifestUpgradePlan {
+    pub mode: UpgradeMode,
+    pub registry_root: RegRoot,
+    pub registry_subkey: StringTemplate,
+    pub close_processes: Vec<StringTemplate>,
+    pub process_close_timeout_ms: u32,
+    pub uninstaller_rel_path: String,
+    pub verify_publisher: bool,
+    pub legacy_migration: LegacyMigrationPolicy,
+    pub allow_downgrade: bool,
+    pub authorized_spki_sha256: Vec<String>,
+    pub verify_target: String,
+}
+
+impl ManifestUpgradePlan {
+    fn write_to(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        w.write_u8(self.mode.to_u8());
+        w.write_u8(self.registry_root.to_u8());
+        self.registry_subkey.write_to(w)?;
+        w.try_write_count(self.close_processes.len(), "upgrade_plan.close_processes")?;
+        for p in &self.close_processes {
+            p.write_to(w)?;
+        }
+        w.write_u32(self.process_close_timeout_ms);
+        w.try_write_str(&self.uninstaller_rel_path)?;
+        w.write_bool(self.verify_publisher);
+        w.write_u8(self.legacy_migration.to_u8());
+        w.write_bool(self.allow_downgrade);
+        w.try_write_count(
+            self.authorized_spki_sha256.len(),
+            "upgrade_plan.authorized_spki",
+        )?;
+        for key in &self.authorized_spki_sha256 {
+            w.try_write_str(key)?;
+        }
+        w.try_write_str(&self.verify_target)?;
+        Ok(())
+    }
+
+    fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
+        let mode_raw = r.read_u8()?;
+        let mode = UpgradeMode::from_u8(mode_raw).ok_or(ContainerError::InvalidEnum {
+            kind: "UpgradeMode",
+            value: mode_raw as u32,
+        })?;
+        let root_raw = r.read_u8()?;
+        let registry_root = RegRoot::from_u8(root_raw).ok_or(ContainerError::InvalidEnum {
+            kind: "RegRoot",
+            value: root_raw as u32,
+        })?;
+        let registry_subkey = StringTemplate::read_from(r)?;
+        let proc_count = r.read_count(MAX_UPGRADE_CLOSE_PROCS, "upgrade_plan.close_processes")?;
+        let mut close_processes = Vec::with_capacity(proc_count.min(32));
+        for _ in 0..proc_count {
+            close_processes.push(StringTemplate::read_from(r)?);
+        }
+        let process_close_timeout_ms = r.read_u32()?;
+        let uninstaller_rel_path = r.read_str(4096)?;
+        let verify_publisher = r.read_bool()?;
+        let leg_raw = r.read_u8()?;
+        let legacy_migration =
+            LegacyMigrationPolicy::from_u8(leg_raw).ok_or(ContainerError::InvalidEnum {
+                kind: "LegacyMigrationPolicy",
+                value: leg_raw as u32,
+            })?;
+        let allow_downgrade = r.read_bool()?;
+        let key_count = r.read_count(MAX_AUTHORIZED_SPKI_KEYS, "upgrade_plan.authorized_spki")?;
+        let mut authorized_spki_sha256 = Vec::with_capacity(key_count.min(16));
+        for _ in 0..key_count {
+            authorized_spki_sha256.push(r.read_str(128)?);
+        }
+        let verify_target = r.read_str(MAX_IDENTITY_STR_LEN)?;
+        Ok(Self {
+            mode,
+            registry_root,
+            registry_subkey,
+            close_processes,
+            process_close_timeout_ms,
+            uninstaller_rel_path,
+            verify_publisher,
+            legacy_migration,
+            allow_downgrade,
+            authorized_spki_sha256,
+            verify_target,
+        })
+    }
+}
+
 /// Complete binary manifest stored at the start of an `RSISPAK` v1 container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -811,13 +927,16 @@ pub struct RsisManifest {
     pub uninstaller: Option<UninstallerPayload>,
     pub vm: VmModule,
     /// Optional build-time signed cryptographic application identity (app ID, version,
-    /// authorized publisher SPKI keys, downgrade policy). Embedded in `RSISPAK` and covered
-    /// by the executable's PE Authenticode signature.
+    /// authorized publisher SPKI keys, downgrade policy). Also replicated in the uncompressed
+    /// pre-manifest `RSISPAK` TLV metadata block for O(1) codec-agnostic inspection.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub identity: Option<RsisAppIdentity>,
-    /// Optional native MUI2 page/header/description metadata (`RSISUI\x02\0` trailing extension).
+    /// Optional native MUI2 page/header/description metadata (TLV `UI02` extension).
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub mui2_meta: Option<ManifestMui2Meta>,
+    /// Structured upgrade plans referenced by `HostOp::UpgradePrevious(plan_idx)` (TLV `UPGD`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub upgrade_plans: Vec<ManifestUpgradePlan>,
 }
 
 impl Default for RsisManifest {
@@ -843,26 +962,34 @@ impl Default for RsisManifest {
             vm: VmModule::new(),
             identity: None,
             mui2_meta: None,
+            upgrade_plans: Vec::new(),
         }
     }
 }
 
 impl RsisManifest {
-    /// Encode this manifest into deterministic binary bytes (`RSISMAN\x01` + LE fields).
-    pub fn encode(&self) -> Vec<u8> {
+    /// Validate and encode this manifest into deterministic TLV-framed `RSISMAN\x02` binary bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, ContainerError> {
+        self.validate()?;
+        self.encode_unchecked()
+    }
+
+    /// Encode this manifest into `RSISMAN\x02` binary bytes without running `self.validate()`
+    /// (intended for negative decode/validation tests).
+    pub fn encode_unchecked(&self) -> Result<Vec<u8>, ContainerError> {
         let mut w = CursorWriter::with_capacity(4096);
-        w.write_bytes(&MANIFEST_MAGIC);
+        w.write_bytes(&MANIFEST_MAGIC_V2);
 
         w.write_u32(self.ui_flags);
-        write_opt_template(&mut w, self.install_dir_default.as_ref());
-        w.write_opt_str(self.install_dir_auto_append.as_deref());
+        write_opt_template(&mut w, self.install_dir_default.as_ref())?;
+        w.try_write_opt_str(self.install_dir_auto_append.as_deref())?;
 
         match &self.install_dir_reg {
             Some(reg) => {
                 w.write_bool(true);
                 w.write_u8(reg.root.to_u8());
-                w.write_str(&reg.subkey);
-                w.write_str(&reg.value_name);
+                w.try_write_str(&reg.subkey)?;
+                w.try_write_str(&reg.value_name)?;
             }
             None => w.write_bool(false),
         }
@@ -880,7 +1007,7 @@ impl RsisManifest {
         match &self.bg_font {
             Some(font) => {
                 w.write_bool(true);
-                font.write_to(&mut w);
+                font.write_to(&mut w)?;
             }
             None => w.write_bool(false),
         }
@@ -900,7 +1027,7 @@ impl RsisManifest {
 
         w.write_i32(self.license_bg);
 
-        w.write_u32(self.ctl_colors.len() as u32);
+        w.try_write_count(self.ctl_colors.len(), "manifest.ctl_colors")?;
         for cc in &self.ctl_colors {
             cc.write_to(&mut w);
         }
@@ -909,7 +1036,7 @@ impl RsisManifest {
             write_opt_u32(&mut w, cb);
         }
 
-        w.write_u32(self.pages.len() as u32);
+        w.try_write_count(self.pages.len(), "manifest.pages")?;
         for page in &self.pages {
             w.write_u8(page.kind.to_u8());
             w.write_i32(page.dlg_id);
@@ -917,35 +1044,35 @@ impl RsisManifest {
             write_opt_u32(&mut w, page.pre_func);
             write_opt_u32(&mut w, page.show_func);
             write_opt_u32(&mut w, page.leave_func);
-            write_opt_template(&mut w, page.caption.as_ref());
-            write_opt_template(&mut w, page.back_text.as_ref());
-            write_opt_template(&mut w, page.next_text.as_ref());
-            write_opt_template(&mut w, page.click_next_text.as_ref());
-            write_opt_template(&mut w, page.cancel_text.as_ref());
+            write_opt_template(&mut w, page.caption.as_ref())?;
+            write_opt_template(&mut w, page.back_text.as_ref())?;
+            write_opt_template(&mut w, page.next_text.as_ref())?;
+            write_opt_template(&mut w, page.click_next_text.as_ref())?;
+            write_opt_template(&mut w, page.cancel_text.as_ref())?;
             for parm in &page.parms {
-                write_opt_template(&mut w, parm.as_ref());
+                write_opt_template(&mut w, parm.as_ref())?;
             }
             match &page.license_body {
                 None => w.write_u8(0),
                 Some(LicenseBody::Text(t)) => {
                     w.write_u8(1);
-                    w.write_str(t);
+                    w.try_write_str(t)?;
                 }
                 Some(LicenseBody::Rtf(b)) => {
                     w.write_u8(2);
-                    w.write_len_bytes(b);
+                    w.try_write_len_bytes(b)?;
                 }
             }
             w.write_u16(page.dir_var_global);
-            w.write_u32(page.controls.len() as u32);
+            w.try_write_count(page.controls.len(), "manifest.page.controls")?;
             for ctrl in &page.controls {
-                w.write_str(&ctrl.id);
+                w.try_write_str(&ctrl.id)?;
                 w.write_u8(ctrl.kind.to_u8());
                 w.write_i16(ctrl.x);
                 w.write_i16(ctrl.y);
                 w.write_i16(ctrl.width);
                 w.write_i16(ctrl.height);
-                ctrl.text.write_to(&mut w);
+                ctrl.text.write_to(&mut w)?;
                 match ctrl.bind_global {
                     Some(g) => {
                         w.write_bool(true);
@@ -953,9 +1080,9 @@ impl RsisManifest {
                     }
                     None => w.write_bool(false),
                 }
-                w.write_u32(ctrl.options.len() as u32);
+                w.try_write_count(ctrl.options.len(), "manifest.control.options")?;
                 for opt in &ctrl.options {
-                    opt.write_to(&mut w);
+                    opt.write_to(&mut w)?;
                 }
                 w.write_u32(ctrl.flags);
                 write_opt_u32(&mut w, ctrl.on_change_func);
@@ -963,25 +1090,25 @@ impl RsisManifest {
             }
         }
 
-        w.write_u32(self.sections.len() as u32);
+        w.try_write_count(self.sections.len(), "manifest.sections")?;
         for sec in &self.sections {
-            sec.name.write_to(&mut w);
+            sec.name.write_to(&mut w)?;
             w.write_u32(sec.flags);
             w.write_u32(sec.inst_types_mask);
             w.write_i64(sec.size_kb);
             write_opt_u32(&mut w, sec.func_id);
         }
 
-        w.write_u32(self.inst_types.len() as u32);
+        w.try_write_count(self.inst_types.len(), "manifest.inst_types")?;
         for it in &self.inst_types {
-            it.write_to(&mut w);
+            it.write_to(&mut w)?;
         }
-        write_opt_template(&mut w, self.custom_inst_type_text.as_ref());
+        write_opt_template(&mut w, self.custom_inst_type_text.as_ref())?;
 
-        w.write_u32(self.languages.len() as u32);
+        w.try_write_count(self.languages.len(), "manifest.languages")?;
         for lang in &self.languages {
             w.write_u16(lang.lang_id);
-            w.write_opt_str(lang.font_name.as_deref());
+            w.try_write_opt_str(lang.font_name.as_deref())?;
             match lang.font_size {
                 Some(sz) => {
                     w.write_bool(true);
@@ -991,9 +1118,9 @@ impl RsisManifest {
             }
             w.write_bool(lang.rtl);
             w.write_i32(lang.dlg_offset);
-            w.write_u32(lang.strings.len() as u32);
+            w.try_write_count(lang.strings.len(), "manifest.language.strings")?;
             for st in &lang.strings {
-                st.write_to(&mut w);
+                st.write_to(&mut w)?;
             }
             for slot in lang.builtin_slots {
                 write_opt_u32(&mut w, slot);
@@ -1018,25 +1145,41 @@ impl RsisManifest {
             }
         }
 
-        self.vm.write_body(&mut w);
+        self.vm.write_body(&mut w)?;
+
+        // TLV-framed trailing extensions (unknown non-critical extensions can be skipped cleanly).
         if let Some(ref id) = self.identity {
-            w.write_bytes(&MANIFEST_IDENTITY_MAGIC);
-            id.write_to(&mut w);
+            let mut ext = CursorWriter::with_capacity(128);
+            id.write_to(&mut ext)?;
+            w.try_write_tlv(MANIFEST_TLV_TAG_IDENTITY, 0, ext.as_slice())?;
         }
         if let Some(ref ui) = self.mui2_meta {
-            w.write_bytes(&MANIFEST_UI_V2_MAGIC);
-            ui.write_to_v2(&mut w);
+            let mut ext = CursorWriter::with_capacity(256);
+            ui.write_to_v2(&mut ext)?;
+            w.try_write_tlv(MANIFEST_TLV_TAG_UI_V2, 0, ext.as_slice())?;
         }
-        w.into_vec()
+        if !self.upgrade_plans.is_empty() {
+            let mut ext = CursorWriter::with_capacity(128);
+            ext.try_write_count(self.upgrade_plans.len(), "manifest.upgrade_plans")?;
+            for plan in &self.upgrade_plans {
+                plan.write_to(&mut ext)?;
+            }
+            w.try_write_tlv(MANIFEST_TLV_TAG_UPGRADE_PLANS, 0, ext.as_slice())?;
+        }
+        Ok(w.into_vec())
     }
 
-    /// Decode a binary `RsisManifest` produced by [`Self::encode`].
+    /// Decode a binary `RsisManifest` (`RSISMAN\x02` TLV-framed or legacy `RSISMAN\x01`).
     pub fn decode(bytes: &[u8]) -> Result<Self, ContainerError> {
         let mut r = CursorReader::new(bytes);
         let magic = r.read_array::<8>()?;
-        if magic != MANIFEST_MAGIC {
+        let is_v2 = if magic == MANIFEST_MAGIC_V2 {
+            true
+        } else if magic == MANIFEST_MAGIC_V1 {
+            false
+        } else {
             return Err(ContainerError::InvalidMagic);
-        }
+        };
 
         let ui_flags = r.read_u32()?;
         let install_dir_default = read_opt_template(&mut r)?;
@@ -1285,35 +1428,95 @@ impl RsisManifest {
         let vm = VmModule::read_body(&mut r)?;
         let mut identity = None;
         let mut mui2_meta = None;
-        while r.remaining() > 0 {
-            let tag = r.read_array::<8>()?;
-            if tag == MANIFEST_IDENTITY_MAGIC {
-                if identity.is_some() {
+        let mut upgrade_plans: Vec<ManifestUpgradePlan> = Vec::new();
+        let mut saw_upgrade_plans = false;
+
+        if is_v2 {
+            while r.remaining() > 0 {
+                let (tag, flags, payload) = r.read_tlv(MAX_TLV_EXT_BYTES)?;
+                if tag == MANIFEST_TLV_TAG_IDENTITY {
+                    if identity.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest identity extension block",
+                        ));
+                    }
+                    let mut pr = CursorReader::new(payload);
+                    let id = RsisAppIdentity::read_from(&mut pr)?;
+                    if pr.remaining() != 0 {
+                        return Err(ContainerError::InvalidLayout(
+                            "trailing bytes inside manifest RSID TLV",
+                        ));
+                    }
+                    identity = Some(id);
+                } else if tag == MANIFEST_TLV_TAG_UI_V2 {
+                    if mui2_meta.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest UI metadata extension block",
+                        ));
+                    }
+                    let mut pr = CursorReader::new(payload);
+                    let ui = ManifestMui2Meta::read_from_v2(&mut pr)?;
+                    if pr.remaining() != 0 {
+                        return Err(ContainerError::InvalidLayout(
+                            "trailing bytes inside manifest UI02 TLV",
+                        ));
+                    }
+                    mui2_meta = Some(ui);
+                } else if tag == MANIFEST_TLV_TAG_UPGRADE_PLANS {
+                    if saw_upgrade_plans {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest upgrade plans extension block",
+                        ));
+                    }
+                    saw_upgrade_plans = true;
+                    let mut pr = CursorReader::new(payload);
+                    let count = pr.read_count(MAX_UPGRADE_PLANS, "manifest.upgrade_plans")?;
+                    upgrade_plans = Vec::with_capacity(count.min(16));
+                    for _ in 0..count {
+                        upgrade_plans.push(ManifestUpgradePlan::read_from(&mut pr)?);
+                    }
+                    if pr.remaining() != 0 {
+                        return Err(ContainerError::InvalidLayout(
+                            "trailing bytes inside manifest UPGD TLV",
+                        ));
+                    }
+                } else if (flags & TLV_FLAG_CRITICAL) != 0 {
                     return Err(ContainerError::InvalidLayout(
-                        "duplicate manifest identity extension block",
+                        "unknown critical manifest TLV extension",
                     ));
                 }
-                identity = Some(RsisAppIdentity::read_from(&mut r)?);
-            } else if tag == MANIFEST_UI_V1_MAGIC {
-                if mui2_meta.is_some() {
-                    return Err(ContainerError::InvalidLayout(
-                        "duplicate manifest UI metadata extension block",
-                    ));
+            }
+        } else {
+            while r.remaining() > 0 {
+                let tag = r.read_array::<8>()?;
+                if tag == MANIFEST_IDENTITY_MAGIC {
+                    if identity.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest identity extension block",
+                        ));
+                    }
+                    identity = Some(RsisAppIdentity::read_from(&mut r)?);
+                } else if tag == MANIFEST_UI_V1_MAGIC {
+                    if mui2_meta.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest UI metadata extension block",
+                        ));
+                    }
+                    mui2_meta = Some(ManifestMui2Meta::read_from_v1(&mut r)?);
+                } else if tag == MANIFEST_UI_V2_MAGIC {
+                    if mui2_meta.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate manifest UI metadata extension block",
+                        ));
+                    }
+                    mui2_meta = Some(ManifestMui2Meta::read_from_v2(&mut r)?);
+                } else {
+                    return Err(ContainerError::InvalidMagic);
                 }
-                mui2_meta = Some(ManifestMui2Meta::read_from_v1(&mut r)?);
-            } else if tag == MANIFEST_UI_V2_MAGIC {
-                if mui2_meta.is_some() {
-                    return Err(ContainerError::InvalidLayout(
-                        "duplicate manifest UI metadata extension block",
-                    ));
-                }
-                mui2_meta = Some(ManifestMui2Meta::read_from_v2(&mut r)?);
-            } else {
-                return Err(ContainerError::InvalidMagic);
             }
         }
 
-        Ok(Self {
+        let manifest = Self {
             ui_flags,
             install_dir_default,
             install_dir_auto_append,
@@ -1334,6 +1537,199 @@ impl RsisManifest {
             vm,
             identity,
             mui2_meta,
-        })
+            upgrade_plans,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Validate all structural cross-references in this manifest (embedded [`VmModule`], callback /
+    /// page / control / section function IDs, global slot indices, language string slots,
+    /// `mui2_meta` parallel-array lengths, and layout control indices).
+    pub fn validate(&self) -> Result<(), ContainerError> {
+        self.vm.validate()?;
+        let func_len = self.vm.functions.len();
+        let num_globals = self.num_globals;
+        let min_lang_strings = self.languages.iter().map(|l| l.strings.len()).min();
+
+        let check_fn = |opt: Option<u32>, err: &'static str| -> Result<(), ContainerError> {
+            if let Some(fid) = opt {
+                if (fid as usize) >= func_len {
+                    return Err(ContainerError::InvalidLayout(err));
+                }
+            }
+            Ok(())
+        };
+
+        let check_global = |slot: u16, err: &'static str| -> Result<(), ContainerError> {
+            if slot >= num_globals {
+                return Err(ContainerError::InvalidLayout(err));
+            }
+            Ok(())
+        };
+
+        let check_template = |tpl: &StringTemplate| -> Result<(), ContainerError> {
+            for part in &tpl.0 {
+                match *part {
+                    TemplatePart::Global(slot) => {
+                        check_global(slot, "TemplatePart::Global exceeds manifest num_globals")?;
+                    }
+                    TemplatePart::LangStr(slot) => {
+                        if let Some(lang_len) = min_lang_strings {
+                            if (slot as usize) >= lang_len {
+                                return Err(ContainerError::InvalidLayout(
+                                    "TemplatePart::LangStr exceeds manifest language string table",
+                                ));
+                            }
+                        }
+                    }
+                    TemplatePart::Literal(_) | TemplatePart::KnownFolder(_) => {}
+                }
+            }
+            Ok(())
+        };
+
+        let check_opt_template = |opt: Option<&StringTemplate>| -> Result<(), ContainerError> {
+            if let Some(tpl) = opt {
+                check_template(tpl)?;
+            }
+            Ok(())
+        };
+
+        // Check global slots referenced inside VM instructions.
+        for func in &self.vm.functions {
+            for instr in &func.code {
+                match *instr {
+                    VmInstr::LoadGlobal(slot) | VmInstr::StoreGlobal(slot) => {
+                        check_global(
+                            slot,
+                            "VM LoadGlobal/StoreGlobal exceeds manifest num_globals",
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        check_opt_template(self.install_dir_default.as_ref())?;
+        check_opt_template(self.custom_inst_type_text.as_ref())?;
+
+        for cb in self.callbacks {
+            check_fn(cb, "manifest callback references out-of-range function ID")?;
+        }
+        for page in &self.pages {
+            check_fn(
+                page.pre_func,
+                "manifest page pre_func references out-of-range function ID",
+            )?;
+            check_fn(
+                page.show_func,
+                "manifest page show_func references out-of-range function ID",
+            )?;
+            check_fn(
+                page.leave_func,
+                "manifest page leave_func references out-of-range function ID",
+            )?;
+            check_opt_template(page.caption.as_ref())?;
+            check_opt_template(page.back_text.as_ref())?;
+            check_opt_template(page.next_text.as_ref())?;
+            check_opt_template(page.click_next_text.as_ref())?;
+            check_opt_template(page.cancel_text.as_ref())?;
+            for parm in &page.parms {
+                check_opt_template(parm.as_ref())?;
+            }
+            if num_globals > 0 && page.dir_var_global >= num_globals {
+                return Err(ContainerError::InvalidLayout(
+                    "manifest page dir_var_global exceeds manifest num_globals",
+                ));
+            }
+            for ctrl in &page.controls {
+                check_template(&ctrl.text)?;
+                if let Some(g) = ctrl.bind_global {
+                    check_global(
+                        g,
+                        "manifest control bind_global exceeds manifest num_globals",
+                    )?;
+                }
+                for opt in &ctrl.options {
+                    check_template(opt)?;
+                }
+                check_fn(
+                    ctrl.on_change_func,
+                    "manifest control on_change_func references out-of-range function ID",
+                )?;
+                check_fn(
+                    ctrl.on_click_func,
+                    "manifest control on_click_func references out-of-range function ID",
+                )?;
+            }
+        }
+        for sec in &self.sections {
+            check_template(&sec.name)?;
+            check_fn(
+                sec.func_id,
+                "manifest section func_id references out-of-range function ID",
+            )?;
+        }
+        for it in &self.inst_types {
+            check_template(it)?;
+        }
+        for lang in &self.languages {
+            let str_len = lang.strings.len();
+            for st in &lang.strings {
+                check_template(st)?;
+            }
+            for slot in lang.builtin_slots {
+                if let Some(idx) = slot {
+                    if (idx as usize) >= str_len {
+                        return Err(ContainerError::InvalidLayout(
+                            "manifest language builtin_slot exceeds language strings length",
+                        ));
+                    }
+                }
+            }
+        }
+        for plan in &self.upgrade_plans {
+            check_template(&plan.registry_subkey)?;
+            for proc_tpl in &plan.close_processes {
+                check_template(proc_tpl)?;
+            }
+        }
+        if let Some(ref mui2) = self.mui2_meta {
+            if !mui2.pages.is_empty() && mui2.pages.len() != self.pages.len() {
+                return Err(ContainerError::InvalidLayout(
+                    "manifest mui2_meta.pages length does not match manifest.pages length",
+                ));
+            }
+            if !mui2.section_descriptions.is_empty()
+                && mui2.section_descriptions.len() != self.sections.len()
+            {
+                return Err(ContainerError::InvalidLayout(
+                    "manifest mui2_meta.section_descriptions length does not match manifest.sections length",
+                ));
+            }
+            for (page, pmeta) in self.pages.iter().zip(mui2.pages.iter()) {
+                check_opt_template(pmeta.header_title.as_ref())?;
+                check_opt_template(pmeta.header_subtitle.as_ref())?;
+                check_opt_template(pmeta.finish_link_url.as_ref())?;
+                if pmeta.control_styles.len() > page.controls.len() {
+                    return Err(ContainerError::InvalidLayout(
+                        "manifest mui2_meta control_styles exceeds page.controls length",
+                    ));
+                }
+                for cs in &pmeta.control_styles {
+                    check_opt_template(cs.placeholder.as_ref())?;
+                    check_opt_template(cs.tooltip.as_ref())?;
+                }
+                if let Some(ref layout) = pmeta.layout {
+                    layout.validate()?;
+                    layout.validate_control_indices(page.controls.len())?;
+                }
+            }
+            for desc in &mui2.section_descriptions {
+                check_opt_template(desc.as_ref())?;
+            }
+        }
+        Ok(())
     }
 }

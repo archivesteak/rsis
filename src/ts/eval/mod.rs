@@ -28,10 +28,11 @@ mod modules;
 mod statements;
 mod value;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
@@ -51,6 +52,12 @@ pub(super) const MAX_EXPR_DEPTH: usize = 64;
 pub(super) const MAX_SOURCE_NESTING_DEPTH: usize = 192;
 /// Maximum nesting depth for JSON conversion / capture traversal.
 pub(super) const MAX_JSON_DEPTH: usize = 64;
+/// Maximum byte size allowed for a single compile-time string value (16 MiB).
+pub(super) const MAX_EVAL_STRING_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of elements allowed in a single compile-time array or object.
+pub(super) const MAX_COLLECTION_ITEMS: usize = 65_536;
+/// Default cumulative memory allocation budget during compile-time evaluation (64 MiB).
+pub const DEFAULT_MAX_EVAL_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum module file size in bytes by default (16 MiB).
 pub const DEFAULT_MAX_MODULE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -63,6 +70,8 @@ pub struct TsEvalOptions {
     pub defines: IndexMap<String, String>,
     /// Step budget for compile-time pure helper evaluation to prevent runaway loops.
     pub max_eval_steps: usize,
+    /// Cumulative allocation byte budget for compile-time string/collection creation.
+    pub max_eval_bytes: usize,
     /// Maximum local relative import nesting depth.
     pub max_import_depth: usize,
     /// Maximum byte size allowed for any single entry or imported module file.
@@ -74,6 +83,12 @@ pub struct TsEvalOptions {
     /// Defaults to `false` so host secrets are not captured into build outputs; explicit
     /// `defines` are always exposed in both `RSIS_DEFINES` and `process.env`.
     pub allow_host_env: bool,
+    /// When `true`, confine subsequent `lower_spec` host asset/resource/glob reads to the entry
+    /// project's canonical root directory (or `allowed_read_roots` if specified).
+    pub confine_host_reads: bool,
+    /// Optional explicit allowlist of canonical root directories permitted for host file reads
+    /// when lowering the evaluated [`InstallerSpec`].
+    pub allowed_read_roots: Vec<PathBuf>,
 }
 
 impl Default for TsEvalOptions {
@@ -82,10 +97,13 @@ impl Default for TsEvalOptions {
             base_dir: None,
             defines: IndexMap::new(),
             max_eval_steps: 200_000,
+            max_eval_bytes: DEFAULT_MAX_EVAL_BYTES,
             max_import_depth: 32,
             max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
             allow_parent_imports: false,
             allow_host_env: false,
+            confine_host_reads: false,
+            allowed_read_roots: Vec::new(),
         }
     }
 }
@@ -126,6 +144,13 @@ pub fn eval_ts_file(path: &Path, opts: &TsEvalOptions) -> Result<InstallerSpec, 
 
     if spec.base_dir.is_none() {
         spec.base_dir = opts.base_dir.clone().or(script_dir);
+    }
+    if !opts.allowed_read_roots.is_empty() {
+        spec.allowed_read_roots = opts.allowed_read_roots.clone();
+    } else if opts.confine_host_reads {
+        if let Some(root) = engine.import_root.clone() {
+            spec.allowed_read_roots = vec![root];
+        }
     }
     Ok(spec)
 }
@@ -168,6 +193,13 @@ pub fn eval_ts_str(
 
     if spec.base_dir.is_none() {
         spec.base_dir = opts.base_dir.clone();
+    }
+    if !opts.allowed_read_roots.is_empty() {
+        spec.allowed_read_roots = opts.allowed_read_roots.clone();
+    } else if opts.confine_host_reads {
+        if let Some(root) = engine.import_root.clone() {
+            spec.allowed_read_roots = vec![root];
+        }
     }
     Ok(spec)
 }
@@ -225,6 +257,104 @@ pub(super) enum BuiltinHelper {
     NumberCtor,
     BooleanCtor,
     ParseInt,
+    ErrorCtor,
+    ConsoleNoop,
+}
+
+/// Mutable reference-counted array payload with per-element source spans for diagnostics.
+#[derive(Debug, Clone)]
+pub(super) struct EvalArrayData<'a> {
+    pub(super) items: Vec<EvalValue<'a>>,
+    pub(super) item_spans: Vec<Option<(ModuleId, Span)>>,
+    pub(super) span: Option<(ModuleId, Span)>,
+}
+
+impl<'a> EvalArrayData<'a> {
+    pub(super) fn new(
+        items: Vec<EvalValue<'a>>,
+        item_spans: Vec<Option<(ModuleId, Span)>>,
+        span: Option<(ModuleId, Span)>,
+    ) -> Self {
+        Self {
+            items,
+            item_spans,
+            span,
+        }
+    }
+
+    pub(super) fn from_items(items: Vec<EvalValue<'a>>) -> Self {
+        let len = items.len();
+        Self {
+            items,
+            item_spans: vec![None; len],
+            span: None,
+        }
+    }
+
+    pub(super) fn push(&mut self, val: EvalValue<'a>, span: Option<(ModuleId, Span)>) {
+        self.items.push(val);
+        self.item_spans.push(span);
+    }
+
+    pub(super) fn pop(&mut self) -> Option<EvalValue<'a>> {
+        self.item_spans.pop();
+        self.items.pop()
+    }
+
+    pub(super) fn reverse(&mut self) {
+        self.items.reverse();
+        self.item_spans.reverse();
+    }
+}
+
+/// Mutable reference-counted object payload with per-property key & value spans for diagnostics.
+#[derive(Debug, Clone)]
+pub(super) struct EvalObjectData<'a> {
+    pub(super) entries: IndexMap<String, EvalValue<'a>>,
+    pub(super) key_spans: HashMap<String, (ModuleId, Span)>,
+    pub(super) val_spans: HashMap<String, (ModuleId, Span)>,
+    pub(super) span: Option<(ModuleId, Span)>,
+}
+
+impl<'a> EvalObjectData<'a> {
+    pub(super) fn new(
+        entries: IndexMap<String, EvalValue<'a>>,
+        key_spans: HashMap<String, (ModuleId, Span)>,
+        val_spans: HashMap<String, (ModuleId, Span)>,
+        span: Option<(ModuleId, Span)>,
+    ) -> Self {
+        Self {
+            entries,
+            key_spans,
+            val_spans,
+            span,
+        }
+    }
+
+    pub(super) fn from_entries(entries: IndexMap<String, EvalValue<'a>>) -> Self {
+        Self {
+            entries,
+            key_spans: HashMap::new(),
+            val_spans: HashMap::new(),
+            span: None,
+        }
+    }
+
+    pub(super) fn insert_spanned(
+        &mut self,
+        key: String,
+        val: EvalValue<'a>,
+        key_span: Option<(ModuleId, Span)>,
+        val_span: Option<(ModuleId, Span)>,
+    ) {
+        if let Some(ks) = key_span {
+            self.key_spans.insert(key.clone(), ks);
+        }
+        if let Some(vs) = val_span {
+            self.val_spans.insert(key.clone(), vs);
+        }
+        self.entries.insert(key, val);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -234,10 +364,41 @@ pub(super) enum EvalValue<'a> {
     Bool(bool),
     Number(f64),
     String(String),
-    Array(Vec<EvalValue<'a>>),
-    Object(IndexMap<String, EvalValue<'a>>),
+    Array(Rc<RefCell<EvalArrayData<'a>>>),
+    Object(Rc<RefCell<EvalObjectData<'a>>>),
     Function(Box<ClosureFn<'a>>),
     Builtin(BuiltinHelper),
+}
+
+impl<'a> EvalValue<'a> {
+    pub(super) fn array(items: Vec<EvalValue<'a>>) -> Self {
+        Self::Array(Rc::new(RefCell::new(EvalArrayData::from_items(items))))
+    }
+
+    pub(super) fn array_spanned(
+        items: Vec<EvalValue<'a>>,
+        item_spans: Vec<Option<(ModuleId, Span)>>,
+        span: Option<(ModuleId, Span)>,
+    ) -> Self {
+        Self::Array(Rc::new(RefCell::new(EvalArrayData::new(
+            items, item_spans, span,
+        ))))
+    }
+
+    pub(super) fn object(entries: IndexMap<String, EvalValue<'a>>) -> Self {
+        Self::Object(Rc::new(RefCell::new(EvalObjectData::from_entries(entries))))
+    }
+
+    pub(super) fn object_spanned(
+        entries: IndexMap<String, EvalValue<'a>>,
+        key_spans: HashMap<String, (ModuleId, Span)>,
+        val_spans: HashMap<String, (ModuleId, Span)>,
+        span: Option<(ModuleId, Span)>,
+    ) -> Self {
+        Self::Object(Rc::new(RefCell::new(EvalObjectData::new(
+            entries, key_spans, val_spans, span,
+        ))))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -296,6 +457,7 @@ pub(super) struct EvalEngine<'a, 'o> {
     pub(in crate::ts::eval) bindings: Bindings<'a>,
     pub(super) declared_globals: HashSet<String>,
     pub(super) steps: usize,
+    pub(super) alloc_bytes: usize,
     pub(super) call_depth: usize,
     pub(super) expr_depth: usize,
     pub(super) synth_fn_counter: Cell<usize>,
@@ -317,6 +479,7 @@ impl<'a, 'o> EvalEngine<'a, 'o> {
             bindings: Bindings::default(),
             declared_globals: HashSet::new(),
             steps: 0,
+            alloc_bytes: 0,
             call_depth: 0,
             expr_depth: 0,
             synth_fn_counter: Cell::new(0),
@@ -341,6 +504,62 @@ impl<'a, 'o> EvalEngine<'a, 'o> {
             ));
         }
         Ok(())
+    }
+
+    /// Charge `bytes` against the cumulative uncatchable evaluation memory budget.
+    pub(super) fn charge_bytes(
+        &mut self,
+        mid: ModuleId,
+        span: Span,
+        bytes: usize,
+    ) -> Result<(), TsError> {
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+        if self.alloc_bytes > self.opts.max_eval_bytes {
+            return Err(TsError::eval(
+                self.span(mid, span),
+                format!(
+                    "compile-time evaluation exceeded memory budget ({} bytes)",
+                    self.opts.max_eval_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enforce per-string byte cap and cumulative allocation budget before allocating a string.
+    pub(super) fn check_string_alloc(
+        &mut self,
+        mid: ModuleId,
+        span: Span,
+        len: usize,
+    ) -> Result<(), TsError> {
+        if len > MAX_EVAL_STRING_BYTES {
+            return Err(TsError::eval(
+                self.span(mid, span),
+                format!(
+                    "compile-time string size ({len} bytes) exceeds maximum ({MAX_EVAL_STRING_BYTES} bytes)"
+                ),
+            ));
+        }
+        self.charge_bytes(mid, span, len)
+    }
+
+    /// Enforce per-collection item cap and cumulative allocation budget before extending a collection.
+    pub(super) fn check_collection_alloc(
+        &mut self,
+        mid: ModuleId,
+        span: Span,
+        len: usize,
+    ) -> Result<(), TsError> {
+        if len > MAX_COLLECTION_ITEMS {
+            return Err(TsError::eval(
+                self.span(mid, span),
+                format!(
+                    "compile-time collection size ({len} items) exceeds maximum ({MAX_COLLECTION_ITEMS} items)"
+                ),
+            ));
+        }
+        self.charge_bytes(mid, span, len.saturating_mul(16))
     }
 
     pub(super) fn span(&self, mid: ModuleId, span: Span) -> TsSpan {

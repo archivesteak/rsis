@@ -47,6 +47,129 @@ fn default_true() -> bool {
     true
 }
 
+/// Helper schema type advertising either `0xRRGGBB` integers (`0..=0xFFFFFF`) or `"#RRGGBB"` hex strings.
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum ColorValueSchema {
+    /// 24-bit RGB integer (`0x000000..=0xFFFFFF`).
+    RgbInt(u32),
+    /// Hex color string (`"#RRGGBB"` or `"0xRRGGBB"`).
+    HexString(String),
+}
+
+/// Parse an RGB color from either `"#RRGGBB"`, `"0xRRGGBB"`, or `"RRGGBB"` hex string.
+pub fn parse_rgb_hex_str(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid RGB color '{raw}': expected '#RRGGBB' hex string or integer 0..=0xFFFFFF"
+        ));
+    }
+    u32::from_str_radix(hex, 16).map_err(|_| format!("invalid RGB color '{raw}'"))
+}
+
+/// Serde deserializer accepting either `u32` (`<= 0x00FF_FFFF`) or `"#RRGGBB"` / `"0xRRGGBB"` strings.
+mod serde_color {
+    use super::parse_rgb_hex_str;
+    use serde::de::{self, Deserializer, Visitor};
+    use std::fmt;
+
+    struct ColorVisitor;
+
+    impl<'de> Visitor<'de> for ColorVisitor {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an RGB color integer (0..=0xFFFFFF) or '#RRGGBB' hex string")
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<u32, E> {
+            if v > 0x00FF_FFFF {
+                return Err(E::custom(format!(
+                    "RGB color 0x{v:X} exceeds 24-bit maximum 0xFFFFFF (alpha channel is not supported)"
+                )));
+            }
+            Ok(v as u32)
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<u32, E> {
+            if !(0..=0x00FF_FFFF).contains(&v) {
+                return Err(E::custom(format!(
+                    "RGB color {v} out of range 0..=0xFFFFFF"
+                )));
+            }
+            Ok(v as u32)
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<u32, E> {
+            parse_rgb_hex_str(s).map_err(E::custom)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+        deserializer.deserialize_any(ColorVisitor)
+    }
+
+    pub fn deserialize_opt<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        struct OptColorVisitor;
+
+        impl<'de> Visitor<'de> for OptColorVisitor {
+            type Value = Option<u32>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("null, an RGB integer (0..=0xFFFFFF), or a '#RRGGBB' hex string")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Option<u32>, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Option<u32>, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Option<u32>, D2::Error> {
+                deserializer.deserialize_any(ColorVisitor).map(Some)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<u32>, E> {
+                ColorVisitor.visit_u64(v).map(Some)
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<u32>, E> {
+                ColorVisitor.visit_i64(v).map(Some)
+            }
+
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Option<u32>, E> {
+                ColorVisitor.visit_str(s).map(Some)
+            }
+        }
+
+        deserializer.deserialize_option(OptColorVisitor)
+    }
+}
+
+/// Serde wrapper value for a single RGB color field inside custom `MapAccess` visitors.
+struct ColorField(u32);
+
+impl<'de> Deserialize<'de> for ColorField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_color::deserialize(deserializer).map(Self)
+    }
+}
+
 /// Custom serde module for `IndexMap<String, IndexMap<u16, String>>` that encodes inner Win32
 /// `LANGID` keys as decimal strings (e.g. `"1033"`), required by TOML tables while preserving
 /// exact `u16` keys in Rust and Draft 2020-12 JSON Schema.
@@ -299,18 +422,47 @@ impl From<ExecutionLevelSpec> for ExecutionLevel {
 }
 
 /// Legacy DPI awareness setting (`notSet`, `false`, `true`, `perMonitor`, `explorer`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+///
+/// Accepts both string variants and TOML/JSON booleans (`true` / `false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum DpiAwareSpec {
     #[default]
-    #[serde(alias = "not_set", alias = "none")]
     NotSet,
     False,
     True,
-    #[serde(alias = "per_monitor")]
     PerMonitor,
     Explorer,
+}
+
+impl<'de> Deserialize<'de> for DpiAwareSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = DpiAwareSpec;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or one of 'notSet', 'false', 'true', 'perMonitor', 'explorer'")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v { DpiAwareSpec::True } else { DpiAwareSpec::False })
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "notSet" | "not_set" | "none" => Ok(DpiAwareSpec::NotSet),
+                    "false" => Ok(DpiAwareSpec::False),
+                    "true" => Ok(DpiAwareSpec::True),
+                    "perMonitor" | "per_monitor" => Ok(DpiAwareSpec::PerMonitor),
+                    "explorer" => Ok(DpiAwareSpec::Explorer),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["notSet", "false", "true", "perMonitor", "explorer"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 impl From<DpiAwareSpec> for DpiAware {
@@ -326,15 +478,40 @@ impl From<DpiAwareSpec> for DpiAware {
 }
 
 /// Long path awareness setting (`notSet`, `false`, `true`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+///
+/// Accepts both string variants and TOML/JSON booleans (`true` / `false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum LongPathAwareSpec {
     #[default]
-    #[serde(alias = "not_set", alias = "none")]
     NotSet,
     False,
     True,
+}
+
+impl<'de> Deserialize<'de> for LongPathAwareSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LongPathAwareSpec;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or one of 'notSet', 'false', 'true'")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v { LongPathAwareSpec::True } else { LongPathAwareSpec::False })
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "notSet" | "not_set" | "none" => Ok(LongPathAwareSpec::NotSet),
+                    "false" => Ok(LongPathAwareSpec::False),
+                    "true" => Ok(LongPathAwareSpec::True),
+                    other => Err(E::unknown_variant(other, &["notSet", "false", "true"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 impl From<LongPathAwareSpec> for LongPathAware {
@@ -1118,8 +1295,12 @@ impl CompressionSpec {
 }
 
 /// Supported OS compatibility list in the PE application manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Accepts preset strings (`"default"`, `"none"`, `"all"`), a direct OS token list
+/// (`["Win10", "Win11"]`), or the legacy `{ "explicit": ["Win10", "Win11"] }` form.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "SupportedOsListSchema"))]
 #[serde(rename_all = "camelCase")]
 pub enum SupportedOsListSpec {
     #[default]
@@ -1127,6 +1308,77 @@ pub enum SupportedOsListSpec {
     None,
     All,
     Explicit(Vec<String>),
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum SupportedOsListSchema {
+    Preset(SupportedOsPresetSchema),
+    List(Vec<String>),
+    LegacyExplicit { explicit: Vec<String> },
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+enum SupportedOsPresetSchema {
+    Default,
+    None,
+    All,
+}
+
+impl<'de> Deserialize<'de> for SupportedOsListSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SupportedOsListSpec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'default', 'none', 'all', a list of OS tokens, or { explicit: [...] }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "default" => Ok(SupportedOsListSpec::Default),
+                    "none" => Ok(SupportedOsListSpec::None),
+                    "all" => Ok(SupportedOsListSpec::All),
+                    other => Err(E::unknown_variant(other, &["default", "none", "all"])),
+                }
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut list = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    list.push(item);
+                }
+                Ok(SupportedOsListSpec::Explicit(list))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut explicit: Option<Vec<String>> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    if k == "explicit" {
+                        explicit = Some(map.next_value()?);
+                    } else {
+                        return Err(serde::de::Error::custom(
+                            crate::spec::unknown_fields::format_unknown_field_with_candidates(
+                                &k,
+                                &["explicit"],
+                            ),
+                        ));
+                    }
+                }
+                match explicit {
+                    Some(list) => Ok(SupportedOsListSpec::Explicit(list)),
+                    None => Err(serde::de::Error::missing_field("explicit")),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// Custom XML append entry for the Win32 application manifest.
@@ -1305,16 +1557,25 @@ pub struct SpecFont {
     pub size: u32,
 }
 
-/// Background gradient window colors (RGB `0xRRGGBB`).
+/// Background gradient window colors (RGB `0xRRGGBB` or `"#RRGGBB"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SpecBgGradient {
-    #[serde(alias = "top_rgb")]
+    #[serde(alias = "top_rgb", alias = "top", deserialize_with = "serde_color::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "ColorValueSchema"))]
     pub top_rgb: u32,
-    #[serde(alias = "bottom_rgb")]
+    #[serde(alias = "bottom_rgb", alias = "bottom", deserialize_with = "serde_color::deserialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "ColorValueSchema"))]
     pub bottom_rgb: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "text_rgb")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "text_rgb",
+        alias = "text",
+        deserialize_with = "serde_color::deserialize_opt"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub text_rgb: Option<u32>,
 }
 
@@ -1360,27 +1621,194 @@ impl From<&SpecBgFont> for BgFont {
 }
 
 /// Installation log listbox colors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Accepts `"windows"`, flat `{ foreground, background }` (also `foregroundRgb`/`backgroundRgb`,
+/// with `#RRGGBB` or `0xRRGGBB`), or legacy `{ custom: { foregroundRgb, backgroundRgb } }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "SpecInstallColorsSchema"))]
 #[serde(rename_all = "camelCase")]
 pub enum SpecInstallColors {
     Windows,
     Custom {
-        #[serde(alias = "foreground_rgb")]
         foreground_rgb: u32,
-        #[serde(alias = "background_rgb")]
         background_rgb: u32,
     },
 }
 
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum SpecInstallColorsSchema {
+    Preset(String),
+    Flat {
+        foreground: ColorValueSchema,
+        background: ColorValueSchema,
+    },
+    Legacy {
+        custom: SpecInstallColorsLegacyCustom,
+    },
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct SpecInstallColorsLegacyCustom {
+    foreground_rgb: ColorValueSchema,
+    background_rgb: ColorValueSchema,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallColorsPairRaw {
+    #[serde(alias = "foregroundRgb", alias = "foreground_rgb", alias = "foreground")]
+    fg: ColorField,
+    #[serde(alias = "backgroundRgb", alias = "background_rgb", alias = "background")]
+    bg: ColorField,
+}
+
+impl<'de> Deserialize<'de> for SpecInstallColors {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SpecInstallColors;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'windows', { foreground, background }, or { custom: { foregroundRgb, backgroundRgb } }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                if s == "windows" {
+                    Ok(SpecInstallColors::Windows)
+                } else {
+                    Err(E::unknown_variant(s, &["windows"]))
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut custom: Option<InstallColorsPairRaw> = None;
+                let mut fg: Option<u32> = None;
+                let mut bg: Option<u32> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "custom" => custom = Some(map.next_value()?),
+                        "foreground" | "foregroundRgb" | "foreground_rgb" => {
+                            fg = Some(map.next_value::<ColorField>()?.0);
+                        }
+                        "background" | "backgroundRgb" | "background_rgb" => {
+                            bg = Some(map.next_value::<ColorField>()?.0);
+                        }
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                crate::spec::unknown_fields::format_unknown_field_with_candidates(
+                                    other,
+                                    &["foreground", "background", "foregroundRgb", "backgroundRgb", "custom"],
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(c) = custom {
+                    return Ok(SpecInstallColors::Custom {
+                        foreground_rgb: c.fg.0,
+                        background_rgb: c.bg.0,
+                    });
+                }
+                let foreground_rgb = fg.ok_or_else(|| serde::de::Error::missing_field("foreground"))?;
+                let background_rgb = bg.ok_or_else(|| serde::de::Error::missing_field("background"))?;
+                Ok(SpecInstallColors::Custom {
+                    foreground_rgb,
+                    background_rgb,
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 /// License RichEdit background color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Accepts `"gray"`, `"windows"`, `"#RRGGBB"`, `0xRRGGBB`, or legacy `{ rgb: 0xRRGGBB }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "SpecLicenseBgSchema"))]
 #[serde(rename_all = "camelCase")]
 pub enum SpecLicenseBg {
     Gray,
     Windows,
     Rgb(u32),
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum SpecLicenseBgSchema {
+    PresetOrHex(String),
+    RgbInt(u32),
+    Legacy { rgb: ColorValueSchema },
+}
+
+impl<'de> Deserialize<'de> for SpecLicenseBg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SpecLicenseBg;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'gray', 'windows', '#RRGGBB', 0xRRGGBB integer, or { rgb: ... }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "gray" => Ok(SpecLicenseBg::Gray),
+                    "windows" => Ok(SpecLicenseBg::Windows),
+                    other => parse_rgb_hex_str(other)
+                        .map(SpecLicenseBg::Rgb)
+                        .map_err(|_| E::custom(format!(
+                            "invalid licenseBg '{other}': expected 'gray', 'windows', or '#RRGGBB'"
+                        ))),
+                }
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if v > 0x00FF_FFFF {
+                    return Err(E::custom(format!("RGB color 0x{v:X} exceeds 0xFFFFFF")));
+                }
+                Ok(SpecLicenseBg::Rgb(v as u32))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                if !(0..=0x00FF_FFFF).contains(&v) {
+                    return Err(E::custom(format!("RGB color {v} out of range 0..=0xFFFFFF")));
+                }
+                Ok(SpecLicenseBg::Rgb(v as u32))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut rgb: Option<u32> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    if k == "rgb" {
+                        rgb = Some(map.next_value::<ColorField>()?.0);
+                    } else {
+                        return Err(serde::de::Error::custom(
+                            crate::spec::unknown_fields::format_unknown_field_with_candidates(
+                                &k,
+                                &["rgb"],
+                            ),
+                        ));
+                    }
+                }
+                match rgb {
+                    Some(v) => Ok(SpecLicenseBg::Rgb(v)),
+                    None => Err(serde::de::Error::missing_field("rgb")),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// Global wizard button text overrides.
@@ -1405,8 +1833,11 @@ pub struct SpecButtonTexts {
 }
 
 /// Disk space text overrides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Accepts `"disabled"`, `false`, flat `{ required, available }`, or legacy `{ custom: { required, available } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "SpecSpaceTextsSchema"))]
 #[serde(rename_all = "camelCase")]
 pub enum SpecSpaceTexts {
     Disabled,
@@ -1416,6 +1847,93 @@ pub enum SpecSpaceTexts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         available: Option<String>,
     },
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum SpecSpaceTextsSchema {
+    DisabledStr(String),
+    DisabledBool(bool),
+    Flat {
+        required: Option<String>,
+        available: Option<String>,
+    },
+    Legacy {
+        custom: SpecSpaceTextsInnerRaw,
+    },
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+struct SpecSpaceTextsInnerRaw {
+    #[serde(default)]
+    required: Option<String>,
+    #[serde(default)]
+    available: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SpecSpaceTexts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SpecSpaceTexts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'disabled', false, { required?, available? }, or { custom: { required?, available? } }")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                if !v {
+                    Ok(SpecSpaceTexts::Disabled)
+                } else {
+                    Err(E::custom("spaceTexts boolean only accepts `false` (use a table with `required`/`available` to customize)"))
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                if s == "disabled" || s == "none" {
+                    Ok(SpecSpaceTexts::Disabled)
+                } else {
+                    Err(E::unknown_variant(s, &["disabled"]))
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut custom: Option<SpecSpaceTextsInnerRaw> = None;
+                let mut required: Option<String> = None;
+                let mut available: Option<String> = None;
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "custom" => custom = Some(map.next_value()?),
+                        "required" => required = map.next_value()?,
+                        "available" => available = map.next_value()?,
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                crate::spec::unknown_fields::format_unknown_field_with_candidates(
+                                    other,
+                                    &["required", "available", "custom"],
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(c) = custom {
+                    return Ok(SpecSpaceTexts::Custom {
+                        required: c.required,
+                        available: c.available,
+                    });
+                }
+                Ok(SpecSpaceTexts::Custom {
+                    required,
+                    available,
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// File write error dialog text overrides.
@@ -1430,22 +1948,155 @@ pub struct SpecFileErrorText {
 }
 
 /// License acceptance requirement mode.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Accepts `"off"` / `false`, `"checkbox"`, `"radioButtons"`, flat
+/// `{ mode: "checkbox" | "radioButtons" | "off", acceptText?, declineText? }`, or legacy
+/// `{ checkbox: { acceptText? } }` / `{ radioButtons: { acceptText?, declineText? } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "LicenseForceSelectionSchema"))]
 #[serde(rename_all = "camelCase")]
 pub enum LicenseForceSelectionSpec {
     #[default]
     Off,
     Checkbox {
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "accept_text")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         accept_text: Option<String>,
     },
     RadioButtons {
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "accept_text")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         accept_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "decline_text")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         decline_text: Option<String>,
     },
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum LicenseForceSelectionSchema {
+    Shorthand(String),
+    Disabled(bool),
+    Flat {
+        mode: String,
+        #[serde(rename = "acceptText")]
+        accept_text: Option<String>,
+        #[serde(rename = "declineText")]
+        decline_text: Option<String>,
+    },
+    LegacyCheckbox {
+        checkbox: ForceSelCheckboxRaw,
+    },
+    LegacyRadio {
+        #[serde(rename = "radioButtons")]
+        radio_buttons: ForceSelRadioRaw,
+    },
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ForceSelCheckboxRaw {
+    #[serde(default, alias = "accept_text")]
+    accept_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ForceSelRadioRaw {
+    #[serde(default, alias = "accept_text")]
+    accept_text: Option<String>,
+    #[serde(default, alias = "decline_text")]
+    decline_text: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for LicenseForceSelectionSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LicenseForceSelectionSpec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'off', false, 'checkbox', 'radioButtons', { mode, acceptText?, declineText? }, or { checkbox/radioButtons: {...} }")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                if !v {
+                    Ok(LicenseForceSelectionSpec::Off)
+                } else {
+                    Ok(LicenseForceSelectionSpec::Checkbox { accept_text: None })
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                match s {
+                    "off" => Ok(LicenseForceSelectionSpec::Off),
+                    "checkbox" => Ok(LicenseForceSelectionSpec::Checkbox { accept_text: None }),
+                    "radioButtons" | "radio_buttons" => Ok(LicenseForceSelectionSpec::RadioButtons {
+                        accept_text: None,
+                        decline_text: None,
+                    }),
+                    other => Err(E::unknown_variant(other, &["off", "checkbox", "radioButtons"])),
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut mode: Option<String> = None;
+                let mut accept_text: Option<String> = None;
+                let mut decline_text: Option<String> = None;
+                let mut legacy_cb: Option<ForceSelCheckboxRaw> = None;
+                let mut legacy_rb: Option<ForceSelRadioRaw> = None;
+
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "mode" => mode = Some(map.next_value()?),
+                        "acceptText" | "accept_text" => accept_text = map.next_value()?,
+                        "declineText" | "decline_text" => decline_text = map.next_value()?,
+                        "checkbox" => legacy_cb = Some(map.next_value()?),
+                        "radioButtons" | "radio_buttons" => legacy_rb = Some(map.next_value()?),
+                        other => {
+                            return Err(serde::de::Error::custom(
+                                crate::spec::unknown_fields::format_unknown_field_with_candidates(
+                                    other,
+                                    &["mode", "acceptText", "declineText", "checkbox", "radioButtons"],
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(cb) = legacy_cb {
+                    return Ok(LicenseForceSelectionSpec::Checkbox {
+                        accept_text: cb.accept_text,
+                    });
+                }
+                if let Some(rb) = legacy_rb {
+                    return Ok(LicenseForceSelectionSpec::RadioButtons {
+                        accept_text: rb.accept_text,
+                        decline_text: rb.decline_text,
+                    });
+                }
+                match mode.as_deref() {
+                    Some("off") => Ok(LicenseForceSelectionSpec::Off),
+                    Some("checkbox") => Ok(LicenseForceSelectionSpec::Checkbox { accept_text }),
+                    Some("radioButtons") | Some("radio_buttons") => {
+                        Ok(LicenseForceSelectionSpec::RadioButtons {
+                            accept_text,
+                            decline_text,
+                        })
+                    }
+                    Some(other) => Err(serde::de::Error::unknown_variant(
+                        other,
+                        &["off", "checkbox", "radioButtons"],
+                    )),
+                    None => Err(serde::de::Error::missing_field("mode")),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// Welcome page configuration (`IDD_NATIVE_WELCOME = 112` / MUI2 welcome).
@@ -1575,9 +2226,11 @@ pub struct SpecCustomControl {
     pub font_size: u16,
     #[serde(default)]
     pub bold: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub color: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub bg_color: Option<u32>,
     #[serde(default, alias = "bg_transparent")]
     pub bg_transparent: bool,
@@ -1587,9 +2240,11 @@ pub struct SpecCustomControl {
     pub tooltip: Option<String>,
     #[serde(default, alias = "border_radius")]
     pub border_radius: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "border_color")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "border_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub border_color: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "gradient_to")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "gradient_to", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub gradient_to: Option<u32>,
     #[serde(default, alias = "gradient_angle")]
     pub gradient_angle: u16,
@@ -1712,13 +2367,16 @@ pub struct SpecLayoutContainer {
     #[serde(default, alias = "col_span")]
     pub col_span: u8,
     // Card styling options (used when `type == "card"`)
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub bg_color: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "border_color")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "border_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub border_color: Option<u32>,
     #[serde(default, alias = "border_radius")]
     pub border_radius: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "gradient_to")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "gradient_to", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub gradient_to: Option<u32>,
     #[serde(default, alias = "gradient_angle")]
     pub gradient_angle: u16,
@@ -1753,6 +2411,9 @@ pub struct SpecPage {
     /// Inline statements executed as pre/creator callback (e.g. `nsDialogs` page creation).
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "on_create")]
     pub on_create: Vec<Stmt>,
+    /// Inline statements executed when this page is shown (after controls are created).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "on_show")]
+    pub on_show: Vec<Stmt>,
     /// Inline statements executed when leaving this page.
     #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "on_leave")]
     pub on_leave: Vec<Stmt>,
@@ -1810,6 +2471,7 @@ impl SpecPage {
             show_func: None,
             leave_func: None,
             on_create: Vec::new(),
+            on_show: Vec::new(),
             on_leave: Vec::new(),
             caption: None,
             header_title: None,
@@ -1856,11 +2518,13 @@ pub struct UiSpec {
     /// Optional uninstaller welcome/finish side banner bitmap (`.bmp`).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "unwelcome_bitmap")]
     pub unwelcome_bitmap: Option<PathBuf>,
-    /// MUI2 background color RGB (`0xRRGGBB`, defaults to pure white `0xFFFFFF`).
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color")]
+    /// MUI2 background color RGB (`0xRRGGBB` or `"#RRGGBB"`, defaults to pure white `0xFFFFFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "bg_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub bg_color: Option<u32>,
-    /// MUI2 foreground text color RGB (`0xRRGGBB`, defaults to black `0x000000`).
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "text_color")]
+    /// MUI2 foreground text color RGB (`0xRRGGBB` or `"#RRGGBB"`, defaults to black `0x000000`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "text_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub text_color: Option<u32>,
     /// Paint MUI2 header title/subtitle with a transparent background (for full-bleed header art).
     #[serde(default, alias = "header_transparent_text")]
@@ -1880,8 +2544,9 @@ pub struct UiSpec {
     /// Opt-in Windows 11 DWM window corner preference (`default`, `round`, `roundSmall`, `square`).
     #[serde(default, alias = "corner_preference")]
     pub corner_preference: UiCornerPreferenceSpec,
-    /// Optional accent color RGB (`0xRRGGBB`, defaults to Windows system accent color).
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "accent_color")]
+    /// Optional accent color RGB (`0xRRGGBB` or `"#RRGGBB"`, defaults to Windows system accent color).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "accent_color", deserialize_with = "serde_color::deserialize_opt")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<ColorValueSchema>"))]
     pub accent_color: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<SpecFont>,
@@ -1996,16 +2661,19 @@ pub struct SpecLanguage {
 }
 
 /// Single file entry to package into the installer datablock.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FileEntrySpec {
     /// Host path to file on disk (resolved relative to spec `base_dir` if relative).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<PathBuf>,
-    /// Optional inline UTF-8 text or raw byte payload (alternative to `source`).
+    /// Optional inline raw byte payload (alternative to `source` and `inlineText`).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "inline_bytes")]
     pub inline_bytes: Option<Vec<u8>>,
+    /// Optional inline UTF-8 text payload (alternative to `source` and `inlineBytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "inline_text")]
+    pub inline_text: Option<String>,
     /// Destination path on target machine (e.g. `"$INSTDIR\\app.exe"` or relative `"bin\\app.exe"` under `$INSTDIR`).
     pub dest: String,
     #[serde(default)]
@@ -2020,6 +2688,15 @@ pub struct FileEntrySpec {
     /// Optional Win32 file attributes bitmask applied after extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes: Option<u32>,
+}
+
+impl FileEntrySpec {
+    /// Return the inline payload bytes from either `inline_bytes` or `inline_text` (as UTF-8).
+    pub fn effective_inline_bytes(&self) -> Option<&[u8]> {
+        self.inline_bytes
+            .as_deref()
+            .or_else(|| self.inline_text.as_deref().map(str::as_bytes))
+    }
 }
 
 /// Deterministic recursive file glob rule expanded via `globset` + `walkdir`.
@@ -2090,7 +2767,7 @@ pub struct IniEntrySpec {
 }
 
 /// Declarative Windows `.lnk` shell shortcut.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ShortcutSpec {
@@ -2452,7 +3129,7 @@ pub struct UninstallSpec {
     pub enabled: bool,
     /// Automatically synthesize removal of every installed file, directory, shortcut, registry
     /// entry, INI entry, PATH/env var, ARP entry, and uninstaller executable (default `true`).
-    #[serde(default = "default_true", alias = "auto_uninstall")]
+    #[serde(default = "default_true", alias = "auto_uninstall", alias = "autoCleanup", alias = "auto_cleanup")]
     pub auto_uninstall: bool,
     /// Uninstaller filename written inside `$INSTDIR` (or full template path; default `"uninstall.exe"`).
     #[serde(default = "default_uninstall_filename")]
@@ -2539,6 +3216,60 @@ pub enum CallbackAction {
     Statements(Vec<Stmt>),
 }
 
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum UninstallShorthandSchema {
+    Enabled(bool),
+    Config(UninstallSpec),
+}
+
+fn deserialize_uninstall_opt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<UninstallSpec>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<UninstallSpec>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null, a boolean, or an [uninstall] configuration object")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(V)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(UninstallSpec {
+                enabled: v,
+                auto_uninstall: v,
+                ..UninstallSpec::default()
+            }))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let de = serde::de::value::MapAccessDeserializer::new(map);
+            UninstallSpec::deserialize(de).map(Some)
+        }
+    }
+    deserializer.deserialize_option(V)
+}
+
 // ============================================================================
 // Top-Level InstallerSpec
 // ============================================================================
@@ -2590,6 +3321,12 @@ pub struct InstallerSpec {
     /// Optional base directory for resolving relative host file paths (excluded from schema JSON if skipped or optional).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "base_dir")]
     pub base_dir: Option<PathBuf>,
+    /// Optional host read-confinement root allowlist (runtime policy only; never serialized or
+    /// deserialized from untrusted spec files). When non-empty, all host asset/resource/glob reads
+    /// during lowering must resolve canonically inside one of these roots.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub allowed_read_roots: Vec<PathBuf>,
     /// Silent installer behavior.
     #[serde(default, alias = "silent_install")]
     pub silent_install: SilentInstallSpec,
@@ -2690,7 +3427,14 @@ pub struct InstallerSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<UpgradeSpec>,
     /// Embedded uninstaller & automatic cleanup synthesis (`autoUninstall`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Accepts either a boolean shorthand (`uninstall = true | false`) or a full `[uninstall]` table.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_uninstall_opt"
+    )]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<UninstallShorthandSchema>"))]
     pub uninstall: Option<UninstallSpec>,
     /// Convenience top-level `autoUninstall` toggle (synthesizes `UninstallSpec` + default ARP when `uninstall` is `None`).
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "auto_uninstall")]
@@ -2730,6 +3474,7 @@ impl Default for InstallerSpec {
             install_dir_reg_key: None,
             source_date_epoch: None,
             base_dir: None,
+            allowed_read_roots: Vec::new(),
             silent_install: SilentInstallSpec::Normal,
             silent_uninstall: SilentUninstallSpec::Normal,
             auto_close: false,
@@ -2783,6 +3528,12 @@ impl InstallerSpec {
             install_dir: default_install_dir,
             ..Self::default()
         }
+    }
+
+    /// Restrict all compile-time host file reads during lowering to canonical paths inside `roots`.
+    pub fn with_allowed_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_read_roots = roots;
+        self
     }
 
     /// Resolve effective uninstaller configuration (honoring top-level `auto_uninstall` shorthand).

@@ -268,12 +268,12 @@ Test("CanvasBuilder float-as-string rule and SetTheme sentinels", () =>
 
     // Theme sentinels
     var themeKeep = stmts[10].ToJsonObject();
-    AssertEq("dark", themeKeep["color_scheme"]!["value"]!.GetValue<string>(), "dark scheme");
+    AssertEq("dark", themeKeep["colorScheme"]!["value"]!.GetValue<string>(), "dark scheme");
     AssertEq("", themeKeep["backdrop"]!["value"]!.GetValue<string>(), "unchanged backdrop");
-    AssertEq(-2L, themeKeep["accent_color"]!["value"]!.GetValue<long>(), "-2 sentinel");
+    AssertEq(-2L, themeKeep["accentColor"]!["value"]!.GetValue<long>(), "-2 sentinel");
 
     var themeReset = stmts[11].ToJsonObject();
-    AssertEq(-1L, themeReset["accent_color"]!["value"]!.GetValue<long>(), "-1 sentinel");
+    AssertEq(-1L, themeReset["accentColor"]!["value"]!.GetValue<long>(), "-1 sentinel");
 
     // Control action 13 & wizard button 0/2
     AssertEq((byte)13, stmts[12].ToJsonObject()["action"]!.GetValue<byte>(), "progress action");
@@ -443,6 +443,8 @@ Test("Live rsis sdk doctor", () =>
     var doc = RsisCli.Doctor(rsisExe, stubDir);
     AssertTrue(doc.Ok, "doctor ok");
     AssertEq("rsis-sdk/v1", doc.Protocol, "doctor protocol");
+    AssertTrue(doc.SupportedProtocols.Contains("rsis-sdk/v1"), "supportedProtocols contains v1");
+    AssertTrue(doc.Capabilities.TryGetValue("inlineBase64", out var b64Cap) && b64Cap, "inlineBase64 capability");
     AssertTrue(doc.AvailableStubs.Count > 0, "stubs available");
 });
 
@@ -527,6 +529,7 @@ Test("Live rsis sdk build end-to-end", () =>
         });
 
         AssertTrue(report.Ok, "build ok");
+        AssertEq("rsis-sdk/v1", report.Protocol, "protocol");
         AssertEq("sdk:dotnet", report.Frontend, "frontend");
         AssertTrue(File.Exists(outExe), "output exe exists");
         AssertTrue(report.TotalSize > 0, "total size > 0");
@@ -569,6 +572,124 @@ Test("Live rsis sdk build surfaces missing instFiles warning", () =>
     {
         try { Directory.Delete(tmpDir, recursive: true); } catch { }
     }
+});
+
+Test("Review4 DOTNET-001/002: CanvasNumber 2^63, checked SpecEdges, ulong EstimatedSizeKb, RsisPath, env defaults", () =>
+{
+    // DOTNET-002: 2^63 (9223372036854775808.0) must NOT overflow to long.MinValue
+    var bigNum = RsisExpr.CanvasNumber(9223372036854775808.0).ToJsonObject();
+    AssertEq("str", bigNum["type"]?.GetValue<string>(), "2^63 encodes as str");
+
+    // DOTNET-002: SpecEdges implicit int conversion checks overflow
+    bool threwOverflow = false;
+    try { SpecEdges _ = 70000; } catch (OverflowException) { threwOverflow = true; }
+    AssertTrue(threwOverflow, "SpecEdges(70000) must throw OverflowException");
+
+    // DOTNET-002: ulong EstimatedSizeKb & int DlgId & RsisPath on signature/shellExec
+    var inst = new RsisInstaller("DotnetRev4")
+        .Arp(a => a.EstimatedSizeKb(1UL << 33))
+        .Screen("S", s => s.DlgId(70000))
+        .Run(r => r.ShellExec("open", @"$INSTDIR\app.exe"))
+        .ToSpec();
+    AssertEq(1UL << 33, inst.Arp?.EstimatedSizeKb, "ulong EstimatedSizeKb");
+    AssertEq(70000, inst.Ui.Pages[0].DlgId, "int DlgId");
+    AssertEq("template", RsisExpr.VerifySignature(@"$INSTDIR\app.exe").ToJsonObject()["path"]?["type"]?.GetValue<string>(), "VerifySignature auto-template");
+    AssertEq("template", RsisExpr.SignerSpki(@"$INSTDIR\app.exe").ToJsonObject()["path"]?["type"]?.GetValue<string>(), "SignerSpki auto-template");
+    AssertEq("template", RsisExpr.SignerThumbprint(@"$INSTDIR\app.exe").ToJsonObject()["path"]?["type"]?.GetValue<string>(), "SignerThumbprint auto-template");
+    AssertEq("template", RsisExpr.InstallerIdentity(@"$INSTDIR\app.exe").ToJsonObject()["path"]?["type"]?.GetValue<string>(), "InstallerIdentity auto-template");
+
+    // DOTNET-001: RSIS_OUT / RSIS_ARCH / RSIS_STUBS_DIR / RSIS_REPRODUCIBLE honored when unset
+    var prevArch = Environment.GetEnvironmentVariable("RSIS_ARCH");
+    try
+    {
+        Environment.SetEnvironmentVariable("RSIS_ARCH", "invalid-arch-test");
+        bool threwBadArch = false;
+        try
+        {
+            RsisCli.Validate(new SdkRequest { Spec = new InstallerSpec { Name = "EnvTest" } });
+        }
+        catch (RsisSdkException ex)
+        {
+            threwBadArch = ex.Message.Contains("RSIS_ARCH", StringComparison.Ordinal);
+        }
+        AssertTrue(threwBadArch, "invalid RSIS_ARCH must be read and rejected by RsisCli");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("RSIS_ARCH", prevArch);
+    }
+});
+
+Test("Pass3 SYN-CS-01..04: string '+' guard, bidirectional JSON roundtrip, CallbacksBuilder, DumpIrReport, FileBase64", () =>
+{
+    // SYN-CS-01: string + RsisExpr and string-typed RsisExpr + RsisExpr must throw InvalidOperationException
+    var x = RsisExpr.Var("X");
+    bool threw1 = false;
+    try { _ = x + @"\bin"; } catch (InvalidOperationException) { threw1 = true; }
+    AssertTrue(threw1, "expr + string must throw InvalidOperationException");
+
+    bool threw2 = false;
+    try { _ = "prefix-" + x; } catch (InvalidOperationException) { threw2 = true; }
+    AssertTrue(threw2, "string + expr must throw InvalidOperationException");
+
+    bool threw3 = false;
+    try { _ = RsisExpr.Str("a") + RsisExpr.Str("b"); } catch (InvalidOperationException) { threw3 = true; }
+    AssertTrue(threw3, "Str + Str must throw InvalidOperationException");
+
+    bool threw4 = false;
+    try { _ = RsisExpr.Template("$INSTDIR") + 1; } catch (InvalidOperationException) { threw4 = true; }
+    AssertTrue(threw4, "Template + int must throw InvalidOperationException");
+
+    // Explicit Concat, Add, StrictEq, StrictNe work cleanly
+    AssertEq("concat", RsisExpr.Concat(x, @"\bin").ToJsonObject()["op"]?.GetValue<string>(), "Concat op");
+    AssertEq("add", x.Add(5).ToJsonObject()["op"]?.GetValue<string>(), "Add op");
+    AssertEq("strictEq", x.StrictEq(1).ToJsonObject()["op"]?.GetValue<string>(), "StrictEq op");
+    AssertEq("strictNe", x.StrictNe(2).ToJsonObject()["op"]?.GetValue<string>(), "StrictNe op");
+
+    // SYN-CS-02 & SYN-CS-03: bidirectional JsonConverter round-trip + CallbacksBuilder 10+10 overloads + canonical PreFunc/ShowFunc/LeaveFunc + FileBase64
+    var rich = new RsisInstaller("RoundTripApp")
+        .Id("com.rsis.dotnet.roundtrip")
+        .Version("1.0.0")
+        .FileBase64("aGVsbG8=", @"$INSTDIR\b64.txt")
+        .Pe(p => p.SupportedOs(SupportedOsList.Explicit("win8.1", "win10")))
+        .Ui(u => u
+            .InstallColors(InstallColors.Custom(0xAABBCC, 0x112233))
+            .LicenseBg(LicenseBg.Rgb(0x445566))
+            .SpaceTexts(SpaceTexts.Custom("Req", "Avail"))
+            .License(l => l.ForceSelection = LicenseForceSelection.Checkbox("Agree")))
+        .Screen("Custom", s => s
+            .OnCreate(c => c.DetailPrint("create"))
+            .OnShow(c => c.DetailPrint("show"))
+            .OnLeave(c => c.DetailPrint("leave"))
+            .Column(col => col.Label("lbl", "Hi").Spacer()))
+        .Page(PageKind.InstFiles)
+        .Function("handleAbort", f => f.DetailPrint("abort"))
+        .UninstallFunction("handleUninstFail", f => f.DetailPrint("ufail"))
+        .Callbacks(cb => cb
+            .OnInitScript("ctx.ui.detailPrint('init');")
+            .OnUserAbort("handleAbort")
+            .OnRebootFailedScript("ctx.ui.detailPrint('reboot');"))
+        .UninstallCallbacks(ucb => ucb
+            .OnInstFailed("handleUninstFail")
+            .OnGuiEndScript("ctx.ui.detailPrint('bye');"));
+
+    string reqJson = rich.ToSdkRequestJson(new BuildOptions { RsisPath = rsisExe });
+    var roundTripped = JsonSerializer.Deserialize<SdkRequest>(reqJson, new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    });
+    AssertTrue(roundTripped is not null, "SdkRequest deserialized cleanly via bidirectional converters");
+    AssertEq("RoundTripApp", roundTripped!.Spec.Name, "round-tripped name");
+    AssertEq("aGVsbG8=", roundTripped.Spec.Files[0].InlineBase64, "round-tripped inlineBase64");
+    AssertTrue(roundTripped.Spec.Ui.Pages[0].PreFunc is not null, "canonical preFunc set");
+    AssertTrue(roundTripped.Spec.Ui.Pages[0].ShowFunc is not null, "canonical showFunc set");
+    AssertTrue(roundTripped.Spec.Ui.Pages[0].LeaveFunc is not null, "canonical leaveFunc set");
+    AssertTrue(roundTripped.Spec.Ui.Pages[0].OnCreate is null, "OnCreate not populated for delegate");
+    AssertTrue(roundTripped.Spec.Ui.Pages[0].Layout is SpecLayoutContainer, "SpecLayoutNode round-trips container");
+
+    var irRep = rich.DumpIrReport(new BuildOptions { RsisPath = rsisExe });
+    AssertEq("rsis-sdk/v1", irRep.Protocol, "DumpIrReport.Protocol");
+    AssertEq("sdk:dotnet", irRep.Frontend, "DumpIrReport.Frontend");
 });
 
 Console.WriteLine($"Tests completed: {passed} passed, {failed} failed.");

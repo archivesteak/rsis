@@ -214,7 +214,7 @@ public sealed class RsisExpr
         {
             ["type"] = "getFullPath",
             ["path"] = path.ToJsonObject(),
-            ["short_name"] = shortName,
+            ["shortName"] = shortName,
         });
 
     /// <summary>Reads a UTF-8 text file into a string.</summary>
@@ -241,7 +241,7 @@ public sealed class RsisExpr
             ["root"] = RsisEnumMaps.ToWire(RsisEnumMaps.RegRootMap, root),
             ["subkey"] = Safe(subkey).ToJsonObject(),
             ["name"] = Safe(name).ToJsonObject(),
-            ["as_dword"] = false,
+            ["asDword"] = false,
         });
 
     /// <summary>Reads a registry DWORD value.</summary>
@@ -252,7 +252,7 @@ public sealed class RsisExpr
             ["root"] = RsisEnumMaps.ToWire(RsisEnumMaps.RegRootMap, root),
             ["subkey"] = Safe(subkey).ToJsonObject(),
             ["name"] = Safe(name).ToJsonObject(),
-            ["as_dword"] = true,
+            ["asDword"] = true,
         });
 
     /// <summary>Reads a value from an INI file.</summary>
@@ -299,13 +299,13 @@ public sealed class RsisExpr
             ["type"] = "uiSendMessage",
             ["target"] = Safe(target).ToJsonObject(),
             ["msg"] = Safe(msg).ToJsonObject(),
-            ["w_param"] = Safe(wParam).ToJsonObject(),
-            ["l_param"] = Safe(lParam).ToJsonObject(),
+            ["wParam"] = Safe(wParam).ToJsonObject(),
+            ["lParam"] = Safe(lParam).ToJsonObject(),
         });
 
     /// <summary>Verifies an Authenticode signature on a PE file.</summary>
     public static RsisExpr VerifySignature(
-        RsisExpr path,
+        RsisPath path,
         bool matchSelf = false,
         IEnumerable<RsisExpr>? spkiSha256 = null,
         IEnumerable<RsisExpr>? thumbprints = null,
@@ -326,25 +326,25 @@ public sealed class RsisExpr
         return new RsisExpr(new JsonObject
         {
             ["type"] = "verifySignature",
-            ["path"] = Safe(path).ToJsonObject(),
-            ["match_self"] = matchSelf,
-            ["spki_sha256"] = spkiArr,
+            ["path"] = path.ToJsonObject(),
+            ["matchSelf"] = matchSelf,
+            ["spkiSha256"] = spkiArr,
             ["thumbprints"] = thumbArr,
-            ["require_timestamp"] = requireTimestamp,
+            ["requireTimestamp"] = requireTimestamp,
         });
     }
 
     /// <summary>Gets the SHA-256 hash of a file signer's SPKI public key.</summary>
-    public static RsisExpr SignerSpki(RsisExpr path) =>
-        new(new JsonObject { ["type"] = "getSignerPublicKeyHash", ["path"] = Safe(path).ToJsonObject() });
+    public static RsisExpr SignerSpki(RsisPath path) =>
+        new(new JsonObject { ["type"] = "getSignerPublicKeyHash", ["path"] = path.ToJsonObject() });
 
     /// <summary>Gets the signer certificate thumbprint of a file.</summary>
-    public static RsisExpr SignerThumbprint(RsisExpr path) =>
-        new(new JsonObject { ["type"] = "getSignerThumbprint", ["path"] = Safe(path).ToJsonObject() });
+    public static RsisExpr SignerThumbprint(RsisPath path) =>
+        new(new JsonObject { ["type"] = "getSignerThumbprint", ["path"] = path.ToJsonObject() });
 
     /// <summary>Gets the RSIS installer identity embedded in an executable.</summary>
-    public static RsisExpr InstallerIdentity(RsisExpr path) =>
-        new(new JsonObject { ["type"] = "getInstallerIdentity", ["path"] = Safe(path).ToJsonObject() });
+    public static RsisExpr InstallerIdentity(RsisPath path) =>
+        new(new JsonObject { ["type"] = "getInstallerIdentity", ["path"] = path.ToJsonObject() });
 
     /// <summary>
     /// Encodes a canvas numeric value according to the RSIS float-as-string rule:
@@ -356,7 +356,7 @@ public sealed class RsisExpr
         {
             throw new ArgumentOutOfRangeException(nameof(value), value, "Canvas numeric value must be finite.");
         }
-        if (value == Math.Truncate(value) && value >= long.MinValue && value <= long.MaxValue)
+        if (value == Math.Truncate(value) && value >= -9223372036854775808.0 && value < 9223372036854775808.0)
         {
             return Int((long)value);
         }
@@ -394,8 +394,24 @@ public sealed class RsisExpr
     /// <summary>Greater than or equal (<c>ge</c>).</summary>
     public static RsisExpr operator >=(RsisExpr lhs, RsisExpr rhs) => Binary("ge", lhs, rhs);
 
-    /// <summary>Addition (<c>add</c>).</summary>
-    public static RsisExpr operator +(RsisExpr lhs, RsisExpr rhs) => Binary("add", lhs, rhs);
+    /// <summary>
+    /// 64-bit integer addition (<c>add</c>). Throws <see cref="InvalidOperationException"/> if either
+    /// operand is a string literal or known string expression; use <see cref="Concat(RsisExpr)"/> or
+    /// <see cref="Template(string)"/> for string concatenation.
+    /// </summary>
+    public static RsisExpr operator +(RsisExpr lhs, RsisExpr rhs)
+    {
+        GuardNumericAdd(lhs, rhs);
+        return Binary("add", lhs, rhs);
+    }
+
+    /// <summary>Guards against accidental string concatenation via <c>+</c> on an <see cref="RsisExpr"/>.</summary>
+    public static RsisExpr operator +(RsisExpr lhs, string rhs) =>
+        throw CreateStringAddException();
+
+    /// <summary>Guards against accidental string concatenation via <c>+</c> on an <see cref="RsisExpr"/>.</summary>
+    public static RsisExpr operator +(string lhs, RsisExpr rhs) =>
+        throw CreateStringAddException();
 
     /// <summary>Subtraction (<c>sub</c>).</summary>
     public static RsisExpr operator -(RsisExpr lhs, RsisExpr rhs) => Binary("sub", lhs, rhs);
@@ -461,6 +477,15 @@ public sealed class RsisExpr
     /// <summary>Logical right bit shift (<c>shr</c>).</summary>
     public RsisExpr Shr(RsisExpr rhs) => Binary("shr", this, rhs);
 
+    /// <summary>Explicit 64-bit integer addition (<c>add</c>).</summary>
+    public RsisExpr Add(RsisExpr rhs) => Binary("add", this, rhs);
+
+    /// <summary>Type-strict equality (<c>strictEq</c>).</summary>
+    public RsisExpr StrictEq(RsisExpr rhs) => Binary("strictEq", this, rhs);
+
+    /// <summary>Type-strict inequality (<c>strictNe</c>).</summary>
+    public RsisExpr StrictNe(RsisExpr rhs) => Binary("strictNe", this, rhs);
+
     /// <summary>Case-sensitive string equality (<c>strEq</c>).</summary>
     public RsisExpr StrEq(RsisExpr rhs) => Binary("strEq", this, rhs);
 
@@ -475,6 +500,18 @@ public sealed class RsisExpr
 
     /// <summary>String concatenation (<c>concat</c>).</summary>
     public RsisExpr Concat(RsisExpr rhs) => Binary("concat", this, rhs);
+
+    /// <summary>Concatenates one or more expressions left-to-right using <c>concat</c>.</summary>
+    public static RsisExpr Concat(params RsisExpr[] parts)
+    {
+        if (parts is null || parts.Length == 0) return Str(string.Empty);
+        var acc = Safe(parts[0]);
+        for (int i = 1; i < parts.Length; i++)
+        {
+            acc = Binary("concat", acc, parts[i]);
+        }
+        return acc;
+    }
 
     // ------------------------------------------------------------------
     // String & list / map operations
@@ -549,6 +586,41 @@ public sealed class RsisExpr
     public override string ToString() => ToJson();
 
     private static RsisExpr Safe(RsisExpr? expr) => expr ?? Null;
+
+    private static InvalidOperationException CreateStringAddException() =>
+        new("RsisExpr '+' performs 64-bit integer addition, not string concatenation. " +
+            "Use .Concat(...) / RsisExpr.Concat(...) or RsisExpr.Template(...) for strings, " +
+            "or .ToInt() / .Add(...) for explicit numeric addition.");
+
+    private static bool IsStringNode(JsonObject node)
+    {
+        string? type = node["type"]?.GetValue<string>();
+        if (type is "str" or "template" or "langStr" or "knownFolder" or "readTextFile"
+            or "getEnv" or "expandEnv" or "iniRead" or "getOsVersion" or "uiGetControl"
+            or "getFullPath" or "getSignerPublicKeyHash" or "getSignerThumbprint")
+        {
+            return true;
+        }
+        string? op = node["op"]?.GetValue<string>();
+        if (type == "binary" && op == "concat") return true;
+        if (type == "unary" && op == "toStr") return true;
+        if (type == "strOp" && op is "lower" or "upper" or "trim" or "replace" or "slice") return true;
+        if (type == "listOp" && op == "join") return true;
+        if (type == "regRead")
+        {
+            var asDword = node["asDword"] ?? node["as_dword"];
+            if (asDword is null || !asDword.GetValue<bool>()) return true;
+        }
+        return false;
+    }
+
+    private static void GuardNumericAdd(RsisExpr lhs, RsisExpr rhs)
+    {
+        if (IsStringNode(Safe(lhs)._node) || IsStringNode(Safe(rhs)._node))
+        {
+            throw CreateStringAddException();
+        }
+    }
 
     private static JsonArray ToArgArray(IEnumerable<RsisExpr> args)
     {

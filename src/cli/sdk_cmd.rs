@@ -8,22 +8,24 @@ use std::process::ExitCode;
 
 use clap::ValueEnum;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::cli::args::{
     ArchArg, CompressorArg, SchemaArgs, SdkBuildArgs, SdkCommand, SdkDoctorArgs, SdkDumpIrArgs,
     SdkValidateArgs,
 };
 use crate::cli::build_cmd::{
-    apply_spec_overrides, compile_with_warning_gate, format_build_unit_disasm, print_build_json,
-    SpecCliOverrides,
+    apply_spec_overrides, compile_with_warning_gate, format_build_unit_disasm,
+    print_build_json_with_protocol, SpecCliOverrides,
 };
 use crate::cli::error::{CliError, Result};
 use crate::cli::paths::{clean_path, resolve_output_path, resolve_stub_dir};
 use crate::compiler::CompileOptions;
 use crate::nsi::compiler::resolve_source_date_epoch;
-use crate::sdk::{preprocess_sdk_spec, SdkError, SdkRequest, SDK_PROTOCOL_V1};
-use crate::spec::{lower_spec_with_base_dir, spec_json_schema, SpecError, ValidationDiagnostic};
+use crate::sdk::{
+    parse_sdk_request_str, sdk_request_json_schema, ParsedSdkRequest, SdkError, SDK_PROTOCOL_V1,
+};
+use crate::spec::{lower_spec_with_base_dir, SpecError, ValidationDiagnostic};
 use crate::vm::RsisManifest;
 
 #[derive(Debug, Serialize)]
@@ -50,10 +52,24 @@ struct SdkValidateResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct SdkDoctorCapabilities {
+    script_blocks: bool,
+    inline_text: bool,
+    inline_base64: bool,
+    camel_case_ast: bool,
+    strict_eq: bool,
+    zstd: bool,
+    lzma: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SdkDoctorResponse {
     ok: bool,
     version: &'static str,
     protocol: &'static str,
+    supported_protocols: Vec<&'static str>,
+    capabilities: SdkDoctorCapabilities,
     executable: String,
     stubs_dir: Option<String>,
     available_stubs: Vec<String>,
@@ -85,7 +101,10 @@ pub fn run_sdk(action: SdkCommand) -> Result<ExitCode> {
     }
 }
 
-fn read_request(request_path: Option<&Path>, force_stdin: bool) -> Result<(SdkRequest, Option<PathBuf>)> {
+fn read_request(
+    request_path: Option<&Path>,
+    force_stdin: bool,
+) -> Result<(ParsedSdkRequest, Option<PathBuf>)> {
     if force_stdin && request_path.is_some() {
         return Err(CliError::Usage(
             "cannot pass both --request <path> and --stdin".to_string(),
@@ -115,9 +134,7 @@ fn read_request(request_path: Option<&Path>, force_stdin: bool) -> Result<(SdkRe
         (text, None)
     };
 
-    let stripped = raw_text.strip_prefix('\u{FEFF}').unwrap_or(&raw_text);
-    let req: SdkRequest = serde_json::from_str(stripped)?;
-    req.validate_protocol()?;
+    let req = parse_sdk_request_str(&raw_text)?;
     Ok((req, request_dir))
 }
 
@@ -142,20 +159,28 @@ fn parse_compressor_opt(raw: Option<&str>) -> Result<Option<CompressorArg>> {
 }
 
 fn run_sdk_build(args: SdkBuildArgs) -> Result<()> {
-    let (req, request_dir) = read_request(args.request.as_deref(), args.stdin)?;
-    let SdkRequest {
-        options,
-        sdk,
-        spec: raw_spec,
-        ..
-    } = req;
+    let request_path = args.resolved_request().map(Path::to_path_buf);
+    let (req, request_dir) = read_request(request_path.as_deref(), args.stdin)?;
+    let (options, sdk, raw_spec) = req.into_parts();
 
-    let mut spec = preprocess_sdk_spec(raw_spec)?;
+    let mut spec = raw_spec.preprocess_unvalidated()?;
     let arch = match args.arch {
         Some(a) => Some(a),
         None => parse_arch_opt(options.arch.as_deref())?,
     };
-    let compressor = parse_compressor_opt(options.compressor.as_deref())?;
+    let compressor = match args.compressor {
+        Some(c) => Some(c),
+        None => parse_compressor_opt(options.compressor.as_deref())?,
+    };
+    let solid = if args.solid {
+        Some(true)
+    } else if args.no_solid {
+        Some(false)
+    } else {
+        options.solid
+    };
+    let level = args.level.or(options.level);
+    let dict_size = args.dict_size.or(options.dict_size);
     let effective_base_dir = args
         .base_dir
         .clone()
@@ -171,21 +196,22 @@ fn run_sdk_build(args: SdkBuildArgs) -> Result<()> {
     let ov = SpecCliOverrides {
         arch,
         compressor,
-        solid: options.solid,
-        level: options.level,
-        dict_size: options.dict_size,
+        solid,
+        level,
+        dict_size,
         effective_epoch,
         base_dir: effective_base_dir.clone(),
         out_file: None,
     };
     apply_spec_overrides(&mut spec, &ov);
+    spec.validate()?;
 
     let unit = lower_spec_with_base_dir(&spec, effective_base_dir.as_deref())?;
     let out_override = args.out.as_deref().or(options.out.as_deref());
     let out_path = resolve_output_path(
         out_override,
         &unit.config.out_file,
-        args.request.as_deref(),
+        request_path.as_deref(),
         effective_base_dir.as_deref(),
         false,
         None,
@@ -224,7 +250,8 @@ fn run_sdk_build(args: SdkBuildArgs) -> Result<()> {
         |msg| warnings.push(msg.to_string()),
     )?;
 
-    print_build_json(
+    print_build_json_with_protocol(
+        Some(SDK_PROTOCOL_V1),
         &frontend_label,
         &target_label,
         &codec_label,
@@ -236,20 +263,56 @@ fn run_sdk_build(args: SdkBuildArgs) -> Result<()> {
 }
 
 fn run_sdk_validate(args: SdkValidateArgs) -> Result<ExitCode> {
-    let (req, request_dir) = read_request(args.request.as_deref(), args.stdin)?;
-    let SdkRequest {
-        options,
-        spec: raw_spec,
-        ..
-    } = req;
+    let request_path = args.resolved_request().map(Path::to_path_buf);
+    let (req, request_dir) = read_request(request_path.as_deref(), args.stdin)?;
+    let (options, _sdk, raw_spec) = req.into_parts();
 
-    match preprocess_sdk_spec(raw_spec) {
+    let mut option_diags: Vec<SdkDiagnosticJson> = Vec::new();
+    let arch = match parse_arch_opt(options.arch.as_deref()) {
+        Ok(a) => a,
+        Err(e) => {
+            option_diags.push(SdkDiagnosticJson {
+                path: "options.arch".to_string(),
+                message: e.to_string(),
+            });
+            None
+        }
+    };
+    let compressor = match parse_compressor_opt(options.compressor.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            option_diags.push(SdkDiagnosticJson {
+                path: "options.compressor".to_string(),
+                message: e.to_string(),
+            });
+            None
+        }
+    };
+
+    match raw_spec.preprocess_unvalidated() {
         Ok(mut spec) => {
-            if spec.base_dir.is_none() {
-                spec.base_dir = args.base_dir.or(options.base_dir).or(request_dir);
-            }
-            let diags: Vec<SdkDiagnosticJson> =
-                spec.validate_all().iter().map(SdkDiagnosticJson::from).collect();
+            let effective_base_dir = args
+                .base_dir
+                .clone()
+                .or(options.base_dir.clone())
+                .or_else(|| spec.base_dir.clone())
+                .or(request_dir);
+            let env_epoch = resolve_source_date_epoch(None, &crate::ir::FrontendOptions::default());
+            let effective_epoch = env_epoch.or(if options.reproducible { Some(0) } else { None });
+            let ov = SpecCliOverrides {
+                arch,
+                compressor,
+                solid: options.solid,
+                level: options.level,
+                dict_size: options.dict_size,
+                effective_epoch,
+                base_dir: effective_base_dir,
+                out_file: options.out.clone(),
+            };
+            apply_spec_overrides(&mut spec, &ov);
+
+            let mut diags = option_diags;
+            diags.extend(spec.validate_all().iter().map(SdkDiagnosticJson::from));
             let ok = diags.is_empty();
             let resp = SdkValidateResponse {
                 ok,
@@ -264,20 +327,28 @@ fn run_sdk_validate(args: SdkValidateArgs) -> Result<ExitCode> {
             })
         }
         Err(SdkError::Spec(SpecError::Validation(diags))) => {
+            let mut all_diags = option_diags;
+            all_diags.extend(diags.iter().map(SdkDiagnosticJson::from));
             let resp = SdkValidateResponse {
                 ok: false,
                 protocol: SDK_PROTOCOL_V1,
-                diagnostics: diags.iter().map(SdkDiagnosticJson::from).collect(),
+                diagnostics: all_diags,
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(ExitCode::from(1))
         }
         Err(other) => {
+            let mut all_diags = option_diags;
+            let path = other.diagnostic_path().unwrap_or("spec").to_string();
+            all_diags.push(SdkDiagnosticJson {
+                path,
+                message: other.to_string(),
+            });
             let resp = json!({
                 "ok": false,
                 "protocol": SDK_PROTOCOL_V1,
                 "error": other.to_string(),
-                "diagnostics": [{ "path": "spec", "message": other.to_string() }],
+                "diagnostics": all_diags,
             });
             println!("{}", serde_json::to_string_pretty(&resp)?);
             Ok(ExitCode::from(1))
@@ -286,15 +357,11 @@ fn run_sdk_validate(args: SdkValidateArgs) -> Result<ExitCode> {
 }
 
 fn run_sdk_dump_ir(args: SdkDumpIrArgs) -> Result<()> {
-    let (req, request_dir) = read_request(args.request.as_deref(), args.stdin)?;
-    let SdkRequest {
-        options,
-        sdk,
-        spec: raw_spec,
-        ..
-    } = req;
+    let request_path = args.resolved_request().map(Path::to_path_buf);
+    let (req, request_dir) = read_request(request_path.as_deref(), args.stdin)?;
+    let (options, sdk, raw_spec) = req.into_parts();
 
-    let mut spec = preprocess_sdk_spec(raw_spec)?;
+    let mut spec = raw_spec.preprocess_unvalidated()?;
     let arch = parse_arch_opt(options.arch.as_deref())?;
     let compressor = parse_compressor_opt(options.compressor.as_deref())?;
     let effective_base_dir = args
@@ -314,9 +381,10 @@ fn run_sdk_dump_ir(args: SdkDumpIrArgs) -> Result<()> {
         dict_size: options.dict_size,
         effective_epoch,
         base_dir: effective_base_dir.clone(),
-        out_file: None,
+        out_file: options.out.clone(),
     };
     apply_spec_overrides(&mut spec, &ov);
+    spec.validate()?;
 
     let unit = lower_spec_with_base_dir(&spec, effective_base_dir.as_deref())?;
     let frontend_label = sdk
@@ -380,6 +448,16 @@ fn run_sdk_doctor(args: SdkDoctorArgs) -> Result<()> {
         ok: true,
         version: env!("CARGO_PKG_VERSION"),
         protocol: SDK_PROTOCOL_V1,
+        supported_protocols: vec![SDK_PROTOCOL_V1],
+        capabilities: SdkDoctorCapabilities {
+            script_blocks: cfg!(feature = "ts"),
+            inline_text: true,
+            inline_base64: true,
+            camel_case_ast: true,
+            strict_eq: true,
+            zstd: cfg!(feature = "codec-zstd"),
+            lzma: cfg!(feature = "codec-lzma"),
+        },
         executable: exe,
         stubs_dir: stubs_dir.map(|p| p.display().to_string()),
         available_stubs,
@@ -388,50 +466,8 @@ fn run_sdk_doctor(args: SdkDoctorArgs) -> Result<()> {
     Ok(())
 }
 
-fn merge_schema_defs(
-    req_defs: &mut serde_json::Map<String, Value>,
-    spec_defs: serde_json::Map<String, Value>,
-) -> Result<()> {
-    for (k, v) in spec_defs {
-        if let Some(existing) = req_defs.get(&k) {
-            if existing != &v {
-                return Err(CliError::Usage(format!(
-                    "JSON schema $defs collision on key '{k}' between SdkRequest and InstallerSpec"
-                )));
-            }
-        } else {
-            req_defs.insert(k, v);
-        }
-    }
-    Ok(())
-}
-
 fn run_sdk_schema(args: SchemaArgs) -> Result<()> {
-    let mut req_val = serde_json::to_value(schemars::schema_for!(SdkRequest))?;
-    let mut spec_val = serde_json::to_value(spec_json_schema())?;
-
-    if let Some(Value::Object(spec_defs)) = spec_val.as_object_mut().and_then(|m| m.remove("$defs"))
-    {
-        if let Some(req_obj) = req_val.as_object_mut() {
-            let defs_entry = req_obj
-                .entry("$defs")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Value::Object(req_defs) = defs_entry {
-                merge_schema_defs(req_defs, spec_defs)?;
-            }
-        }
-    }
-    if let Some(spec_obj) = spec_val.as_object_mut() {
-        spec_obj.remove("$schema");
-    }
-    if let Some(props) = req_val
-        .as_object_mut()
-        .and_then(|m| m.get_mut("properties"))
-        .and_then(Value::as_object_mut)
-    {
-        props.insert("spec".to_string(), spec_val);
-    }
-
+    let req_val = sdk_request_json_schema()?;
     let mut out = serde_json::to_string_pretty(&req_val)?;
     out.push('\n');
     write_output(args.out.as_deref(), &out, "SDK JSON Schema")
@@ -466,17 +502,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merge_schema_defs_errors_on_conflicting_definitions() {
-        let mut req_defs = serde_json::Map::new();
-        req_defs.insert("Shared".to_string(), json!({ "type": "string" }));
-        let mut same = serde_json::Map::new();
-        same.insert("Shared".to_string(), json!({ "type": "string" }));
-        merge_schema_defs(&mut req_defs, same).expect("identical definitions allowed");
-
-        let mut conflict = serde_json::Map::new();
-        conflict.insert("Shared".to_string(), json!({ "type": "integer" }));
-        let err = merge_schema_defs(&mut req_defs, conflict)
-            .expect_err("conflicting $defs key must error");
-        assert!(err.to_string().contains("$defs collision"));
+    fn sdk_request_schema_includes_wire_sugar_and_defs() {
+        let schema = sdk_request_json_schema().expect("build SDK schema");
+        let defs = schema["$defs"].as_object().expect("$defs object");
+        assert!(defs.contains_key("SdkScriptBlock"));
+        assert!(defs.contains_key("SdkStmtBlock"));
+        assert!(defs.contains_key("SdkCallbackSlot"));
+        assert!(defs.contains_key("SdkFunctionsField"));
+        assert!(defs["FileEntrySpec"]["properties"]["inlineText"].is_object());
+        assert!(defs["FileEntrySpec"]["properties"]["inlineBase64"].is_object());
+        assert!(defs["SpecSection"]["properties"]["run"].is_object());
+        assert!(defs["UninstallSpec"]["properties"]["run"].is_object());
+        assert!(schema["properties"]["spec"]["properties"]["run"].is_object());
+        assert_eq!(schema["properties"]["protocol"]["const"], SDK_PROTOCOL_V1);
     }
 }

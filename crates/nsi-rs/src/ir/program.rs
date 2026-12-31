@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::ir::config::{CompressMode, InstallerConfig, TargetArch};
 use crate::ir::instruction::{DatablockRef, FileTimestamp, FunctionRef, IrStmt};
 use crate::ir::resource::{LicenseData, ResourceConfig};
+use crate::ir::spans::IrDebugSpans;
 use crate::ir::variable::{VarRef, VariableTable};
 
 /// License agreement acceptance requirement (`LicenseForceSelection`).
@@ -482,7 +483,7 @@ impl DatablockAsset {
         self
     }
 
-    /// Set a per-asset compression level override (`0..=9`, `SetCompressionLevel`).
+    /// Set a per-asset compression level override (`1..=22` for Zstd, `0..=9` for LZMA; `SetCompressionLevel`).
     #[inline]
     pub const fn with_compress_level(mut self, level: u32) -> Self {
         self.compress_level = Some(level);
@@ -520,7 +521,7 @@ impl DatablockAsset {
         }
     }
 
-    /// Resolve the effective compression level (`0..=9`) given the global default.
+    /// Resolve the effective compression level (`1..=22` for Zstd, `0..=9` for LZMA) given the global default.
     #[inline]
     pub const fn effective_compress_level(&self, default_level: u32) -> u32 {
         match self.compress_level {
@@ -554,8 +555,8 @@ pub struct PluginSpec {
 
 /// Complete, frontend-agnostic installer intermediate representation (`InstallerIr`).
 ///
-/// Decouples every frontend (`.nsi` parser, `.ir.json` loader, or pure-Rust [`crate::ir::InstallerIrBuilder`])
-/// from the backend compiler/packer (`rsis::compiler`).
+/// Decouples `.nsi` script parsing and preprocessing (`nsi-rs`) from the RSIS bytecode
+/// compiler and `RSISPAK` v1 packer (`rsis::compiler`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallerIr {
     /// Installer build, compression, UI, and header configuration.
@@ -582,6 +583,9 @@ pub struct InstallerIr {
     /// Explicit plugin DLL dependencies referenced by `CallInstDLL` / `InitPluginsDir`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginSpec>,
+    /// Optional source-location side-table for diagnostic spans (not serialized, ignored by `Eq`).
+    #[serde(skip, default)]
+    pub spans: IrDebugSpans,
 }
 
 impl Default for InstallerIr {
@@ -595,6 +599,7 @@ impl Default for InstallerIr {
             uninstall: None,
             datablock: Vec::new(),
             plugins: Vec::new(),
+            spans: IrDebugSpans::default(),
         }
     }
 }

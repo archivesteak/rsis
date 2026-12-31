@@ -1,3 +1,4 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::{checked_align_up_u32, read_u32_at, BinaryReader, BinaryWriter};
@@ -67,7 +68,8 @@ pub const SIZEOF_FILE_HEADER: usize = 20;
 pub const SIZEOF_SECTION_HEADER: usize = 40;
 
 /// PE binary format variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum PeFormat {
     /// PE32 (32-bit, magic `0x010B`).
     Pe32,
@@ -91,7 +93,8 @@ impl PeFormat {
 }
 
 /// Target CPU architecture decoded from `IMAGE_FILE_HEADER.Machine`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Machine {
     I386,
     Amd64,
@@ -130,14 +133,16 @@ impl Machine {
 }
 
 /// Parsed DOS header fields needed for PE parsing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DosHeader {
     pub e_magic: u16,
     pub e_lfanew: u32,
 }
 
 /// Parsed COFF `IMAGE_FILE_HEADER`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FileHeader {
     pub machine: u16,
     pub number_of_sections: u16,
@@ -149,14 +154,16 @@ pub struct FileHeader {
 }
 
 /// Parsed `IMAGE_DATA_DIRECTORY`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DataDirectory {
     pub virtual_address: u32,
     pub size: u32,
 }
 
 /// Unified parsed representation of `IMAGE_OPTIONAL_HEADER32` and `IMAGE_OPTIONAL_HEADER64`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OptionalHeader {
     pub format: PeFormat,
     pub major_linker_version: u8,
@@ -193,7 +200,8 @@ pub struct OptionalHeader {
 }
 
 /// Parsed `IMAGE_SECTION_HEADER`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SectionHeader {
     pub name_bytes: [u8; 8],
     pub virtual_size: u32,
@@ -241,7 +249,8 @@ impl SectionHeader {
 }
 
 /// Zero-copy parsed PE32 / PE32+ headers and section table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PeHeaders {
     pub dos_header: DosHeader,
     pub file_header: FileHeader,
@@ -912,6 +921,67 @@ impl PeHeaders {
 
         Ok(())
     }
+
+    /// Returns `true` if `data` (backing a PE32 image with these headers) contains a valid
+    /// `IMAGE_LOAD_CONFIG_DIRECTORY32` with `Size >= 72`, `SEHandlerTable != 0`, and `SEHandlerCount > 0`.
+    pub fn has_safe_seh_handlers_in(&self, data: &[u8]) -> bool {
+        const MIN_SAFE_SEH_LOAD_CONFIG_SIZE: u32 = 72;
+        const SE_HANDLER_TABLE_OFFSET: usize = 0x40;
+        const SE_HANDLER_COUNT_OFFSET: usize = 0x44;
+
+        if self.format() != PeFormat::Pe32 {
+            return false;
+        }
+        let Some(dd) = self.data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) else {
+            return false;
+        };
+        if dd.virtual_address == 0 || dd.size < 4 {
+            return false;
+        }
+        let Some(offset) = self.rva_to_file_offset(dd.virtual_address) else {
+            return false;
+        };
+        let Some(end_rva) = dd
+            .virtual_address
+            .checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1)
+        else {
+            return false;
+        };
+        let Some(end_offset) = self.rva_to_file_offset(end_rva) else {
+            return false;
+        };
+        if end_offset != offset.saturating_add((MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1) as usize) {
+            return false;
+        }
+        let Some(end) = offset.checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE as usize) else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+
+        let Ok(size) = read_u32_at(data, offset, "IMAGE_LOAD_CONFIG_DIRECTORY32.Size") else {
+            return false;
+        };
+        if size < MIN_SAFE_SEH_LOAD_CONFIG_SIZE {
+            return false;
+        }
+        let Ok(se_handler_table) = read_u32_at(
+            data,
+            offset + SE_HANDLER_TABLE_OFFSET,
+            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerTable",
+        ) else {
+            return false;
+        };
+        let Ok(se_handler_count) = read_u32_at(
+            data,
+            offset + SE_HANDLER_COUNT_OFFSET,
+            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerCount",
+        ) else {
+            return false;
+        };
+        se_handler_table != 0 && se_handler_count > 0
+    }
 }
 
 fn shift_u32(value: u32, delta: i64, context: &'static str) -> Result<u32> {
@@ -1013,66 +1083,7 @@ impl PeFile {
     /// Returns `false` for PE32+ images and whenever the load configuration directory is
     /// missing, unmapped, or truncated.
     pub fn has_safe_seh_handlers(&self) -> bool {
-        const MIN_SAFE_SEH_LOAD_CONFIG_SIZE: u32 = 72;
-        const SE_HANDLER_TABLE_OFFSET: usize = 0x40;
-        const SE_HANDLER_COUNT_OFFSET: usize = 0x44;
-
-        if self.headers.format() != PeFormat::Pe32 {
-            return false;
-        }
-        let Some(dd) = self
-            .headers
-            .data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
-        else {
-            return false;
-        };
-        if dd.virtual_address == 0 || dd.size < 4 {
-            return false;
-        }
-        let Some(offset) = self.headers.rva_to_file_offset(dd.virtual_address) else {
-            return false;
-        };
-        let Some(end_rva) = dd
-            .virtual_address
-            .checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1)
-        else {
-            return false;
-        };
-        let Some(end_offset) = self.headers.rva_to_file_offset(end_rva) else {
-            return false;
-        };
-        if end_offset != offset.saturating_add((MIN_SAFE_SEH_LOAD_CONFIG_SIZE - 1) as usize) {
-            return false;
-        }
-        let Some(end) = offset.checked_add(MIN_SAFE_SEH_LOAD_CONFIG_SIZE as usize) else {
-            return false;
-        };
-        if end > self.data.len() {
-            return false;
-        }
-
-        let Ok(size) = read_u32_at(&self.data, offset, "IMAGE_LOAD_CONFIG_DIRECTORY32.Size")
-        else {
-            return false;
-        };
-        if size < MIN_SAFE_SEH_LOAD_CONFIG_SIZE {
-            return false;
-        }
-        let Ok(se_handler_table) = read_u32_at(
-            &self.data,
-            offset + SE_HANDLER_TABLE_OFFSET,
-            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerTable",
-        ) else {
-            return false;
-        };
-        let Ok(se_handler_count) = read_u32_at(
-            &self.data,
-            offset + SE_HANDLER_COUNT_OFFSET,
-            "IMAGE_LOAD_CONFIG_DIRECTORY32.SEHandlerCount",
-        ) else {
-            return false;
-        };
-        se_handler_table != 0 && se_handler_count > 0
+        self.headers.has_safe_seh_handlers_in(&self.data)
     }
 
     /// Sets `FileHeader.TimeDateStamp` in both parsed headers and raw PE bytes, returning any
@@ -1093,20 +1104,21 @@ impl PeFile {
             "FileHeader.TimeDateStamp",
         )?;
         self.headers.file_header.time_date_stamp = ts;
+        normalize_debug_directory_timestamps(&mut self.data, &self.headers, ts)?;
         if self.headers.optional_header.checksum != 0 {
             self.update_checksum()?;
         }
         Ok(())
     }
 
-    /// Sets `FileHeader.TimeDateStamp` in both parsed headers and raw PE bytes without
-    /// modifying unrelated header or section data.
+    /// Sets `FileHeader.TimeDateStamp` in both parsed headers and raw PE bytes, propagating any
+    /// write or checksum-update error.
     ///
     /// If `OptionalHeader.CheckSum` is currently non-zero, the PE CheckSum is recomputed
     /// and updated in both `self.headers` and `self.data`. When `OptionalHeader.CheckSum`
     /// is `0`, it is left untouched (call [`PeFile::update_checksum`] if desired).
-    pub fn set_time_date_stamp(&mut self, ts: u32) {
-        let _ = self.try_set_time_date_stamp(ts);
+    pub fn set_time_date_stamp(&mut self, ts: u32) -> Result<()> {
+        self.try_set_time_date_stamp(ts)
     }
 
     /// Computes the standard Windows PE CheckSum (`MapFileAndCheckSum` / `CheckSumMappedFile`).
@@ -1192,4 +1204,170 @@ pub fn calculate_pe_checksum(data: &[u8], checksum_offset: usize) -> u32 {
 pub fn calculate_pe_checksum_auto(data: &[u8]) -> Result<u32> {
     let headers = PeHeaders::parse(data)?;
     Ok(calculate_pe_checksum(data, headers.checksum_offset))
+}
+
+/// Streaming Windows PE CheckSum accumulator matching [`calculate_pe_checksum`] byte-for-byte
+/// over arbitrarily chunked writes (including multi-GiB overlays) with O(1) memory.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamingPeChecksum {
+    checksum_offset: u64,
+    pos: u64,
+    sum: u32,
+    pending_low: Option<u8>,
+}
+
+impl StreamingPeChecksum {
+    /// Create a new streaming PE checksum accumulator that skips the 4-byte `CheckSum` field at
+    /// `checksum_offset`.
+    #[inline]
+    pub const fn new(checksum_offset: u64) -> Self {
+        Self {
+            checksum_offset,
+            pos: 0,
+            sum: 0,
+            pending_low: None,
+        }
+    }
+
+    /// Feed a slice of PE / overlay bytes into the checksum accumulator.
+    pub fn update(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let csum_start = self.checksum_offset;
+        let csum_end = csum_start.saturating_add(4);
+        let chunk_start = self.pos;
+        let chunk_end = chunk_start.saturating_add(bytes.len() as u64);
+
+        // Fast path: chunk does not overlap the 4-byte checksum field.
+        if chunk_end <= csum_start || chunk_start >= csum_end {
+            let mut slice = bytes;
+            let mut acc = self.sum as u64;
+            if let Some(lo) = self.pending_low.take() {
+                acc += u16::from_le_bytes([lo, slice[0]]) as u64;
+                slice = &slice[1..];
+            }
+            let pairs = slice.chunks_exact(2);
+            let rem = pairs.remainder();
+            for pair in pairs {
+                acc += u16::from_le_bytes([pair[0], pair[1]]) as u64;
+            }
+            if let Some(&b) = rem.first() {
+                self.pending_low = Some(b);
+            }
+            while acc > 0xFFFF {
+                acc = (acc & 0xFFFF) + (acc >> 16);
+            }
+            self.sum = acc as u32;
+            self.pos = chunk_end;
+            return;
+        }
+
+        // Slow path: chunk overlaps the 4-byte checksum field.
+        let mut acc = self.sum as u64;
+        for &raw_b in bytes {
+            let b = if self.pos >= csum_start && self.pos < csum_end {
+                0
+            } else {
+                raw_b
+            };
+            if let Some(lo) = self.pending_low.take() {
+                acc += u16::from_le_bytes([lo, b]) as u64;
+            } else {
+                self.pending_low = Some(b);
+            }
+            self.pos = self.pos.saturating_add(1);
+        }
+        while acc > 0xFFFF {
+            acc = (acc & 0xFFFF) + (acc >> 16);
+        }
+        self.sum = acc as u32;
+    }
+
+    /// Total bytes fed into the accumulator so far.
+    #[inline]
+    pub const fn bytes_hashed(&self) -> u64 {
+        self.pos
+    }
+
+    /// Appends a second streaming checksum computed over a contiguous suffix starting at an
+    /// even byte boundary (`self.bytes_hashed() % 2 == 0`).
+    ///
+    /// Allows combining `pe_bytes_padded || finalized_header` (even length) with an already
+    /// streamed overlay body (even or odd length) in O(1) without re-reading the file.
+    pub fn append_aligned(&mut self, other: Self) {
+        debug_assert!(
+            self.pending_low.is_none(),
+            "StreamingPeChecksum::append_aligned requires even-aligned prefix"
+        );
+        let mut acc = (self.sum as u64) + (other.sum as u64);
+        while acc > 0xFFFF {
+            acc = (acc & 0xFFFF) + (acc >> 16);
+        }
+        self.sum = acc as u32;
+        self.pos = self.pos.saturating_add(other.pos);
+        self.pending_low = other.pending_low;
+    }
+
+    /// Finalize and return the Windows PE CheckSum (`sum + (total_len as u32)`).
+    #[inline]
+    pub fn finalize(mut self) -> u32 {
+        let mut acc = self.sum as u64;
+        if let Some(lo) = self.pending_low.take() {
+            acc += u16::from_le_bytes([lo, 0]) as u64;
+        }
+        while acc > 0xFFFF {
+            acc = (acc & 0xFFFF) + (acc >> 16);
+        }
+        (acc as u32).wrapping_add(self.pos as u32)
+    }
+}
+
+/// Normalizes `IMAGE_DEBUG_DIRECTORY.TimeDateStamp` (offset +4 in every 28-byte debug entry)
+/// to `ts` for reproducible builds under `SOURCE_DATE_EPOCH`.
+pub fn normalize_debug_directory_timestamps(
+    buf: &mut [u8],
+    headers: &PeHeaders,
+    ts: u32,
+) -> Result<()> {
+    const IMAGE_DEBUG_DIRECTORY_SIZE: usize = 28;
+    let Some(debug_dd) = headers.data_directory(IMAGE_DIRECTORY_ENTRY_DEBUG) else {
+        return Ok(());
+    };
+    if debug_dd.virtual_address == 0 || debug_dd.size < IMAGE_DEBUG_DIRECTORY_SIZE as u32 {
+        return Ok(());
+    }
+    let Some(debug_off) = headers.rva_to_file_offset(debug_dd.virtual_address) else {
+        return Ok(());
+    };
+    let section_raw_end = headers
+        .sections
+        .iter()
+        .find(|s| s.pointer_to_raw_data != 0 && s.contains_rva(debug_dd.virtual_address))
+        .and_then(|s| (s.pointer_to_raw_data as usize).checked_add(s.size_of_raw_data as usize))
+        .unwrap_or(headers.optional_header.size_of_headers as usize)
+        .min(buf.len());
+
+    let count = (debug_dd.size as usize) / IMAGE_DEBUG_DIRECTORY_SIZE;
+    for idx in 0..count {
+        let Some(stride) = idx.checked_mul(IMAGE_DEBUG_DIRECTORY_SIZE) else {
+            break;
+        };
+        let Some(rec_off) = debug_off.checked_add(stride) else {
+            break;
+        };
+        let Some(rec_end) = rec_off.checked_add(IMAGE_DEBUG_DIRECTORY_SIZE) else {
+            break;
+        };
+        if rec_end > section_raw_end {
+            break;
+        }
+        write_slice_at(
+            buf,
+            rec_off + 4,
+            &ts.to_le_bytes(),
+            "IMAGE_DEBUG_DIRECTORY.TimeDateStamp",
+        )?;
+    }
+    Ok(())
 }

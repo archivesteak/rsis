@@ -3,7 +3,8 @@
 //! All matched files are normalized to forward-slash relative paths and sorted lexicographically
 //! so compiled installers are byte-for-byte reproducible across filesystems and operating systems.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use walkdir::WalkDir;
@@ -39,6 +40,85 @@ pub fn resolve_host_path(path: &Path, base_dir: Option<&Path>) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+/// Canonicalize `path` if it exists; otherwise absolutize against `base_dir` / `current_dir()`,
+/// lexically normalize `.` and `..` (resolving existing ancestor symlinks before popping `..`),
+/// and canonicalize the deepest existing ancestor so prefix checks match canonical root paths.
+fn canonicalize_or_normalize_host_path(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut norm = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => norm.push(p.as_os_str()),
+            Component::RootDir => norm.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(c) = std::fs::canonicalize(&norm) {
+                    norm = c;
+                }
+                norm.pop();
+            }
+            Component::Normal(s) => norm.push(s),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = norm.as_path();
+    loop {
+        if let Ok(mut canon_anc) = std::fs::canonicalize(probe) {
+            for seg in tail.into_iter().rev() {
+                canon_anc.push(seg);
+            }
+            return canon_anc;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) if parent != probe => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => return norm,
+        }
+    }
+}
+
+/// Resolve `path` relative to `base_dir`, enforcing canonical containment inside
+/// `allowed_read_roots` whenever `allowed_read_roots` is non-empty.
+pub fn resolve_host_path_checked(
+    path: &Path,
+    base_dir: Option<&Path>,
+    allowed_read_roots: &[PathBuf],
+    field_path: &str,
+) -> Result<PathBuf, SpecError> {
+    let resolved = resolve_host_path(path, base_dir);
+    if allowed_read_roots.is_empty() {
+        return Ok(resolved);
+    }
+    let canon = canonicalize_or_normalize_host_path(&resolved, base_dir);
+    let allowed = allowed_read_roots.iter().any(|root| {
+        let canon_root = canonicalize_or_normalize_host_path(root, base_dir);
+        canon.starts_with(&canon_root)
+    });
+    if !allowed {
+        return Err(SpecError::validation(
+            field_path,
+            format!(
+                "host path '{}' escapes allowed read roots",
+                path.display()
+            ),
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Normalize a relative `Path` to canonical forward-slash UTF-8 string (stripping leading `./`).
@@ -107,7 +187,24 @@ pub fn expand_file_glob(
     field_path: &str,
     source_date_epoch: Option<i64>,
 ) -> Result<Vec<ResolvedFile>, SpecError> {
-    let root = resolve_host_path(&glob_spec.base_dir, spec_base_dir);
+    expand_file_glob_checked(glob_spec, spec_base_dir, &[], field_path, source_date_epoch)
+}
+
+/// Like [`expand_file_glob`], additionally enforcing host read-root confinement whenever
+/// `allowed_read_roots` is non-empty.
+pub fn expand_file_glob_checked(
+    glob_spec: &FileGlobSpec,
+    spec_base_dir: Option<&Path>,
+    allowed_read_roots: &[PathBuf],
+    field_path: &str,
+    source_date_epoch: Option<i64>,
+) -> Result<Vec<ResolvedFile>, SpecError> {
+    let root = resolve_host_path_checked(
+        &glob_spec.base_dir,
+        spec_base_dir,
+        allowed_read_roots,
+        &format!("{field_path}.baseDir"),
+    )?;
     if !root.is_dir() {
         return Err(SpecError::MissingFile {
             kind: "filesGlob base directory",
@@ -137,6 +234,14 @@ pub fn expand_file_glob(
             continue;
         }
         let host_path = entry.path().to_path_buf();
+        if !allowed_read_roots.is_empty() {
+            let _ = resolve_host_path_checked(
+                &host_path,
+                spec_base_dir,
+                allowed_read_roots,
+                field_path,
+            )?;
+        }
         let Ok(rel) = host_path.strip_prefix(&root) else {
             continue;
         };
@@ -177,6 +282,21 @@ pub fn expand_file_glob(
     // Strict lexicographical sort by normalized relative path for reproducible builds.
     matched.sort_by(|a, b| a.normalized_rel_path.cmp(&b.normalized_rel_path));
 
+    // Reject duplicate destination paths (e.g. `preserveStructure: false` flattening `a/x.dll` and `b/x.dll`).
+    let mut seen_dests: HashMap<String, String> = HashMap::with_capacity(matched.len());
+    for rf in &matched {
+        let key = rf.dest_path.to_ascii_lowercase();
+        if let Some(prev) = seen_dests.insert(key, rf.normalized_rel_path.clone()) {
+            return Err(SpecError::validation(
+                field_path,
+                format!(
+                    "glob files '{}' and '{}' collide at destination '{}'",
+                    prev, rf.normalized_rel_path, rf.dest_path
+                ),
+            ));
+        }
+    }
+
     if matched.is_empty() && glob_spec.fail_if_empty {
         return Err(SpecError::validation(
             field_path,
@@ -193,7 +313,10 @@ pub fn expand_file_glob(
 fn build_glob_set(patterns: &[String], field_path: &str) -> Result<GlobSet, SpecError> {
     let mut builder = GlobSetBuilder::new();
     for (idx, pat) in patterns.iter().enumerate() {
-        let normalized = pat.replace('\\', "/");
+        let mut normalized = pat.replace('\\', "/");
+        while let Some(stripped) = normalized.strip_prefix("./") {
+            normalized = stripped.to_string();
+        }
         let glob = Glob::new(&normalized).map_err(|source| SpecError::InvalidGlob {
             path: format!("{field_path}[{idx}]"),
             pattern: pat.clone(),

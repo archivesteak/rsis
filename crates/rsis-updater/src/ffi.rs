@@ -18,9 +18,16 @@ use rsis_core::update::{
 
 use crate::fs_secure::{is_strict_sha256_hex, open_pinned_read_file, parse_strict_json};
 use crate::{
-    hash_file_sha256_handle, inspect_installer_file, RsisUpdater, UpdaterError,
+    hash_file_sha256_handle, inspect_installer_file, RsisUpdater, UpdaterError, VerifiedInstaller,
     DEFAULT_RELEASE_CHANNEL,
 };
+
+/// Opaque C handle retaining a sealed [`VerifiedInstaller`] AND its `FILE_SHARE_READ`-locked
+/// Windows `HANDLE` across verification and launch (zero TOCTOU between verify and spawn).
+pub struct RsisVerifiedInstaller {
+    updater: RsisUpdater,
+    verified: VerifiedInstaller,
+}
 
 pub const RSIS_UPDATER_OK: i32 = 0;
 pub const RSIS_UPDATER_ERR_INVALID_ARG: i32 = 1;
@@ -401,7 +408,7 @@ pub unsafe extern "C" fn rsis_updater_verify_release_json_ex(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn verify_installer_file_inner(
+unsafe fn verify_installer_handle_inner(
     active_root_json: *const c_char,
     signed_release_json: *const c_char,
     installer_path: *const c_char,
@@ -411,10 +418,14 @@ unsafe fn verify_installer_file_inner(
     min_metadata_version: u64,
     now_unix: i64,
     flags: u32,
+    out_handle: *mut *mut RsisVerifiedInstaller,
     out_verified_json: *mut *mut c_char,
     out_error: *mut *mut c_char,
 ) -> i32 {
     unsafe {
+        if !out_handle.is_null() {
+            *out_handle = null_mut();
+        }
         init_out(out_verified_json);
         init_out(out_error);
     }
@@ -505,7 +516,7 @@ unsafe fn verify_installer_file_inner(
         }
     };
 
-    match updater.verify_installer_for_verified_release(&verified_release, Path::new(path_s)) {
+    match updater.verify_installer_file(&verified_release, Path::new(path_s)) {
         Ok(verified) => {
             if !out_verified_json.is_null() {
                 match serde_json::to_string(&verified) {
@@ -523,6 +534,12 @@ unsafe fn verify_installer_file_inner(
                     }
                 }
             }
+            if !out_handle.is_null() {
+                let boxed = Box::new(RsisVerifiedInstaller { updater, verified });
+                unsafe {
+                    *out_handle = Box::into_raw(boxed);
+                }
+            }
             RSIS_UPDATER_OK
         }
         Err(e) => {
@@ -533,6 +550,155 @@ unsafe fn verify_installer_file_inner(
             c
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn verify_installer_file_inner(
+    active_root_json: *const c_char,
+    signed_release_json: *const c_char,
+    installer_path: *const c_char,
+    current_version: *const c_char,
+    arch: *const c_char,
+    expected_channel_opt: Option<*const c_char>,
+    min_metadata_version: u64,
+    now_unix: i64,
+    flags: u32,
+    out_verified_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        verify_installer_handle_inner(
+            active_root_json,
+            signed_release_json,
+            installer_path,
+            current_version,
+            arch,
+            expected_channel_opt,
+            min_metadata_version,
+            now_unix,
+            flags,
+            null_mut(),
+            out_verified_json,
+            out_error,
+        )
+    }
+}
+
+/// Verify a downloaded installer executable and return an opaque [`RsisVerifiedInstaller`] handle
+/// retaining the `FILE_SHARE_READ`-locked Windows handle through [`rsis_updater_launch_handle`].
+///
+/// The returned handle MUST be freed with [`rsis_updater_free_verified`].
+///
+/// # Safety
+/// All non-null input pointers must point to valid NUL-terminated UTF-8 C strings; `out_handle`
+/// and any non-null output pointers must be valid, writable, properly aligned pointers.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rsis_updater_verify_installer_handle(
+    active_root_json: *const c_char,
+    signed_release_json: *const c_char,
+    installer_path: *const c_char,
+    current_version: *const c_char,
+    arch: *const c_char,
+    expected_channel: *const c_char,
+    min_metadata_version: u64,
+    now_unix: i64,
+    flags: u32,
+    out_handle: *mut *mut RsisVerifiedInstaller,
+    out_verified_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    guard_ffi(out_error, || {
+        if out_handle.is_null() {
+            unsafe {
+                init_out(out_verified_json);
+                write_out_string(out_error, "out_handle must not be null");
+            }
+            return RSIS_UPDATER_ERR_INVALID_ARG;
+        }
+        unsafe {
+            verify_installer_handle_inner(
+                active_root_json,
+                signed_release_json,
+                installer_path,
+                current_version,
+                arch,
+                Some(expected_channel),
+                min_metadata_version,
+                now_unix,
+                flags,
+                out_handle,
+                out_verified_json,
+                out_error,
+            )
+        }
+    })
+}
+
+/// Launch a verified installer directly from an opaque [`RsisVerifiedInstaller`] handle while
+/// keeping its `FILE_SHARE_READ`-locked handle alive across process spawn.
+///
+/// # Safety
+/// `handle` must be a valid pointer returned by [`rsis_updater_verify_installer_handle`] that has
+/// not been freed.
+#[no_mangle]
+pub unsafe extern "C" fn rsis_updater_launch_handle(
+    handle: *const RsisVerifiedInstaller,
+    silent: i32,
+    wait: i32,
+    out_exit_code: *mut u32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    guard_ffi(out_error, || {
+        unsafe {
+            init_out(out_error);
+        }
+        if !out_exit_code.is_null() {
+            unsafe {
+                *out_exit_code = 0;
+            }
+        }
+        if handle.is_null() {
+            unsafe {
+                write_out_string(out_error, "null RsisVerifiedInstaller handle");
+            }
+            return RSIS_UPDATER_ERR_INVALID_ARG;
+        }
+        let h = unsafe { &*handle };
+        match h.updater.launch_verified(&h.verified, silent != 0, &[], wait != 0) {
+            Ok(code) => {
+                if wait != 0 && !out_exit_code.is_null() {
+                    unsafe {
+                        *out_exit_code = code;
+                    }
+                }
+                RSIS_UPDATER_OK
+            }
+            Err(e) => {
+                let c = error_code(&e);
+                unsafe {
+                    write_out_string(out_error, &e.to_string());
+                }
+                c
+            }
+        }
+    })
+}
+
+/// Release an opaque [`RsisVerifiedInstaller`] handle and its pinned `FILE_SHARE_READ` lock.
+///
+/// # Safety
+/// `handle` must either be null or a pointer returned by [`rsis_updater_verify_installer_handle`]
+/// that has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn rsis_updater_free_verified(handle: *mut RsisVerifiedInstaller) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() {
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
+        }
+    }));
 }
 
 /// Verify a downloaded installer executable against an active verified [`RootMetadata`] JSON
@@ -736,6 +902,14 @@ pub unsafe extern "C" fn rsis_updater_launch_verified(
             }
         };
 
+        if let Err(e) = crate::inspect_pe_header_handle(&mut locked_file) {
+            let c = error_code(&e);
+            unsafe {
+                write_out_string(out_error, &e.to_string());
+            }
+            return c;
+        }
+
         let (_, actual_hex) = match hash_file_sha256_handle(&mut locked_file) {
             Ok(v) => v,
             Err(e) => {
@@ -756,36 +930,22 @@ pub unsafe extern "C" fn rsis_updater_launch_verified(
             return RSIS_UPDATER_ERR_HASH_MISMATCH;
         }
 
-        let mut cmd = std::process::Command::new(&canon_path);
-        if silent != 0 {
-            cmd.arg("/S");
-        }
-        if wait != 0 {
-            match cmd.status() {
-                Ok(st) => {
-                    if !out_exit_code.is_null() {
-                        unsafe {
-                            *out_exit_code = st.code().unwrap_or(1) as u32;
-                        }
-                    }
-                    RSIS_UPDATER_OK
-                }
-                Err(e) => {
+        let args: &[&str] = if silent != 0 { &["/S"] } else { &[] };
+        match crate::launch_verified_exe_path(&canon_path, args, wait != 0) {
+            Ok(code) => {
+                if wait != 0 && !out_exit_code.is_null() {
                     unsafe {
-                        write_out_string(out_error, &format!("launch failed: {e}"));
+                        *out_exit_code = code;
                     }
-                    RSIS_UPDATER_ERR_LAUNCH
                 }
+                RSIS_UPDATER_OK
             }
-        } else {
-            match cmd.spawn() {
-                Ok(_) => RSIS_UPDATER_OK,
-                Err(e) => {
-                    unsafe {
-                        write_out_string(out_error, &format!("launch failed: {e}"));
-                    }
-                    RSIS_UPDATER_ERR_LAUNCH
+            Err(e) => {
+                let c = error_code(&e);
+                unsafe {
+                    write_out_string(out_error, &e.to_string());
                 }
+                c
             }
         }
     })

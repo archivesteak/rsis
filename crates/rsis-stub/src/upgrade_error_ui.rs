@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::d2d::{self, UiThemePalette};
+use crate::d2d::theme::{self as d2d, UiThemePalette};
 use crate::state::{StubState, UpgradeAuthFailureInfo};
 use crate::tchar::to_wide;
 use crate::ui::{copy_text_to_clipboard, get_window_long_ptr, set_window_long_ptr};
@@ -534,8 +534,8 @@ pub(crate) unsafe fn create_upgrade_error_window(
     ensure_error_class_registered(state.hinstance);
 
     let (dark_mode, accent_color) = {
-        let core = state.lock_core();
-        (core.dark_mode, core.accent_color)
+        let ui = state.lock_ui();
+        (ui.dark_mode, ui.accent_color)
     };
     let hfont = SendMessageW(hwnd_parent, WM_GETFONT, 0, 0) as usize;
     let class_w = to_wide(UPGRADE_ERROR_CLASS_NAME);
@@ -716,8 +716,8 @@ pub(crate) unsafe fn reapply_theme_if_upgrade_error(hwnd: HWND, state: &StubStat
         return true;
     }
     let (dark_mode, accent_color) = {
-        let core = state.lock_core();
-        (core.dark_mode, core.accent_color)
+        let ui = state.lock_ui();
+        (ui.dark_mode, ui.accent_color)
     };
     let st = &mut *ptr;
     apply_theme_brushes(st, dark_mode, accent_color);

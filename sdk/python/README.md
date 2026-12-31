@@ -11,10 +11,12 @@ Zero-dependency Python SDK targeting the RSIS multi-language wire protocol (`rsi
 - **Callback & `$script` ergonomics**: inline lambdas/callables, `with` blocks, and portable `script_block(...)` payloads with automatic unique `SpecFunction` synthesis.
 - **CLI bridge**: `discover_rsis`, `to_sdk_request`, `validate`, `build`, `dump_ir`, `doctor`, and `schema` with typed dataclass reports and rich `RsisSdkError`.
 
-## Quick Start
+## Quick Start (Classic Native Win32 MUI2 — Default)
+
+Out of the box, RSIS builds classic native Win32 MUI2 installers matching NSIS's visual layout:
 
 ```python
-from rsis import Arch, ColorScheme, Backdrop, ExecutionLevel, Installer, expr
+from rsis import Arch, ExecutionLevel, FinishPage, Installer, WelcomePage, expr
 
 inst = (
     Installer(
@@ -24,12 +26,43 @@ inst = (
         publisher="Example Corp",
         out_file="dist/myapp-setup.exe",
         arch=Arch.X64,
+        install_dir="$LOCALAPPDATA\\MyApp",
         auto_uninstall=True,
     )
     .compression(codec="zstd", level=6)
     .pe(request_execution_level=ExecutionLevel.USER)
-    .ui(color_scheme=ColorScheme.DARK, backdrop=Backdrop.MICA)
+    .ui(
+        welcome=WelcomePage(title="Welcome to MyApp", text="Click Next to install."),
+        finish=FinishPage(title="Setup Complete", text="MyApp has been installed."),
+    )
+    .welcome_page()
+    .directory_page()
+    .inst_files_page()
+    .finish_page()
 )
+
+with inst.section("Core", read_only=True) as core:
+    core.inline_file("Hello RSIS!\n", dest="$INSTDIR\\hello.txt")
+    with core.run() as ctx:
+        with ctx.if_(~expr.is_admin()):
+            ctx.ui.detail_print("Installing in user mode")
+        # Path-taking methods auto-template strings/Paths containing `$`;
+        # wrap in `expr.str_("$LITERAL")` when you explicitly want a literal `$`.
+        # Use `expr.concat(...)` for string concatenation (`+` is 64-bit integer addition).
+        ctx.fs.write_text_file("$INSTDIR\\ready.txt", "ok")
+
+report = inst.build()
+print(report.protocol, report.out_path, report.total_size)
+```
+
+## Opt-In Modern Theme & Direct2D Canvas
+
+Built-in Classic and MUI2 pages remain pure native Win32 by default. Installer authors who want a custom branded screen can opt in to Windows 11 DWM theming (`ColorScheme.DARK`, `Backdrop.MICA`) and custom Direct2D `canvas` controls:
+
+```python
+from rsis import Backdrop, ColorScheme
+
+inst.ui(color_scheme=ColorScheme.DARK, backdrop=Backdrop.MICA)
 
 with inst.screen(full_window=True, header_title="Welcome") as screen:
     with screen.on_show() as ctx:
@@ -39,20 +72,6 @@ with inst.screen(full_window=True, header_title="Welcome") as screen:
             cv.flush()
     with screen.column(padding=12) as col:
         col.canvas("hero", height=64)
-
-inst.inst_files_page()
-
-with inst.section("Core", read_only=True) as core:
-    core.inline_file("Hello RSIS!\n", dest="$INSTDIR\\hello.txt")
-    with core.run() as ctx:
-        with ctx.if_(~expr.is_admin()):
-            ctx.ui.detail_print("Installing in user mode")
-        # Path-taking methods auto-template strings/Paths containing `$`;
-        # wrap in `expr.str_("$LITERAL")` when you explicitly want a literal `$`.
-        ctx.fs.write_text_file("$INSTDIR\\ready.txt", "ok")
-
-report = inst.build()
-print(report.out_path, report.total_size)
 ```
 
 ## Running Tests

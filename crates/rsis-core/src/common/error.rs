@@ -5,7 +5,7 @@ use std::fmt;
 /// Errors returned when decoding or validating RSIS containers (`RSISPAK`), manifests, or VM modules.
 ///
 /// Implements [`fmt::Display`] and [`std::error::Error`] manually without `thiserror` or heap
-/// formatting allocations so `stub-core` stays minimal.
+/// formatting allocations so `default-features = false` stub builds stay minimal.
 #[derive(Debug)]
 pub enum ContainerError {
     /// Input slice or stream ended before the required number of bytes were available.
@@ -20,6 +20,8 @@ pub enum ContainerError {
     InvalidFlags(u32),
     /// Cryptographic integrity check (header or body SHA-256) failed.
     IntegrityFailed(&'static str),
+    /// Underlying cryptographic provider (e.g. Win32 CNG SHA-256) failed.
+    CryptoFailed(&'static str),
     /// Byte sequence is not valid UTF-8.
     InvalidUtf8,
     /// Discriminant does not correspond to any valid enum variant.
@@ -46,6 +48,7 @@ impl fmt::Display for ContainerError {
             Self::UnsupportedCodec(c) => write!(f, "unsupported compression codec {c}"),
             Self::InvalidFlags(flags) => write!(f, "invalid RSIS flags 0x{flags:08X}"),
             Self::IntegrityFailed(what) => write!(f, "integrity check failed: {what}"),
+            Self::CryptoFailed(what) => write!(f, "cryptographic provider failed: {what}"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 string"),
             Self::InvalidEnum { kind, value } => {
                 write!(f, "invalid {kind} discriminant: {value}")

@@ -440,7 +440,7 @@ SectionEnd
     assert_eq!(v["pe"]["format"], "PE32+");
     assert_eq!(v["pe"]["machine"], "amd64");
     assert_eq!(v["pe"]["is_64bit"], true);
-    assert_eq!(v["pe"]["stub_checksum_valid"], true);
+    assert_eq!(v["pe"]["full_checksum_valid"], true);
     assert_eq!(v["overlay"]["version"], 1);
     assert_eq!(v["overlay"]["codec"], "lzma");
     assert_eq!(v["overlay"]["solid"], true);
@@ -1484,4 +1484,460 @@ dest = "$INSTDIR\\app.txt"
         .output()
         .unwrap();
     assert!(!verify_tampered.status.success(), "tampered installer must fail verify");
+}
+
+#[test]
+fn review4_cli_init_diff_warnings_arch_and_compat_regressions() {
+    let tmp = TempDir::new().unwrap();
+
+    // CLI-001 & CLI-002: init templates escape hostile --name safely and emit valid Go & C# code
+    let hostile_name = r#"App"`;${1+1}$ENV{PATH}"#;
+    for (tpl, file, must_not_contain, must_contain) in [
+        ("go", "main.go", "s.ReadOnly()", "s.ReadOnly(true)"),
+        ("go", "main.go", "Run(func(", "Steps(func("),
+        ("csharp", "Program.cs", "@\"$LOCALAPPDATA", "new RsisInstaller("),
+        ("kotlin", "Installer.kt", ";${1+1}", ";\\${1+1}"),
+        ("cmake", "CMakeLists.txt", ";${1+1}", "\\;\\${1+1}"),
+    ] {
+        let dir = tmp.path().join(format!("init_{tpl}"));
+        let _ = fs::remove_dir_all(&dir);
+        let out = Command::new(rsis_bin())
+            .args(["init", "--template", tpl, "--name", hostile_name, "--dir"])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert_success(&out, &format!("rsis init --template {tpl}"));
+        let text = fs::read_to_string(dir.join(file)).unwrap();
+        assert!(
+            !text.contains(must_not_contain),
+            "CLI-001/002: {tpl}/{file} must not contain `{must_not_contain}`:\n{text}"
+        );
+        assert!(
+            text.contains(must_contain),
+            "CLI-001/002: {tpl}/{file} must contain `{must_contain}`:\n{text}"
+        );
+    }
+    // C# RootNamespace must be a valid identifier (no hyphens)
+    let csproj_dir = tmp.path().join("init_csharp_ns");
+    let cs_out = Command::new(rsis_bin())
+        .args(["init", "--template", "csharp", "--name", "my-cool-app", "--dir"])
+        .arg(&csproj_dir)
+        .output()
+        .unwrap();
+    assert_success(&cs_out, "init csharp ns");
+    let csproj = fs::read_to_string(csproj_dir.join("Installer.csproj")).unwrap();
+    assert!(
+        csproj.contains("<RootNamespace>MyCoolApp</RootNamespace>"),
+        "CLI-002: expected valid C# RootNamespace, got:\n{csproj}"
+    );
+
+    // CLI-003: rsis diff catches 1-byte mutation in PE stub .text section
+    let src_toml = tmp.path().join("diff_base.toml");
+    fs::write(
+        &src_toml,
+        r#"
+id = "com.example.diffstub"
+name = "DiffStubApp"
+version = "1.0.0"
+arch = "x64"
+[[files]]
+inlineBytes = [112, 97, 121, 108, 111, 97, 100]
+dest = "$INSTDIR\\a.txt"
+"#,
+    )
+    .unwrap();
+    let exe_a = tmp.path().join("diff_a.exe");
+    let exe_b = tmp.path().join("diff_b.exe");
+    let build_a = Command::new(rsis_bin())
+        .args(["build", "--reproducible", "--stub-dir"])
+        .arg(workspace_stubs_dir())
+        .arg(&src_toml)
+        .arg("-o")
+        .arg(&exe_a)
+        .output()
+        .unwrap();
+    assert_success(&build_a, "build diff_a");
+
+    let mut mutated = fs::read(&exe_a).unwrap();
+    let pe = rsis::pe::PeFile::parse(&mutated).unwrap();
+    let text_sec = pe
+        .headers()
+        .sections
+        .iter()
+        .find(|s| s.name().eq_ignore_ascii_case(".text"))
+        .expect("stub has .text");
+    let off = text_sec.pointer_to_raw_data as usize + 16;
+    mutated[off] ^= 0xFF;
+    fs::write(&exe_b, &mutated).unwrap();
+
+    let diff_out = Command::new(rsis_bin())
+        .args(["diff", "--json"])
+        .arg(&exe_a)
+        .arg(&exe_b)
+        .output()
+        .unwrap();
+    assert_eq!(
+        diff_out.status.code(),
+        Some(1),
+        "CLI-003: rsis diff must return exit 1 when .text bytes differ"
+    );
+    let dj: Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(dj["equivalent"], false);
+    assert!(
+        dj["differences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["field"].as_str().is_some_and(|f| f.contains(".text"))),
+        "CLI-003: diff must report .text section hash mismatch: {dj}"
+    );
+
+    // CLI-005: --warnings-as-errors aborts BEFORE !packhdr executes
+    let marker = tmp.path().join("packhdr_ran.marker");
+    let warn_nsi = tmp.path().join("warn_hook.nsi");
+    fs::write(
+        &warn_nsi,
+        format!(
+            "OutFile \"{}\"\n!warning \"deliberate warning\"\n!packhdr \"{}\" \"cmd /c echo ran > \\\"{}\\\"\"\nSection S\nSectionEnd\n",
+            tmp.path().join("warn_out.exe").display(),
+            tmp.path().join("hdr.tmp").display(),
+            marker.display(),
+        ),
+    )
+    .unwrap();
+    let w_out = Command::new(rsis_bin())
+        .args(["build", "--warnings-as-errors", "--stub-dir"])
+        .arg(workspace_stubs_dir())
+        .arg(&warn_nsi)
+        .output()
+        .unwrap();
+    assert!(!w_out.status.success(), "CLI-005: build must fail on warnings");
+    assert!(
+        !marker.exists(),
+        "CLI-005: !packhdr must NOT execute when --warnings-as-errors aborts build"
+    );
+
+    // CLI-008 & CLI-013: sign-release rejects mismatched PE arch & verify requires --current-version or opt-in
+    let rel_key = tmp.path().join("rel.key.json");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["update", "keygen", "-o"])
+            .arg(&rel_key)
+            .output()
+            .unwrap(),
+        "keygen rel",
+    );
+    let bad_arch_sign = Command::new(rsis_bin())
+        .args([
+            "update",
+            "sign-release",
+            "--id",
+            "com.example.diffstub",
+            "--version",
+            "1.0.0",
+            "--allow-unsigned",
+            "--sign-key",
+        ])
+        .arg(&rel_key)
+        .arg("--artifact")
+        .arg(format!("x86={}=https://example.com/a.exe", exe_a.display()))
+        .arg("-o")
+        .arg(tmp.path().join("bad_rel.json"))
+        .output()
+        .unwrap();
+    assert!(
+        !bad_arch_sign.status.success(),
+        "CLI-008: sign-release must reject x64 binary declared as x86"
+    );
+    let bad_arch_err = String::from_utf8_lossy(&bad_arch_sign.stderr);
+    assert!(
+        bad_arch_err.to_ascii_lowercase().contains("arch")
+            || bad_arch_err.to_ascii_lowercase().contains("x64"),
+        "CLI-008: expected arch mismatch message, got: {bad_arch_err}"
+    );
+
+    // CLI-010: makensis compat /V5 rejected, /X keeps accurate script line numbers
+    #[cfg(feature = "makensis-compat")]
+    {
+        let line_nsi = tmp.path().join("line_check.nsi");
+        fs::write(&line_nsi, "OutFile \"x.exe\"\nSection S\n  BogusCmd\nSectionEnd\n").unwrap();
+        let v5 = Command::new(rsis_bin())
+            .args(["/V5"])
+            .arg(&line_nsi)
+            .output()
+            .unwrap();
+        assert!(!v5.status.success(), "CLI-010: /V5 must be rejected");
+        let x_err = Command::new(rsis_bin())
+            .args(["/X", "!define PRE 1", "/X", "!define PRE2 2"])
+            .arg(&line_nsi)
+            .output()
+            .unwrap();
+        assert!(!x_err.status.success());
+        let x_stderr = String::from_utf8_lossy(&x_err.stderr);
+        assert!(
+            x_stderr.contains(":3"),
+            "CLI-010: /X preamble must not shift script error line 3, got:\n{x_stderr}"
+        );
+    }
+}
+
+#[test]
+fn pass2_cli_no_cd_cpack_emit_warnings_init_templates_host_env_and_rotate_root() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. `rsis init [DIR]` positional dir + clean display name + improved templates (`toml`, `ts`, `rust`, `cmake`, `csharp`)
+    let cs_dir = tmp.path().join("cs_proj");
+    let init_cs = Command::new(rsis_bin())
+        .args(["init"])
+        .arg(&cs_dir)
+        .args(["--template", "csharp", "--name", "My App"])
+        .output()
+        .expect("run init csharp");
+    assert_success(&init_cs, "init csharp positional dir");
+    let init_cs_out = String::from_utf8_lossy(&init_cs.stdout);
+    assert!(
+        init_cs_out.contains("Initialized RSIS C# project"),
+        "expected clean C# display name (not `Csharp`), got: {init_cs_out}"
+    );
+    assert!(cs_dir.join("Program.cs").is_file());
+
+    let toml_dir = tmp.path().join("toml_proj");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["init"])
+            .arg(&toml_dir)
+            .args(["--template", "toml", "--name", "Demo App"])
+            .output()
+            .unwrap(),
+        "init toml",
+    );
+    let toml_txt = fs::read_to_string(toml_dir.join("installer.toml")).unwrap();
+    assert!(toml_txt.contains("inlineText = "), "TOML template must use inlineText: {toml_txt}");
+    assert!(!toml_txt.contains("inlineBytes = [72,"), "TOML template must not use raw byte array");
+
+    let rust_dir = tmp.path().join("rust_proj");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["init"])
+            .arg(&rust_dir)
+            .args(["--template", "rust", "--name", "Demo $App"])
+            .output()
+            .unwrap(),
+        "init rust",
+    );
+    let rust_txt = fs::read_to_string(rust_dir.join("installer.rs")).unwrap();
+    assert!(rust_txt.contains("use rsis::prelude::*;"), "rust template uses prelude");
+    assert!(rust_txt.contains("CompileOptions::discover()"), "rust template uses discover()");
+    assert!(rust_txt.contains("Demo $$App"), "rust template escapes $ in expr::template");
+    assert!(!rust_txt.contains("UiColorSchemeSpec::Dark"), "rust template defaults to classic Win32");
+    assert!(!rust_txt.contains("Mica"), "rust template defaults to classic Win32");
+
+    let ts_dir = tmp.path().join("ts_proj");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["init"])
+            .arg(&ts_dir)
+            .args(["--template", "ts", "--name", "App:One"])
+            .output()
+            .unwrap(),
+        "init ts",
+    );
+    let ts_txt = fs::read_to_string(ts_dir.join("installer.ts")).unwrap();
+    assert!(ts_txt.contains("RSIS_DEFINES.APP_VERSION"), "ts template uses RSIS_DEFINES");
+    assert!(ts_txt.contains("APP_FOLDER = \"AppOne\""), "ts template sanitizes folder name");
+
+    let cmake_dir = tmp.path().join("cmake_proj");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["init"])
+            .arg(&cmake_dir)
+            .args(["--template", "cmake", "--name", "My Cool App"])
+            .output()
+            .unwrap(),
+        "init cmake",
+    );
+    let cmake_txt = fs::read_to_string(cmake_dir.join("CMakeLists.txt")).unwrap();
+    assert!(
+        cmake_txt.contains("project(my_cool_app VERSION"),
+        "cmake project() must use valid identifier without spaces: {cmake_txt}"
+    );
+
+    // 2. `rsis build --no-cd` resolves relative files against CWD instead of script parent dir
+    let sub = tmp.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(tmp.path().join("cwd_payload.txt"), b"from-cwd").unwrap();
+    let sub_toml = sub.join("app.toml");
+    fs::write(
+        &sub_toml,
+        "name = \"NoCdApp\"\noutFile = \"nocd.exe\"\n[[files]]\nsource = \"cwd_payload.txt\"\ndest = \"$INSTDIR\\\\cwd.txt\"\n",
+    )
+    .unwrap();
+    let no_cd_out = Command::new(rsis_bin())
+        .current_dir(tmp.path())
+        .args(["build", "--no-cd", "--stub-dir"])
+        .arg(workspace_stubs_dir())
+        .arg(&sub_toml)
+        .output()
+        .unwrap();
+    assert_success(&no_cd_out, "rsis build --no-cd");
+    assert!(tmp.path().join("nocd.exe").is_file(), "--no-cd output should resolve in CWD");
+
+    // 3. `rsis cpack --emit-spec --warnings-as-errors` enforces CPack warnings before early return
+    let cpack_json = tmp.path().join("cpack_warn.json");
+    let empty_stage = tmp.path().join("cpack_stage");
+    fs::create_dir_all(&empty_stage).unwrap();
+    fs::write(
+        &cpack_json,
+        r#"{
+            "formatVersionMajor": 1,
+            "formatVersionMinor": 0,
+            "packageName": "WarnPkg",
+            "packageVersion": "1.0.0",
+            "components": {
+                "extra": {
+                    "name": "extra",
+                    "displayName": "Extra Component",
+                    "dependencies": ["core"]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let cpack_emit_warn_only = Command::new(rsis_bin())
+        .args(["cpack"])
+        .arg(&cpack_json)
+        .args(["--staging-dir"])
+        .arg(&empty_stage)
+        .args(["--emit-spec", "-"])
+        .output()
+        .unwrap();
+    assert_success(&cpack_emit_warn_only, "cpack --emit-spec warns without -W");
+    assert!(
+        String::from_utf8_lossy(&cpack_emit_warn_only.stderr).contains("dependencies"),
+        "cpack --emit-spec must emit CPack warnings to stderr"
+    );
+    let cpack_emit_warn = Command::new(rsis_bin())
+        .args(["cpack"])
+        .arg(&cpack_json)
+        .args(["--staging-dir"])
+        .arg(&empty_stage)
+        .args(["--emit-spec", "-", "--warnings-as-errors"])
+        .output()
+        .unwrap();
+    assert!(
+        !cpack_emit_warn.status.success(),
+        "cpack --emit-spec --warnings-as-errors must fail on CPack dependency warning"
+    );
+
+    // 4. `rsis build --allow-host-env` opts into `process.env` while default isolates it
+    let env_ts = tmp.path().join("env_check.ts");
+    fs::write(
+        &env_ts,
+        r#"export default defineInstaller({
+  name: process.env.RSIS_TEST_HOST_ENV ?? "ISOLATED",
+  files: [{ inlineText: "ok", dest: "$INSTDIR\\a.txt" }],
+});"#,
+    )
+    .unwrap();
+    let dump_isolated = Command::new(rsis_bin())
+        .env("RSIS_TEST_HOST_ENV", "LEAKED")
+        .args(["dump-ir"])
+        .arg(&env_ts)
+        .output()
+        .unwrap();
+    assert_success(&dump_isolated, "dump-ir default isolated");
+    let iso_json: Value = serde_json::from_slice(&dump_isolated.stdout).unwrap();
+    let iso_str = iso_json.to_string();
+    assert!(iso_str.contains("ISOLATED") && !iso_str.contains("LEAKED"));
+
+    let dump_allowed = Command::new(rsis_bin())
+        .env("RSIS_TEST_HOST_ENV", "ALLOWED_ENV")
+        .args(["dump-ir", "--allow-host-env"])
+        .arg(&env_ts)
+        .output()
+        .unwrap();
+    assert_success(&dump_allowed, "dump-ir --allow-host-env");
+    assert!(String::from_utf8_lossy(&dump_allowed.stdout).contains("ALLOWED_ENV"));
+
+    // 5. `rsis update rotate-root --prev-root` dual-threshold enforcement + chain verification
+    let rk1 = tmp.path().join("rk1.json");
+    let rk2 = tmp.path().join("rk2.json");
+    let relk = tmp.path().join("relk.json");
+    for p in [&rk1, &rk2, &relk] {
+        assert_success(
+            &Command::new(rsis_bin())
+                .args(["update", "keygen", "-o"])
+                .arg(p)
+                .output()
+                .unwrap(),
+            "keygen",
+        );
+    }
+    let root_v1 = tmp.path().join("root.v1.json");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["update", "init-root", "--id", "com.example.rotate", "--root-key"])
+            .arg(&rk1)
+            .arg("--release-key")
+            .arg(&relk)
+            .args(["--spki", &"ab".repeat(32), "-o"])
+            .arg(&root_v1)
+            .output()
+            .unwrap(),
+        "init-root v1",
+    );
+    // Rotating without previous root signature MUST fail
+    let bad_rot = Command::new(rsis_bin())
+        .args(["update", "rotate-root", "--prev-root"])
+        .arg(&root_v1)
+        .arg("--root-key")
+        .arg(&rk2)
+        .arg("--sign-key")
+        .arg(&rk2)
+        .arg("-o")
+        .arg(tmp.path().join("root.bad.json"))
+        .output()
+        .unwrap();
+    assert!(
+        !bad_rot.status.success(),
+        "rotate-root signed only by new key must fail dual-threshold check"
+    );
+
+    // Rotating with BOTH old and new root keys succeeds, bumps version to 2, preserves app_id
+    let root_v2 = tmp.path().join("root.v2.json");
+    assert_success(
+        &Command::new(rsis_bin())
+            .args(["update", "rotate-root", "--prev-root"])
+            .arg(&root_v1)
+            .arg("--root-key")
+            .arg(&rk2)
+            .arg("--sign-key")
+            .arg(&rk1)
+            .arg("--sign-key")
+            .arg(&rk2)
+            .arg("-o")
+            .arg(&root_v2)
+            .output()
+            .unwrap(),
+        "rotate-root v2",
+    );
+    let v2_json: Value = serde_json::from_str(&fs::read_to_string(&root_v2).unwrap()).unwrap();
+    assert_eq!(v2_json["signed"]["version"], 2);
+    assert_eq!(v2_json["signed"]["appId"], "com.example.rotate");
+
+    // 6. StubNotFound diagnostic includes actionable fix hint
+    let empty_stubs = tmp.path().join("no_stubs_here");
+    fs::create_dir_all(&empty_stubs).unwrap();
+    let stub_err = Command::new(rsis_bin())
+        .args(["build", "--stub-dir"])
+        .arg(&empty_stubs)
+        .arg(&toml_dir.join("installer.toml"))
+        .output()
+        .unwrap();
+    assert!(!stub_err.status.success());
+    let stub_stderr = String::from_utf8_lossy(&stub_err.stderr);
+    assert!(
+        stub_stderr.contains("rsis build-stubs") && stub_stderr.contains("--stub-dir"),
+        "StubNotFound must include actionable hint, got: {stub_stderr}"
+    );
 }

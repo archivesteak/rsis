@@ -129,13 +129,13 @@ class TestExpr(unittest.TestCase):
         self.assertEqual(expr.file_exists("a").to_dict()["type"], "fileExists")
         self.assertEqual(expr.dir_exists("d").to_dict()["type"], "dirExists")
         self.assertEqual(expr.file_size("a").to_dict()["type"], "getFileSize")
-        self.assertEqual(expr.full_path("a", short_name=True).to_dict()["short_name"], True)
+        self.assertEqual(expr.full_path("a", short_name=True).to_dict()["shortName"], True)
         self.assertEqual(expr.read_text_file("a").to_dict()["type"], "readTextFile")
         self.assertEqual(expr.read_dir("d").to_dict()["type"], "readDir")
         self.assertEqual(expr.get_env("PATH").to_dict()["type"], "getEnv")
         self.assertEqual(expr.expand_env("%TEMP%").to_dict()["type"], "expandEnv")
-        self.assertEqual(expr.reg_read_str(RegRoot.HKCU, "Software\\App", "Ver").to_dict()["as_dword"], False)
-        self.assertEqual(expr.reg_read_dword(RegRoot.HKCU, "Software\\App", "Flag").to_dict()["as_dword"], True)
+        self.assertEqual(expr.reg_read_str(RegRoot.HKCU, "Software\\App", "Ver").to_dict()["asDword"], False)
+        self.assertEqual(expr.reg_read_dword(RegRoot.HKCU, "Software\\App", "Flag").to_dict()["asDword"], True)
         self.assertEqual(expr.ini_read("a.ini", "sec", "k").to_dict()["type"], "iniRead")
         self.assertEqual(expr.process_running("app.exe").to_dict()["type"], "processRunning")
         self.assertEqual(expr.ui_get_control("btn").to_dict()["type"], "uiGetControl")
@@ -239,13 +239,13 @@ class TestScriptBuilder(unittest.TestCase):
 
         stmts = ctx.to_list()
         self.assertEqual(stmts[0]["type"], "if")
-        self.assertEqual(stmts[0]["else_body"][0]["type"], "if")
-        self.assertEqual(stmts[0]["else_body"][0]["else_body"][0]["type"], "set")
+        self.assertEqual(stmts[0]["elseBody"][0]["type"], "if")
+        self.assertEqual(stmts[0]["elseBody"][0]["elseBody"][0]["type"], "set")
         self.assertEqual(stmts[1]["type"], "forEach")
         self.assertEqual(stmts[2]["type"], "while")
         self.assertEqual(stmts[3]["type"], "try")
-        self.assertEqual(stmts[3]["catch_var"], "err")
-        self.assertEqual(len(stmts[3]["catch_body"]), 1)
+        self.assertEqual(stmts[3]["catchVar"], "err")
+        self.assertEqual(len(stmts[3]["catchBody"]), 1)
 
         bad = ScriptBuilder()
         with self.assertRaises(RuntimeError):
@@ -354,8 +354,8 @@ class TestScriptBuilder(unittest.TestCase):
             ScriptBuilder().ui.canvas.clear("cv", 0, float("inf"))
 
         theme_stmts = [s for s in steps if s["type"] == "uiSetTheme"]
-        self.assertEqual(theme_stmts[0]["accent_color"], {"type": "int", "value": -2})
-        self.assertEqual(theme_stmts[1]["accent_color"], {"type": "int", "value": -1})
+        self.assertEqual(theme_stmts[0]["accentColor"], {"type": "int", "value": -2})
+        self.assertEqual(theme_stmts[1]["accentColor"], {"type": "int", "value": -1})
 
         # Ensure background + nsDialogs synthesized unique SpecFunction entries without colliding with my_helper
         fn_names = [f["name"] for f in spec["functions"]]
@@ -709,6 +709,169 @@ class TestRegressions(unittest.TestCase):
             with self.assertRaises(RsisSdkError) as ctx_err:
                 Installer("Exit2").validate(rsis_path=fake_cmd)
             self.assertEqual(ctx_err.exception.exit_code, 2)
+
+    def test_review4_py_001_and_py_002_regressions(self) -> None:
+        from rsis.script import FunctionRegistry
+
+        # PY-001: set_theme(accent_color=None) -> -2; reset_accent=True -> -1
+        sb = ScriptBuilder()
+        sb.ui.set_theme(color_scheme=ColorScheme.DARK, accent_color=None)
+        sb.ui.set_theme(reset_accent=True)
+        stmts = sb.to_list()
+        self.assertEqual(stmts[0]["accentColor"], {"type": "int", "value": -2})
+        self.assertEqual(stmts[1]["accentColor"], {"type": "int", "value": -1})
+
+        # PY-001: extend_from rewrites Expr::Call references inside expressions
+        reg = FunctionRegistry()
+        reg.add_named("__rsis_cb_1", [])
+        other = FunctionRegistry()
+        other.add_named("__rsis_cb_1", [])
+        other.add_named(
+            "caller",
+            [{"type": "let", "name": "x", "value": expr.call("__rsis_cb_1", 1).to_dict()}],
+        )
+        reg.extend_from(other)
+        entries = {e["name"]: e for e in reg.to_list()}
+        renamed_call = entries["caller"]["body"][0]["value"]["func"]
+        self.assertNotEqual(renamed_call, "__rsis_cb_1")
+        self.assertIn(renamed_call, entries)
+
+        # PY-001: i64 bounds on Expr.int_ and to_canvas_expr
+        with self.assertRaises(ValueError):
+            Expr.int_(1 << 63)
+        self.assertEqual(expr.to_canvas_expr(1e20).to_dict()["type"], "str")
+
+        # PY-001: verify_signature / signer_spki / signer_thumbprint / installer_identity / shell_exec auto-template
+        self.assertEqual(expr.verify_signature("$INSTDIR\\a.exe").to_dict()["path"]["type"], "template")
+        self.assertEqual(expr.signer_spki("$INSTDIR\\a.exe").to_dict()["path"]["type"], "template")
+        self.assertEqual(expr.signer_thumbprint("$INSTDIR\\a.exe").to_dict()["path"]["type"], "template")
+        self.assertEqual(expr.installer_identity("$INSTDIR\\a.exe").to_dict()["path"]["type"], "template")
+        sh = ScriptBuilder().process.shell_exec("open", "$INSTDIR\\a.exe").to_list()
+        self.assertEqual(sh[0]["file"]["type"], "template")
+
+        # PY-001: file() default dest includes basename, ui() merges repeated calls, Control max defaults 0
+        inst = Installer("MergeApp")
+        inst.file("dist/app.exe")
+        inst.ui(color_scheme=ColorScheme.DARK).ui(backdrop=Backdrop.MICA)
+        with inst.screen() as sc:
+            lbl = sc.label("lbl", "Hi")
+            self.assertEqual(lbl.to_dict()["max"], 0)
+        spec = inst.to_spec()
+        self.assertEqual(spec["files"][0]["dest"], "$INSTDIR\\app.exe")
+        self.assertEqual(spec["ui"]["colorScheme"], "dark")
+        self.assertEqual(spec["ui"]["backdrop"], "mica")
+
+        # PY-001: uninstall_run rejects mixing steps and $script
+        inst_u = Installer("UninstMix")
+        inst_u.uninstall_run(script_block("ctx.ui.detailPrint('u');"))
+        with self.assertRaises(ValueError):
+            with inst_u.uninstall_run():
+                pass
+
+        # PY-002: whitespace-only RSIS_BIN falls through to RSIS_EXECUTABLE
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rsis.exe"
+            p.write_bytes(b"MZ")
+            with mock.patch.dict(os.environ, {"RSIS_BIN": "   ", "RSIS_EXECUTABLE": str(p)}, clear=False):
+                self.assertEqual(discover_rsis(), str(p))
+
+    def test_pass3_syn_py_01_to_04_regressions(self) -> None:
+        from rsis import (
+            Branding,
+            FinishPage,
+            ProgramReport,
+            SectionReport,
+            VersionInfo,
+            WelcomePage,
+            schema,
+        )
+
+        # SYN-PY-02: Expr '+' guard against silent integer addition on strings
+        x = expr.var("x")
+        with self.assertRaises(TypeError):
+            _ = x + "\\bin"
+        with self.assertRaises(TypeError):
+            _ = "prefix-" + x
+        with self.assertRaises(TypeError):
+            _ = expr.str_("a") + expr.str_("b")
+        with self.assertRaises(TypeError):
+            _ = expr.template("$INSTDIR") + 1
+        with self.assertRaises(TypeError):
+            _ = expr.get_env("PATH") + 1
+        # Numeric addition on unknown vars & ints still works, plus explicit .add() and strict_eq/ne
+        self.assertEqual((x + 1).to_dict()["op"], "add")
+        self.assertEqual(x.add(2).to_dict()["op"], "add")
+        self.assertEqual(x.strict_eq(5).to_dict()["op"], "strictEq")
+        self.assertEqual(x.strict_ne(5).to_dict()["op"], "strictNe")
+
+        # SYN-PY-03: typed UI/PE dataclasses, repeat config merge, inline_base64, on_uninst_*
+        inst = (
+            Installer("TypedApp", version="1.0.0")
+            .compression(codec=CompressionCodec.ZSTD, level=5)
+            .compression(solid=True)
+            .pe(request_execution_level=ExecutionLevel.USER)
+            .pe(
+                version_info=VersionInfo(product_name="TypedApp", company_name="RSIS"),
+                branding=Branding(text="Typed Brand"),
+            )
+            .ui(
+                welcome=WelcomePage(title="Welcome", text="Hello"),
+                finish=FinishPage(title="Done", run="$INSTDIR\\app.exe"),
+            )
+            .arp(display_name="TypedApp")
+            .arp(help_link="https://example.com/help")
+            .upgrade(mode=UpgradeMode.IN_PLACE)
+            .upgrade(verify_publisher=False)
+            .uninstall(enabled=True)
+            .uninstall(delete_install_dir=False)
+        )
+        inst.inline_base64("aGVsbG8=", "$INSTDIR\\hello.bin")
+        with inst.on_uninst_init() as uctx:
+            uctx.reg.write_dword(RegRoot.HKCU, "Software\\TypedApp", "Uninstalled", 1)
+
+        with inst.screen(header_title="Custom") as sc:
+            with sc.on_create() as cctx:
+                cctx.ui.detail_print("create")
+            with sc.on_leave() as lctx:
+                lctx.ui.detail_print("leave")
+
+        spec = inst.to_spec()
+        self.assertEqual(spec["compression"]["level"], 5)
+        self.assertEqual(spec["compression"]["solid"], True)
+        self.assertEqual(spec["pe"]["requestExecutionLevel"], "user")
+        self.assertEqual(spec["pe"]["versionInfo"]["productName"], "TypedApp")
+        self.assertEqual(spec["pe"]["branding"]["text"], "Typed Brand")
+        self.assertEqual(spec["ui"]["welcome"]["title"], "Welcome")
+        self.assertEqual(spec["ui"]["finish"]["run"], "$INSTDIR\\app.exe")
+        self.assertEqual(spec["arp"]["displayName"], "TypedApp")
+        self.assertEqual(spec["arp"]["helpLink"], "https://example.com/help")
+        self.assertEqual(spec["upgrade"]["mode"], "inPlace")
+        self.assertEqual(spec["upgrade"]["verifyPublisher"], False)
+        self.assertEqual(spec["uninstall"]["deleteInstallDir"], False)
+        self.assertEqual(spec["files"][0]["inlineBase64"], "aGVsbG8=")
+        self.assertIn("onInit", spec["uninstallCallbacks"])
+        # SYN-PY-04: canonical preFunc/leaveFunc emitted on Page
+        page = spec["ui"]["pages"][0]
+        self.assertIn("preFunc", page)
+        self.assertIn("leaveFunc", page)
+        self.assertNotIn("onCreate", page)
+        self.assertNotIn("onLeave", page)
+        self.assertIs(ProgramReport, SectionReport)
+
+        # Live CLI checks if rsis binary available: protocol, doctor capabilities, schema(out=...)
+        rsis_exe = _find_live_rsis()
+        if rsis_exe is not None:
+            doc = doctor(rsis_path=rsis_exe)
+            self.assertIn("rsis-sdk/v1", doc.supported_protocols)
+            self.assertTrue(doc.capabilities.get("inlineBase64"))
+            with tempfile.TemporaryDirectory() as td:
+                out_schema = Path(td) / "schema.json"
+                sch = schema(rsis_path=rsis_exe, out=out_schema)
+                self.assertIsInstance(sch, dict)
+                self.assertTrue(out_schema.is_file())
+                self.assertIn("$defs", sch)
+                val = inst.validate(rsis_path=rsis_exe)
+                self.assertTrue(val.ok, msg=f"validate failed: {val.diagnostics} {val.error}")
 
 
 if __name__ == "__main__":

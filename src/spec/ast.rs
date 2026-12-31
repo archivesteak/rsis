@@ -140,6 +140,8 @@ pub enum BinaryOp {
     StrNe,
     StrEqCi,
     StrNeCi,
+    StrictEq,
+    StrictNe,
     And,
     Or,
     Concat,
@@ -164,7 +166,7 @@ pub enum StrOpKind {
 }
 
 impl StrOpKind {
-    pub const fn to_vm_op(self) -> u8 {
+    pub const fn to_vm_op(self) -> rsis_core::vm::StrOp {
         match self {
             Self::Len => rsis_core::vm::STR_LEN,
             Self::Slice => rsis_core::vm::STR_SLICE,
@@ -197,7 +199,7 @@ pub enum ListOpKind {
 }
 
 impl ListOpKind {
-    pub const fn to_vm_op(self) -> u8 {
+    pub const fn to_vm_op(self) -> rsis_core::vm::ListOp {
         match self {
             Self::Len => rsis_core::vm::LIST_LEN,
             Self::Push => rsis_core::vm::LIST_PUSH,
@@ -214,7 +216,7 @@ impl ListOpKind {
 /// Typed declarative expression lowered directly into [`rsis_core::vm::VmInstr`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Expr {
     Null,
     Bool { value: bool },
@@ -266,7 +268,7 @@ pub enum Expr {
     /// Resolve full path (optionally short 8.3 path).
     GetFullPath {
         path: Box<Expr>,
-        #[serde(default, alias = "shortName")]
+        #[serde(default, alias = "short_name")]
         short_name: bool,
     },
     /// Read an entire UTF-8 text file.
@@ -282,7 +284,7 @@ pub enum Expr {
         root: RegRootSpec,
         subkey: Box<Expr>,
         name: Box<Expr>,
-        #[serde(default, alias = "asDword")]
+        #[serde(default, alias = "as_dword")]
         as_dword: bool,
     },
     /// Read a value from an INI file.
@@ -304,13 +306,17 @@ pub enum Expr {
     /// certificate SHA-256 thumbprints.
     VerifySignature {
         path: Box<Expr>,
-        #[serde(default, alias = "matchSelf")]
+        #[serde(default, alias = "match_self")]
         match_self: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "spkiSha256")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "spki_sha256")]
         spki_sha256: Vec<Expr>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         thumbprints: Vec<Expr>,
-        #[serde(default, alias = "requireTimestamp")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "spki_sha256_list")]
+        spki_sha256_list: Option<Box<Expr>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "thumbprints_list")]
+        thumbprints_list: Option<Box<Expr>>,
+        #[serde(default, alias = "require_timestamp")]
         require_timestamp: bool,
     },
     /// Return the lowercase 64-hex SHA-256 SPKI fingerprint of `path`'s verified Authenticode
@@ -338,9 +344,9 @@ pub enum Expr {
     UiSendMessage {
         target: Box<Expr>,
         msg: Box<Expr>,
-        #[serde(alias = "wParam")]
+        #[serde(alias = "w_param")]
         w_param: Box<Expr>,
-        #[serde(alias = "lParam")]
+        #[serde(alias = "l_param")]
         l_param: Box<Expr>,
     },
 }
@@ -386,7 +392,7 @@ impl Expr {
 /// Typed declarative statement lowered directly into [`rsis_core::vm::VmInstr`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Stmt {
     /// Declare a local variable initialized to `value`.
     Let { name: String, value: Expr },
@@ -397,14 +403,14 @@ pub enum Stmt {
     /// Conditional branch (`if (cond) { then } else { else }`).
     If {
         cond: Expr,
-        #[serde(alias = "thenBody")]
+        #[serde(alias = "then_body")]
         then_body: Vec<Stmt>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "elseBody")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "else_body")]
         else_body: Vec<Stmt>,
     },
     /// Iterate over every element of a list expression.
     ForEach {
-        #[serde(alias = "itemVar")]
+        #[serde(alias = "item_var")]
         item_var: String,
         iterable: Expr,
         body: Vec<Stmt>,
@@ -413,11 +419,11 @@ pub enum Stmt {
     While { cond: Expr, body: Vec<Stmt> },
     /// Exception handling (`try { ... } catch (err) { ... }`).
     Try {
-        #[serde(alias = "tryBody")]
+        #[serde(alias = "try_body")]
         try_body: Vec<Stmt>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "catchVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "catch_var")]
         catch_var: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "catchBody")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", alias = "catch_body")]
         catch_body: Vec<Stmt>,
     },
     /// Throw a runtime exception value.
@@ -445,13 +451,13 @@ pub enum Stmt {
         overwrite: OverwriteModeSpec,
         #[serde(default)]
         reserve: bool,
-        #[serde(default, alias = "noCompress")]
+        #[serde(default, alias = "no_compress")]
         no_compress: bool,
     },
     /// Delete a file (optionally scheduling deletion on reboot).
     DeleteFile {
         path: Expr,
-        #[serde(default, alias = "rebootOk")]
+        #[serde(default, alias = "reboot_ok")]
         reboot_ok: bool,
     },
     /// Remove a directory (optionally recursively / on reboot).
@@ -459,14 +465,14 @@ pub enum Stmt {
         path: Expr,
         #[serde(default)]
         recursive: bool,
-        #[serde(default, alias = "rebootOk")]
+        #[serde(default, alias = "reboot_ok")]
         reboot_ok: bool,
     },
     /// Rename/move a file or directory.
     Rename {
         source: Expr,
         dest: Expr,
-        #[serde(default, alias = "rebootOk")]
+        #[serde(default, alias = "reboot_ok")]
         reboot_ok: bool,
     },
     /// Copy existing files on the target system.
@@ -475,7 +481,7 @@ pub enum Stmt {
         dest: Expr,
         #[serde(default)]
         silent: bool,
-        #[serde(default, alias = "filesOnly")]
+        #[serde(default, alias = "files_only")]
         files_only: bool,
     },
     /// Set Win32 file attributes bitmask.
@@ -503,7 +509,7 @@ pub enum Stmt {
     RegDeleteKey {
         root: RegRootSpec,
         subkey: Expr,
-        #[serde(default, alias = "onlyIfEmpty")]
+        #[serde(default, alias = "only_if_empty")]
         only_if_empty: bool,
     },
 
@@ -527,8 +533,21 @@ pub enum Stmt {
     IniFlush { file: Expr },
 
     // Shortcut & Environment operations
-    /// Create a Windows `.lnk` shell shortcut.
-    CreateShortcut { shortcut: ShortcutSpec },
+    /// Create a Windows `.lnk` shell shortcut (with optional runtime `Expr` overrides).
+    CreateShortcut {
+        #[serde(default)]
+        shortcut: ShortcutSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "link_expr")]
+        link_expr: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "target_expr")]
+        target_expr: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "parameters_expr")]
+        parameters_expr: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "icon_file_expr")]
+        icon_file_expr: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "description_expr")]
+        description_expr: Option<Expr>,
+    },
     /// Set a user or machine environment variable.
     EnvSet {
         #[serde(default)]
@@ -563,7 +582,7 @@ pub enum Stmt {
         command: Expr,
         #[serde(default = "default_true")]
         wait: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "exitCodeVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "exit_code_var")]
         exit_code_var: Option<String>,
     },
     /// Execute via Win32 `ShellExecuteEx`.
@@ -572,7 +591,7 @@ pub enum Stmt {
         file: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<Expr>,
-        #[serde(default, alias = "showCmd")]
+        #[serde(default, alias = "show_cmd")]
         show_cmd: ShowWindowCmdSpec,
         #[serde(default)]
         wait: bool,
@@ -596,9 +615,9 @@ pub enum Stmt {
         #[serde(default)]
         flags: u32,
         text: Expr,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "silentDefault")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "silent_default")]
         silent_default: Option<i32>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Update the value/text of a native custom page control.
@@ -613,7 +632,7 @@ pub enum Stmt {
         action: u8,
         #[serde(default)]
         args: Vec<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Enable/disable, show/hide, or rename the outer wizard Next/Back/Cancel buttons.
@@ -631,29 +650,29 @@ pub enum Stmt {
     },
     /// Dynamically switch color scheme / backdrop / corner preference / accent color at runtime.
     UiSetTheme {
-        #[serde(alias = "colorScheme")]
+        #[serde(alias = "color_scheme")]
         color_scheme: Expr,
         backdrop: Expr,
         corner: Expr,
-        #[serde(alias = "accentColor")]
+        #[serde(alias = "accent_color")]
         accent_color: Expr,
     },
     /// Send a raw Win32 message (`SendMessageW`) to a control ID or HWND.
     UiSendMessage {
         target: Expr,
         msg: Expr,
-        #[serde(alias = "wParam")]
+        #[serde(alias = "w_param")]
         w_param: Expr,
-        #[serde(alias = "lParam")]
+        #[serde(alias = "l_param")]
         l_param: Expr,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Execute a VM function on a background worker thread and optionally invoke `on_done_func` on the UI thread.
     UiRunAsync {
-        #[serde(alias = "taskFunc")]
+        #[serde(alias = "task_func")]
         task_func: String,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "onDoneFunc")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "on_done_func")]
         on_done_func: Option<String>,
     },
     /// Update the bottom branding text label.
@@ -662,34 +681,34 @@ pub enum Stmt {
     SetWindowTitle { title: Expr },
     /// Invoke a built-in native `nsDialogs::*` operation.
     NsDialog {
-        #[serde(alias = "dialogOp")]
+        #[serde(alias = "dialog_op")]
         dialog_op: NsDialogOpSpec,
         #[serde(default)]
         args: Vec<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Invoke a built-in native `StartMenu::*` operation.
     StartMenu {
-        #[serde(alias = "menuOp")]
+        #[serde(alias = "menu_op")]
         menu_op: StartMenuOpSpec,
         #[serde(default)]
         args: Vec<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Invoke built-in native `LangDLL::LangDialog`.
     LangDialog {
         #[serde(default)]
         args: Vec<Expr>,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
     /// Invoke built-in native `UserInfo::*`.
     UserInfo {
-        #[serde(alias = "infoOp")]
+        #[serde(alias = "info_op")]
         info_op: UserInfoOpSpec,
-        #[serde(default, skip_serializing_if = "Option::is_none", alias = "resultVar")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "result_var")]
         result_var: Option<String>,
     },
 

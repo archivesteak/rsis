@@ -3,30 +3,32 @@
 //! builder, deterministic glob resolution, validation, and direct lowering into [`BuildUnit`].
 
 pub mod ast;
-pub mod build_unit;
 pub mod builder;
 pub mod error;
 pub mod lower;
 pub mod model;
 pub mod resolve;
 pub mod script;
+pub mod unknown_fields;
 pub mod validate;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub use ast::{BinaryOp, BuiltinVarSpec, Expr, ListOpKind, Stmt, StrOpKind, UnaryOp, WinVerFieldSpec};
-pub use build_unit::{
+pub use crate::compiler::build_unit;
+pub use crate::compiler::build_unit::{
     BuildUnit, Mui2PePreset, PlannedLanguageInfo, UninstallerPayloadMode, UsedDialogs,
 };
 pub use builder::{
-    ArpBuilder, ControlBuilder, FinishPageBuilder, Installer, LayoutBuilder, PeBuilder,
-    ScreenBuilder, SectionBuilder, UiBuilder, UninstallBuilder, UpgradeBuilder,
+    ArpBuilder, BuiltControl, BuiltSection, BuiltUninstall, CallbacksBuilder, ControlBuilder,
+    FileGlobBuilder, FinishPageBuilder, Installer, LayoutBuilder, PeBuilder, ScreenBuilder,
+    SectionBuilder, ShortcutBuilder, UiBuilder, UninstallBuilder, UpgradeBuilder,
 };
-pub use script::{expr, CanvasBuilder, IntoPathExpr, ScriptBuilder};
+pub use script::{expr, CanvasBuilder, CanvasNum, CanvasText, IntoPathExpr, Rect, ScriptBuilder};
 pub use error::{SpecError, ValidationDiagnostic};
 #[cfg(feature = "compiler")]
-pub use lower::lower_spec;
+pub use crate::compiler::lower_spec;
 pub use lower::lower_spec_with_base_dir;
 pub use model::{
     ArpSpec, BrandingPositionSpec, BrandingTrimSpec, CallbackAction, CompressModeSpec,
@@ -47,7 +49,10 @@ pub use model::{
     IDD_NATIVE_CUSTOM, IDD_NATIVE_FINISH, IDD_NATIVE_WELCOME, MAX_DICT_SIZE_MB,
     SPEC_SCHEMA_VERSION,
 };
-pub use resolve::{expand_file_glob, normalize_rel_path, resolve_host_path, ResolvedFile};
+pub use resolve::{
+    expand_file_glob, expand_file_glob_checked, normalize_rel_path, resolve_host_path,
+    resolve_host_path_checked, ResolvedFile,
+};
 
 /// Input serialization format for [`from_reader_with_base_dir`] (TOML only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,14 +64,33 @@ pub enum SpecFormat {
 const JSON_SPEC_REJECTED_MSG: &str =
     "JSON installer specs are not supported; RSIS declarative specs use TOML (`.toml`) only";
 
-/// Parse an [`InstallerSpec`] from TOML text (stripping any leading UTF-8 BOM).
+/// Parse an [`InstallerSpec`] from TOML text (stripping any leading UTF-8 BOM) with strict
+/// unknown-field diagnostics and `"did you mean ...?"` suggestions.
 pub fn from_toml(input: &str) -> Result<InstallerSpec, SpecError> {
     let stripped = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     if stripped.trim_start().starts_with('{') {
         return Err(SpecError::unsupported_format("json", JSON_SPEC_REJECTED_MSG));
     }
-    let spec: InstallerSpec = toml::from_str(stripped)?;
-    Ok(spec)
+    let val: toml::Value = toml::from_str(stripped)?;
+    let mut layout_unknowns = Vec::new();
+    unknown_fields::check_toml_layout_unknown_fields(&val, &mut layout_unknowns);
+    match unknown_fields::deserialize_tracked::<_, InstallerSpec>(val) {
+        Ok(outcome) => {
+            let mut unknowns = outcome.unknown_fields;
+            unknowns.extend(layout_unknowns);
+            if !unknowns.is_empty() {
+                return Err(SpecError::Validation(unknowns));
+            }
+            Ok(outcome.value)
+        }
+        Err(err) => {
+            if err.path.is_empty() {
+                Err(SpecError::Toml(err.error))
+            } else {
+                Err(SpecError::validation(err.path, err.error.message()))
+            }
+        }
+    }
 }
 
 /// Serialize an [`InstallerSpec`] to pretty-printed TOML text.
@@ -241,7 +265,7 @@ dest = "$INSTDIR\\app.bin"
         assert_eq!(unit.install_assets.len(), 1);
         assert!(!unit.install_manifest.sections.is_empty());
         assert!(!unit.install_manifest.pages.is_empty());
-        let encoded = unit.install_manifest.encode();
+        let encoded = unit.install_manifest.encode().expect("encode manifest");
         let decoded = rsis_core::vm::RsisManifest::decode(&encoded).expect("manifest roundtrip");
         assert_eq!(decoded, unit.install_manifest);
     }

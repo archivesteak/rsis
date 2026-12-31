@@ -6,11 +6,12 @@
 //! and binary `RsisManifest` + `VmModule`, and emits human-readable or JSON reports.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::cli::args::InspectArgs;
 use crate::cli::error::{CliError, Result};
@@ -22,12 +23,13 @@ use crate::common::{
     SF_SELECTED,
 };
 use crate::compress::{
-    decompress_raw, parse_chunk_header, SolidStreamReader, CHUNK_HEADER_SIZE,
+    parse_chunk_header, CompressionMethod, StreamDecoder, CHUNK_HEADER_SIZE, MAX_CHUNK_LEN,
 };
 use crate::pak::{
-    decode_asset_table, find_overlay, verify_overlay_body, RustSha256,
-    ASSET_LOCATION_SIZE, FLAG_FORCE_INTEGRITY, FLAG_MANIFEST_COMPRESSED, FLAG_NO_INTEGRITY,
-    FLAG_SILENT, FLAG_SOLID, FLAG_UNINSTALLER, RSISPAK_HEADER_SIZE,
+    decode_asset_table, find_overlay, pe_end_hint_from_slice, verify_overlay_body, RustSha256,
+    StreamingPeChecksum, ASSET_LOCATION_SIZE, FLAG_FORCE_INTEGRITY, FLAG_HAS_METADATA_TLV,
+    FLAG_MANIFEST_COMPRESSED, FLAG_NO_INTEGRITY, FLAG_SILENT, FLAG_SOLID, FLAG_UNINSTALLER,
+    RSISPAK_HEADER_SIZE,
 };
 use crate::pe::{
     calculate_pe_checksum, Machine, PeFile, PeFormat, ResourceEditor, ResourceEntryInfo,
@@ -36,6 +38,13 @@ use crate::pe::{
 use rsis_core::identity::RsisAppIdentity;
 use rsis_updater::{verify_authenticode_file, AuthenticodeReport};
 use crate::vm::{RsisManifest, StringTemplate, TemplatePart, UninstallerPayload};
+
+/// Maximum PE stub prefix loaded into memory for PE/resource/section inspection (`64 MiB`).
+const MAX_PE_STUB_PREFIX_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum initial header window scanned to compute O(1) PE raw section end (`64 KiB`).
+const MAX_PE_HEADER_SCAN_BYTES: u64 = 64 * 1024;
+/// Maximum initial allocation cap for incremental manifest reads (`64 KiB`).
+const MAX_INITIAL_MANIFEST_CAP: usize = 64 * 1024;
 
 /// Options controlling [`inspect_file_detailed`] and [`inspect_bytes_detailed`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -105,6 +114,7 @@ pub struct OverlaySummary {
     pub is_uninstaller: bool,
     pub is_silent: bool,
     pub manifest_compressed: bool,
+    pub metadata_len: u32,
     pub manifest_uncompressed_len: u32,
     pub manifest_stored_len: u64,
     pub asset_table_offset: u64,
@@ -241,6 +251,9 @@ pub(crate) struct DetailedInspectData {
     pub report: InspectReport,
     pub manifest: RsisManifest,
     pub resources: Vec<(ResourceEntryInfo, Vec<u8>)>,
+    pub pe_subsystem_version: (u16, u16),
+    /// Per-section `(raw_size, sha256_hex)` for every non-`.rsrc` PE section.
+    pub pe_section_digests: BTreeMap<String, (u32, String)>,
 }
 
 /// Execute `rsis inspect <installer.exe>`.
@@ -268,11 +281,17 @@ pub fn run_inspect(args: InspectArgs) -> Result<()> {
     Ok(())
 }
 
-/// Parse and inspect an `RSISPAK` v1 installer executable on disk.
+/// Parse and inspect an `RSISPAK` v1 installer executable on disk using streaming `Read + Seek`
+/// I/O (never buffering multi-GiB overlay payloads into RAM).
 pub fn inspect_file_detailed(path: &Path, opts: InspectOptions) -> Result<InspectReport> {
-    let bytes = fs::read(path)
-        .map_err(|err| CliError::io(format!("reading installer '{}'", path.display()), err))?;
-    let mut full = inspect_bytes_internal(&path.display().to_string(), &bytes, opts, false)?;
+    let mut file = File::open(path)
+        .map_err(|err| CliError::io(format!("opening installer '{}'", path.display()), err))?;
+    let file_size = file
+        .metadata()
+        .map_err(|err| CliError::io(format!("reading metadata for '{}'", path.display()), err))?
+        .len();
+    let mut full =
+        inspect_reader_internal(&path.display().to_string(), &mut file, file_size, opts, false)?;
     full.report.authenticode = Some(verify_authenticode_file(path));
     Ok(full.report)
 }
@@ -283,18 +302,24 @@ pub fn inspect_bytes_detailed(
     bytes: &[u8],
     opts: InspectOptions,
 ) -> Result<InspectReport> {
-    let full = inspect_bytes_internal(label, bytes, opts, false)?;
+    let mut cursor = Cursor::new(bytes);
+    let full = inspect_reader_internal(label, &mut cursor, bytes.len() as u64, opts, false)?;
     Ok(full.report)
 }
 
-/// Parse and inspect an installer on disk, retaining raw `RsisManifest`, `AssetLocation`s, and PE
-/// resources for `rsis diff`.
+/// Parse and inspect an installer on disk via streaming `Read + Seek`, retaining raw `RsisManifest`,
+/// non-`.rsrc` PE section digests, and PE resources for `rsis diff`.
 pub(crate) fn inspect_file_full(path: &Path, ignore_integrity: bool) -> Result<DetailedInspectData> {
-    let bytes = fs::read(path)
-        .map_err(|err| CliError::io(format!("reading installer '{}'", path.display()), err))?;
-    inspect_bytes_internal(
+    let mut file = File::open(path)
+        .map_err(|err| CliError::io(format!("opening installer '{}'", path.display()), err))?;
+    let file_size = file
+        .metadata()
+        .map_err(|err| CliError::io(format!("reading metadata for '{}'", path.display()), err))?
+        .len();
+    inspect_reader_internal(
         &path.display().to_string(),
-        &bytes,
+        &mut file,
+        file_size,
         InspectOptions {
             ignore_integrity,
             disasm: false,
@@ -309,9 +334,11 @@ pub(crate) fn inspect_bytes_full(
     bytes: &[u8],
     ignore_integrity: bool,
 ) -> Result<DetailedInspectData> {
-    inspect_bytes_internal(
+    let mut cursor = Cursor::new(bytes);
+    inspect_reader_internal(
         label,
-        bytes,
+        &mut cursor,
+        bytes.len() as u64,
         InspectOptions {
             ignore_integrity,
             disasm: false,
@@ -321,19 +348,112 @@ pub(crate) fn inspect_bytes_full(
     )
 }
 
-fn inspect_bytes_internal(
+fn read_exact_bounded_incremental<R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_len.min(MAX_INITIAL_MANIFEST_CAP));
+    let mut limited = reader.take(expected_len as u64);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|err| CliError::io("reading manifest payload", err))?;
+    if out.len() != expected_len {
+        return Err(CliError::Container(ContainerError::InvalidLayout(
+            "unexpected EOF reading manifest payload",
+        )));
+    }
+    Ok(out)
+}
+
+fn decompress_raw_bounded(
+    raw: &[u8],
+    codec: CompressionMethod,
+    max_output_len: u64,
+) -> Result<Vec<u8>> {
+    let cap = max_output_len.min(MAX_CHUNK_LEN);
+    match codec {
+        CompressionMethod::None => {
+            if (raw.len() as u64) > cap {
+                return Err(CliError::Container(ContainerError::InvalidLayout(
+                    "uncompressed manifest exceeds limit",
+                )));
+            }
+            Ok(raw.to_vec())
+        }
+        CompressionMethod::Zstd => Ok(rsis_core::compress::zstd::decompress_with_limit(raw, cap)?),
+        CompressionMethod::Lzma => Ok(rsis_core::compress::lzma::decompress_with_limit(raw, cap)?),
+    }
+}
+
+fn streaming_pe_checksum<R: Read + Seek>(
+    reader: &mut R,
+    file_size: u64,
+    checksum_offset: u64,
+) -> Result<u32> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| CliError::io("seeking for PE checksum verification", err))?;
+    let mut csum = StreamingPeChecksum::new(checksum_offset);
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = file_size;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = reader
+            .read(&mut buf[..to_read])
+            .map_err(|err| CliError::io("reading installer for PE checksum", err))?;
+        if n == 0 {
+            break;
+        }
+        csum.update(&buf[..n]);
+        remaining -= n as u64;
+    }
+    Ok(csum.finalize())
+}
+
+fn inspect_reader_internal<R: Read + Seek>(
     label: &str,
-    bytes: &[u8],
+    reader: &mut R,
+    file_size: u64,
     opts: InspectOptions,
     collect_resources: bool,
 ) -> Result<DetailedInspectData> {
-    let file_size = bytes.len() as u64;
+    // 1. Scan initial PE header prefix to compute O(1) section end hint without loading the file.
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| CliError::io("seeking PE header prefix", err))?;
+    let hdr_scan_len = usize::try_from(file_size.min(MAX_PE_HEADER_SCAN_BYTES)).unwrap_or(0);
+    let mut hdr_prefix = vec![0u8; hdr_scan_len];
+    reader
+        .read_exact(&mut hdr_prefix)
+        .map_err(|err| CliError::io("reading PE header prefix", err))?;
+    let pe_end_hint = pe_end_hint_from_slice(&hdr_prefix, file_size);
 
-    // 1. Parse PE metadata
-    let pe = PeFile::parse(bytes)?;
+    // 2. Locate `RSISPAK` v1 overlay via Seek + 128-byte header read (verifies `header_sha256`).
+    let loc = find_overlay(reader, file_size, pe_end_hint, RustSha256::new)?;
+    let hdr = loc.header;
+
+    // 3. Read ONLY the PE stub prefix (`0..loc.offset`, bounded) for PE/resource/section parsing.
+    let stub_prefix_u64 = loc.offset.min(file_size);
+    if stub_prefix_u64 > MAX_PE_STUB_PREFIX_BYTES {
+        return Err(CliError::Container(ContainerError::InvalidLayout(
+            "PE stub prefix exceeds 64 MiB safety limit",
+        )));
+    }
+    let stub_prefix_len = usize::try_from(stub_prefix_u64)
+        .map_err(|_| CliError::Container(ContainerError::InvalidLayout("PE stub length overflow")))?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| CliError::io("seeking PE stub prefix", err))?;
+    let mut stub_bytes = vec![0u8; stub_prefix_len];
+    reader
+        .read_exact(&mut stub_bytes)
+        .map_err(|err| CliError::io("reading PE stub prefix", err))?;
+
+    let pe = PeFile::parse(&stub_bytes)?;
     let pe_headers = pe.headers();
     let opt = &pe_headers.optional_header;
     let pe_is_64bit = pe.format().is_64bit();
+    let pe_subsystem_version = (opt.major_subsystem_version, opt.minor_subsystem_version);
 
     let format_str = match pe.format() {
         PeFormat::Pe32 => "PE32",
@@ -356,10 +476,26 @@ fn inspect_bytes_internal(
     let mut pe_raw_end = u64::from(opt.size_of_headers);
     let mut pe_rsrc_bytes = 0u64;
     let mut pe_sections = Vec::with_capacity(pe_headers.sections.len());
-    for s in &pe_headers.sections {
+    let mut pe_section_digests: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    for (sec_idx, s) in pe_headers.sections.iter().enumerate() {
         let sec_name = s.name().to_string();
         if sec_name.eq_ignore_ascii_case(".rsrc") {
             pe_rsrc_bytes = pe_rsrc_bytes.saturating_add(u64::from(s.size_of_raw_data));
+        } else if collect_resources {
+            let raw_start = s.pointer_to_raw_data as usize;
+            let raw_len = s.size_of_raw_data as usize;
+            let sec_bytes = raw_start
+                .checked_add(raw_len)
+                .filter(|&e| e <= stub_bytes.len())
+                .map(|e| &stub_bytes[raw_start..e])
+                .unwrap_or(&[]);
+            let digest: [u8; 32] = Sha256::digest(sec_bytes).into();
+            let key = if pe_section_digests.contains_key(&sec_name) {
+                format!("{sec_name}#{sec_idx}")
+            } else {
+                sec_name.clone()
+            };
+            pe_section_digests.insert(key, (s.size_of_raw_data, hex_32(&digest)));
         }
         let sec_end = u64::from(s.pointer_to_raw_data).saturating_add(u64::from(s.size_of_raw_data));
         if sec_end > pe_raw_end {
@@ -376,26 +512,22 @@ fn inspect_bytes_internal(
     }
 
     let resources = if collect_resources {
-        collect_pe_resources(bytes)
+        collect_pe_resources(&stub_bytes)
     } else {
         Vec::new()
     };
 
-    // 2. Locate `RSISPAK` v1 overlay (verifies `header_sha256` unconditionally)
-    let mut cursor = Cursor::new(bytes);
-    let loc = find_overlay(&mut cursor, file_size, Some(pe_raw_end), RustSha256::new)?;
-    let hdr = loc.header;
+    let stub_checksum = calculate_pe_checksum(&stub_bytes, pe_headers.checksum_offset);
+    let full_checksum = streaming_pe_checksum(reader, file_size, pe_headers.checksum_offset as u64)?;
+    drop(stub_bytes);
 
-    // 3. Verify `body_sha256`
-    let body_sha256_verified = match verify_overlay_body(&mut cursor, &loc, RustSha256::new(), |_, _| {}) {
-        Ok(()) => true,
-        Err(ContainerError::IntegrityFailed(_)) if opts.ignore_integrity => false,
-        Err(err) => return Err(err.into()),
-    };
-
-    let stub_prefix_len = usize::try_from(loc.offset).unwrap_or(bytes.len()).min(bytes.len());
-    let stub_checksum =
-        calculate_pe_checksum(&bytes[..stub_prefix_len], pe_headers.checksum_offset);
+    // 4. Verify `body_sha256` (streams in 64 KiB chunks directly from `reader`).
+    let body_sha256_verified =
+        match verify_overlay_body(reader, &loc, RustSha256::new(), |_, _| {}) {
+            Ok(()) => true,
+            Err(ContainerError::IntegrityFailed(_)) if opts.ignore_integrity => false,
+            Err(err) => return Err(err.into()),
+        };
 
     let pe_summary = PeSummary {
         format: format_str,
@@ -407,7 +539,7 @@ fn inspect_bytes_internal(
         size_of_image: opt.size_of_image,
         checksum: opt.checksum,
         stub_checksum_valid: opt.checksum == stub_checksum,
-        full_checksum_valid: pe.verify_checksum(),
+        full_checksum_valid: opt.checksum == full_checksum,
         dll_characteristics: opt.dll_characteristics,
         resource_dir_rva: res_dd.virtual_address,
         resource_dir_size: res_dd.size,
@@ -431,6 +563,7 @@ fn inspect_bytes_internal(
         is_uninstaller: hdr.is_uninstaller(),
         is_silent: hdr.is_silent(),
         manifest_compressed: hdr.is_manifest_compressed(),
+        metadata_len: hdr.metadata_len,
         manifest_uncompressed_len: hdr.manifest_uncompressed_len,
         manifest_stored_len: hdr.manifest_stored_len,
         asset_table_offset: hdr.asset_table_offset,
@@ -444,47 +577,101 @@ fn inspect_bytes_internal(
         trailing_data_bytes,
     };
 
-    // 4. Decode trailing AssetLocation table
-    let tbl_start = usize::try_from(loc.asset_table_file_offset())
-        .map_err(|_| CliError::Container(ContainerError::InvalidLayout("asset table offset overflow")))?;
-    let ov_end_usize = usize::try_from(overlay_end)
-        .map_err(|_| CliError::Container(ContainerError::InvalidLayout("overlay end overflow")))?;
-    let assets = decode_asset_table(&bytes[tbl_start..ov_end_usize], hdr.asset_count)?;
+    // 5. Decode trailing AssetLocation table (read only the exact asset table range).
+    let tbl_start_u64 = loc.asset_table_file_offset();
+    let tbl_len_u64 = overlay_end.checked_sub(tbl_start_u64).ok_or(CliError::Container(
+        ContainerError::InvalidLayout("asset table offset exceeds overlay end"),
+    ))?;
+    let expected_tbl_bytes = u64::from(hdr.asset_count)
+        .checked_mul(ASSET_LOCATION_SIZE as u64)
+        .ok_or(CliError::Container(ContainerError::InvalidLayout(
+            "asset table size overflow",
+        )))?;
+    if tbl_len_u64 < expected_tbl_bytes || expected_tbl_bytes > MAX_CHUNK_LEN {
+        return Err(CliError::Container(ContainerError::InvalidLayout(
+            "asset table length out of bounds",
+        )));
+    }
+    let tbl_len = usize::try_from(tbl_len_u64)
+        .map_err(|_| CliError::Container(ContainerError::InvalidLayout("asset table length overflow")))?;
+    reader
+        .seek(SeekFrom::Start(tbl_start_u64))
+        .map_err(|err| CliError::io("seeking asset table", err))?;
+    let mut tbl_bytes = vec![0u8; tbl_len];
+    reader
+        .read_exact(&mut tbl_bytes)
+        .map_err(|err| CliError::io("reading asset table", err))?;
+    let assets = decode_asset_table(&tbl_bytes, hdr.asset_count)?;
 
-    // 5. Decode RsisManifest (solid vs non-solid)
+    // 6. Decode RsisManifest (solid vs non-solid), strictly bounded to `hdr.manifest_uncompressed_len.min(MAX_CHUNK_LEN)`.
+    let manifest_limit = u64::from(hdr.manifest_uncompressed_len).min(MAX_CHUNK_LEN);
+    if u64::from(hdr.manifest_uncompressed_len) > MAX_CHUNK_LEN {
+        return Err(CliError::Container(ContainerError::InvalidLayout(
+            "manifest_uncompressed_len exceeds MAX_CHUNK_LEN",
+        )));
+    }
+    let manifest_expected = usize::try_from(hdr.manifest_uncompressed_len)
+        .map_err(|_| CliError::Container(ContainerError::InvalidLayout("manifest length overflow")))?;
+
     let manifest_raw = if hdr.is_solid() {
-        let body_start = usize::try_from(loc.body_offset())
-            .map_err(|_| CliError::Container(ContainerError::InvalidLayout("body offset overflow")))?;
-        let mut sr = SolidStreamReader::new(Cursor::new(&bytes[body_start..tbl_start]), hdr.codec)?;
-        sr.read_entry_required()?
+        let payload_start = loc.payload_offset();
+        let solid_len = tbl_start_u64.checked_sub(payload_start).ok_or(CliError::Container(
+            ContainerError::InvalidLayout("payload offset exceeds asset table offset"),
+        ))?;
+        reader
+            .seek(SeekFrom::Start(payload_start))
+            .map_err(|err| CliError::io("seeking solid stream", err))?;
+        let limited = reader.by_ref().take(solid_len);
+        let mut decoder = StreamDecoder::new(BufReader::new(limited), hdr.codec)?;
+        let mut len_buf = [0u8; 8];
+        decoder
+            .read_exact(&mut len_buf)
+            .map_err(|err| CliError::io("reading solid manifest length prefix", err))?;
+        let entry_len = u64::from_le_bytes(len_buf);
+        if entry_len != u64::from(hdr.manifest_uncompressed_len) || entry_len > manifest_limit {
+            return Err(CliError::Container(ContainerError::InvalidLayout(
+                "solid manifest length prefix does not match header manifest_uncompressed_len",
+            )));
+        }
+        read_exact_bounded_incremental(&mut decoder, manifest_expected)?
     } else {
-        let man_start = usize::try_from(loc.body_offset())
-            .map_err(|_| CliError::Container(ContainerError::InvalidLayout("manifest offset overflow")))?;
-        let man_len = usize::try_from(hdr.manifest_stored_len)
-            .map_err(|_| CliError::Container(ContainerError::InvalidLayout("manifest length overflow")))?;
+        let man_start = loc.payload_offset();
         let man_end = man_start
-            .checked_add(man_len)
-            .filter(|&e| e <= tbl_start)
+            .checked_add(hdr.manifest_stored_len)
+            .filter(|&e| e <= tbl_start_u64)
             .ok_or(CliError::Container(ContainerError::InvalidLayout(
                 "manifest slice out of bounds",
             )))?;
-        let raw_slice = &bytes[man_start..man_end];
+        if hdr.manifest_stored_len > MAX_CHUNK_LEN {
+            return Err(CliError::Container(ContainerError::InvalidLayout(
+                "manifest stored length exceeds MAX_CHUNK_LEN",
+            )));
+        }
+        let man_len = usize::try_from(man_end - man_start)
+            .map_err(|_| CliError::Container(ContainerError::InvalidLayout("manifest length overflow")))?;
+        reader
+            .seek(SeekFrom::Start(man_start))
+            .map_err(|err| CliError::io("seeking manifest", err))?;
+        let mut raw_slice = vec![0u8; man_len];
+        reader
+            .read_exact(&mut raw_slice)
+            .map_err(|err| CliError::io("reading manifest bytes", err))?;
         if hdr.is_manifest_compressed() {
-            decompress_raw(raw_slice, hdr.codec)?
+            decompress_raw_bounded(&raw_slice, hdr.codec, manifest_limit)?
         } else {
-            raw_slice.to_vec()
+            raw_slice
         }
     };
 
-    if manifest_raw.len() != hdr.manifest_uncompressed_len as usize {
+    if manifest_raw.len() != manifest_expected {
         return Err(CliError::Container(ContainerError::InvalidLayout(
             "decoded manifest length does not match header manifest_uncompressed_len",
         )));
     }
     let manifest = RsisManifest::decode(&manifest_raw)?;
 
-    // 6. Build AssetSummary list & deduplication stats
-    let db_start = usize::try_from(loc.datablock_offset()).unwrap_or(tbl_start);
+    // 7. Build AssetSummary list & deduplication stats (reads only 8-byte chunk headers per non-solid asset).
+    let db_start_u64 = loc.datablock_offset();
     let mut seen_offsets: HashSet<(u64, u64)> = HashSet::new();
     let mut asset_summaries = Vec::with_capacity(assets.len());
     let mut unique_asset_count = 0usize;
@@ -505,16 +692,21 @@ fn inspect_bytes_internal(
         }
 
         let (stored_len, compressed) = if !hdr.is_solid() {
-            let chunk_pos = usize::try_from(a.offset)
-                .ok()
-                .and_then(|off| db_start.checked_add(off));
+            let chunk_pos = db_start_u64.checked_add(a.offset);
             if let Some(pos) = chunk_pos {
                 if pos
-                    .checked_add(CHUNK_HEADER_SIZE)
-                    .is_some_and(|end| end <= tbl_start)
+                    .checked_add(CHUNK_HEADER_SIZE as u64)
+                    .is_some_and(|end| end <= tbl_start_u64)
                 {
-                    if let Ok(ch) = parse_chunk_header(&bytes[pos..tbl_start]) {
-                        (Some(ch.stored_len), Some(ch.compressed))
+                    let mut ch_buf = [0u8; CHUNK_HEADER_SIZE];
+                    if reader.seek(SeekFrom::Start(pos)).is_ok()
+                        && reader.read_exact(&mut ch_buf).is_ok()
+                    {
+                        if let Ok(ch) = parse_chunk_header(&ch_buf) {
+                            (Some(ch.stored_len), Some(ch.compressed))
+                        } else {
+                            (None, None)
+                        }
                     } else {
                         (None, None)
                     }
@@ -552,7 +744,7 @@ fn inspect_bytes_internal(
         let (manifest_stored_bytes, datablock_stored_bytes) = if hdr.is_solid() {
             let solid_stream_bytes = loc
                 .asset_table_file_offset()
-                .saturating_sub(loc.body_offset());
+                .saturating_sub(loc.payload_offset());
             (None, solid_stream_bytes)
         } else {
             let db_bytes = loc
@@ -562,7 +754,7 @@ fn inspect_bytes_internal(
         };
         let payload_stored = loc
             .asset_table_file_offset()
-            .saturating_sub(loc.body_offset());
+            .saturating_sub(loc.payload_offset());
         let total_uncompressed = u64::from(hdr.manifest_uncompressed_len)
             .saturating_add(unique_uncompressed_assets);
         let compression_ratio_pct = if total_uncompressed > 0 {
@@ -608,6 +800,8 @@ fn inspect_bytes_internal(
         report,
         manifest,
         resources,
+        pe_subsystem_version,
+        pe_section_digests,
     })
 }
 
@@ -678,6 +872,9 @@ fn decode_pak_flags(flags: u32) -> Vec<String> {
     }
     if (flags & FLAG_MANIFEST_COMPRESSED) != 0 {
         names.push("MANIFEST_COMPRESSED".to_string());
+    }
+    if (flags & FLAG_HAS_METADATA_TLV) != 0 {
+        names.push("HAS_METADATA_TLV".to_string());
     }
     names
 }

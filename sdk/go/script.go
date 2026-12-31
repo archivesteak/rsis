@@ -2,8 +2,26 @@ package rsis
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 )
+
+type errSink struct {
+	errs []error
+}
+
+func (s *errSink) add(err error) {
+	if s != nil && err != nil {
+		s.errs = append(s.errs, err)
+	}
+}
+
+func (s *errSink) err() error {
+	if s == nil || len(s.errs) == 0 {
+		return nil
+	}
+	return errors.Join(s.errs...)
+}
 
 // Stmt represents a typed RSIS VM statement AST node.
 // It serializes as an internally tagged JSON object with a "type" field.
@@ -54,13 +72,22 @@ type funcSynthesizer struct {
 	target    *[]SpecFunction
 	counters  map[string]int
 	usedNames map[string]bool
+	errs      *errSink
 }
 
 func newFuncSynthesizer(target *[]SpecFunction) *funcSynthesizer {
+	return newFuncSynthesizerWithErrs(target, &errSink{})
+}
+
+func newFuncSynthesizerWithErrs(target *[]SpecFunction, errs *errSink) *funcSynthesizer {
+	if errs == nil {
+		errs = &errSink{}
+	}
 	return &funcSynthesizer{
 		target:    target,
 		counters:  map[string]int{},
 		usedNames: map[string]bool{},
+		errs:      errs,
 	}
 }
 
@@ -86,7 +113,8 @@ func (fs *funcSynthesizer) reserveUser(name string) {
 	}
 	key := foldASCII(name)
 	if fs.usedNames[key] || fs.existsInTarget(name) {
-		panic(fmt.Sprintf("rsis: duplicate function name %q (function names are ASCII case-insensitive)", name))
+		fs.errs.add(fmt.Errorf("rsis: duplicate function name %q (function names are ASCII case-insensitive)", name))
+		return
 	}
 	fs.usedNames[key] = true
 }
@@ -133,22 +161,41 @@ type ScriptBuilder struct {
 	stmts    []Stmt
 	synth    *funcSynthesizer
 	localFns []SpecFunction
+	errs     *errSink
 }
 
 // NewScript creates a standalone ScriptBuilder.
 func NewScript() *ScriptBuilder {
-	return &ScriptBuilder{stmts: []Stmt{}}
+	return &ScriptBuilder{stmts: []Stmt{}, errs: &errSink{}}
 }
 
 func newScriptWithSynth(synth *funcSynthesizer) *ScriptBuilder {
-	return &ScriptBuilder{stmts: []Stmt{}, synth: synth}
+	var errs *errSink
+	if synth != nil && synth.errs != nil {
+		errs = synth.errs
+	} else {
+		errs = &errSink{}
+	}
+	return &ScriptBuilder{stmts: []Stmt{}, synth: synth, errs: errs}
 }
 
 func (b *ScriptBuilder) ensureSynth() *funcSynthesizer {
 	if b.synth == nil {
-		b.synth = newFuncSynthesizer(&b.localFns)
+		b.synth = newFuncSynthesizerWithErrs(&b.localFns, b.errs)
 	}
 	return b.synth
+}
+
+func (b *ScriptBuilder) recordErr(err error) {
+	if b.errs == nil {
+		b.errs = &errSink{}
+	}
+	b.errs.add(err)
+}
+
+// Err returns any accumulated sticky builder errors (e.g. non-finite canvas floats).
+func (b *ScriptBuilder) Err() error {
+	return b.errs.err()
 }
 
 // Build returns a copy of the accumulated statements.
@@ -189,11 +236,8 @@ func (b *ScriptBuilder) child(fn func(*ScriptBuilder)) []Stmt {
 	if fn == nil {
 		return []Stmt{}
 	}
-	sub := newScriptWithSynth(b.synth)
+	sub := newScriptWithSynth(b.ensureSynth())
 	fn(sub)
-	if b.synth == nil && len(sub.localFns) > 0 {
-		b.localFns = append(b.localFns, sub.localFns...)
-	}
 	return sub.Build()
 }
 
@@ -205,15 +249,15 @@ func (b *ScriptBuilder) IfElse(cond Expr, thenFn, elseFn func(*ScriptBuilder)) *
 	thenBody := b.child(thenFn)
 	elseBody := b.child(elseFn)
 	return b.Emit(makeStmt("if", map[string]any{
-		"cond":      cond,
-		"then_body": thenBody,
-		"else_body": elseBody,
+		"cond":     cond,
+		"thenBody": thenBody,
+		"elseBody": elseBody,
 	}))
 }
 
 func (b *ScriptBuilder) ForEach(itemVar string, iterable Expr, bodyFn func(*ScriptBuilder)) *ScriptBuilder {
 	return b.Emit(makeStmt("forEach", map[string]any{
-		"item_var": itemVar,
+		"itemVar":  itemVar,
 		"iterable": iterable,
 		"body":     b.child(bodyFn),
 	}))
@@ -228,11 +272,11 @@ func (b *ScriptBuilder) While(cond Expr, bodyFn func(*ScriptBuilder)) *ScriptBui
 
 func (b *ScriptBuilder) TryCatch(tryFn func(*ScriptBuilder), catchVar string, catchFn func(*ScriptBuilder)) *ScriptBuilder {
 	fields := map[string]any{
-		"try_body":   b.child(tryFn),
-		"catch_body": b.child(catchFn),
+		"tryBody":   b.child(tryFn),
+		"catchBody": b.child(catchFn),
 	}
 	if catchVar != "" {
-		fields["catch_var"] = catchVar
+		fields["catchVar"] = catchVar
 	}
 	return b.Emit(makeStmt("try", fields))
 }
@@ -285,11 +329,11 @@ func (b *ScriptBuilder) ExtractFile(source string, dest Expr, opts ...ExtractFil
 		noCompress = opts[0].NoCompress
 	}
 	return b.Emit(makeStmt("extractFile", map[string]any{
-		"source":      source,
-		"dest":        dest,
-		"overwrite":   ow,
-		"reserve":     reserve,
-		"no_compress": noCompress,
+		"source":     source,
+		"dest":       dest,
+		"overwrite":  ow,
+		"reserve":    reserve,
+		"noCompress": noCompress,
 	}))
 }
 
@@ -298,7 +342,7 @@ func (b *ScriptBuilder) DeleteFile(path Expr, rebootOK ...bool) *ScriptBuilder {
 	if len(rebootOK) > 0 {
 		r = rebootOK[0]
 	}
-	return b.Emit(makeStmt("deleteFile", map[string]any{"path": path, "reboot_ok": r}))
+	return b.Emit(makeStmt("deleteFile", map[string]any{"path": path, "rebootOk": r}))
 }
 
 func (b *ScriptBuilder) RmDir(path Expr, recursive bool, rebootOK ...bool) *ScriptBuilder {
@@ -309,7 +353,7 @@ func (b *ScriptBuilder) RmDir(path Expr, recursive bool, rebootOK ...bool) *Scri
 	return b.Emit(makeStmt("rmDir", map[string]any{
 		"path":      path,
 		"recursive": recursive,
-		"reboot_ok": r,
+		"rebootOk":  r,
 	}))
 }
 
@@ -319,18 +363,18 @@ func (b *ScriptBuilder) Rename(source, dest Expr, rebootOK ...bool) *ScriptBuild
 		r = rebootOK[0]
 	}
 	return b.Emit(makeStmt("rename", map[string]any{
-		"source":    source,
-		"dest":      dest,
-		"reboot_ok": r,
+		"source":   source,
+		"dest":     dest,
+		"rebootOk": r,
 	}))
 }
 
 func (b *ScriptBuilder) CopyFiles(source, dest Expr, silent bool, filesOnly bool) *ScriptBuilder {
 	return b.Emit(makeStmt("copyFiles", map[string]any{
-		"source":     source,
-		"dest":       dest,
-		"silent":     silent,
-		"files_only": filesOnly,
+		"source":    source,
+		"dest":      dest,
+		"silent":    silent,
+		"filesOnly": filesOnly,
 	}))
 }
 
@@ -370,9 +414,9 @@ func (b *ScriptBuilder) RegDeleteValue(root RegRoot, subkey, name Expr) *ScriptB
 
 func (b *ScriptBuilder) RegDeleteKey(root RegRoot, subkey Expr, onlyIfEmpty bool) *ScriptBuilder {
 	return b.Emit(makeStmt("regDeleteKey", map[string]any{
-		"root":          root,
-		"subkey":        subkey,
-		"only_if_empty": onlyIfEmpty,
+		"root":        root,
+		"subkey":      subkey,
+		"onlyIfEmpty": onlyIfEmpty,
 	}))
 }
 
@@ -454,9 +498,25 @@ func (b *ScriptBuilder) Exec(command Expr, wait bool, exitCodeVar ...string) *Sc
 		"wait":    wait,
 	}
 	if len(exitCodeVar) > 0 && exitCodeVar[0] != "" {
-		fields["exit_code_var"] = exitCodeVar[0]
+		fields["exitCodeVar"] = exitCodeVar[0]
 	}
 	return b.Emit(makeStmt("exec", fields))
+}
+
+// ShellExecOptions configures optional ShellExecWith arguments ergonomically.
+type ShellExecOptions struct {
+	Params  *Expr
+	ShowCmd ShowWindowCmd
+	Wait    bool
+}
+
+// ShellExecWith invokes ShellExecute using an ergonomic options struct.
+func (b *ScriptBuilder) ShellExecWith(verb, file Expr, opts ...ShellExecOptions) *ScriptBuilder {
+	var o ShellExecOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	return b.ShellExec(verb, file, o.Params, o.ShowCmd, o.Wait)
 }
 
 func (b *ScriptBuilder) ShellExec(verb, file Expr, params *Expr, showCmd ShowWindowCmd, wait bool) *ScriptBuilder {
@@ -464,10 +524,10 @@ func (b *ScriptBuilder) ShellExec(verb, file Expr, params *Expr, showCmd ShowWin
 		showCmd = SWShowNormal
 	}
 	fields := map[string]any{
-		"verb":     verb,
-		"file":     file,
-		"show_cmd": showCmd,
-		"wait":     wait,
+		"verb":    verb,
+		"file":    file,
+		"showCmd": showCmd,
+		"wait":    wait,
 	}
 	if params != nil {
 		fields["params"] = *params
@@ -509,10 +569,10 @@ func (b *ScriptBuilder) MessageBox(flags uint32, text Expr, opts ...MessageBoxOp
 	}
 	if len(opts) > 0 {
 		if opts[0].SilentDefault != nil {
-			fields["silent_default"] = *opts[0].SilentDefault
+			fields["silentDefault"] = *opts[0].SilentDefault
 		}
 		if opts[0].ResultVar != "" {
-			fields["result_var"] = opts[0].ResultVar
+			fields["resultVar"] = opts[0].ResultVar
 		}
 	}
 	return b.Emit(makeStmt("messageBox", fields))
@@ -540,7 +600,7 @@ func (b *ScriptBuilder) UIControlState(target Expr, action uint8, args []Expr, r
 		"args":   args,
 	}
 	if resultVar != "" {
-		fields["result_var"] = resultVar
+		fields["resultVar"] = resultVar
 	}
 	return b.Emit(makeStmt("uiControlState", fields))
 }
@@ -663,22 +723,22 @@ func (b *ScriptBuilder) UISetCancelText(text Expr) *ScriptBuilder {
 // AccentUnchanged (-2) / AccentSystem (-1) sentinels from PROTOCOL.md Section 7.
 func (b *ScriptBuilder) UISetTheme(colorScheme, backdrop, corner Expr, accentColor Expr) *ScriptBuilder {
 	return b.Emit(makeStmt("uiSetTheme", map[string]any{
-		"color_scheme": colorScheme,
-		"backdrop":     backdrop,
-		"corner":       corner,
-		"accent_color": accentColor,
+		"colorScheme": colorScheme,
+		"backdrop":    backdrop,
+		"corner":      corner,
+		"accentColor": accentColor,
 	}))
 }
 
 func (b *ScriptBuilder) UISendMessage(target, msg, wParam, lParam Expr, resultVar ...string) *ScriptBuilder {
 	fields := map[string]any{
-		"target":  target,
-		"msg":     msg,
-		"w_param": wParam,
-		"l_param": lParam,
+		"target": target,
+		"msg":    msg,
+		"wParam": wParam,
+		"lParam": lParam,
 	}
 	if len(resultVar) > 0 && resultVar[0] != "" {
-		fields["result_var"] = resultVar[0]
+		fields["resultVar"] = resultVar[0]
 	}
 	return b.Emit(makeStmt("uiSendMessage", fields))
 }
@@ -686,10 +746,10 @@ func (b *ScriptBuilder) UISendMessage(target, msg, wParam, lParam Expr, resultVa
 // UIRunAsync dispatches existing named VM functions asynchronously.
 func (b *ScriptBuilder) UIRunAsync(taskFunc string, onDoneFunc ...string) *ScriptBuilder {
 	fields := map[string]any{
-		"task_func": taskFunc,
+		"taskFunc": taskFunc,
 	}
 	if len(onDoneFunc) > 0 && onDoneFunc[0] != "" {
-		fields["on_done_func"] = onDoneFunc[0]
+		fields["onDoneFunc"] = onDoneFunc[0]
 	}
 	return b.Emit(makeStmt("uiRunAsync", fields))
 }
@@ -746,10 +806,24 @@ type CanvasBuilder struct {
 	target Expr
 }
 
+func (c *CanvasBuilder) floatArg(f float64) Expr {
+	e, err := TryFloatExpr(f)
+	if err != nil {
+		c.script.recordErr(err)
+		return Expr{err: err}
+	}
+	return e
+}
+
 // RawOp appends an arbitrary uiCanvas opcode with raw Expr arguments.
 func (c *CanvasBuilder) RawOp(op uint8, args ...Expr) *CanvasBuilder {
 	if args == nil {
 		args = []Expr{}
+	}
+	for _, a := range args {
+		if a.err != nil {
+			c.script.recordErr(a.err)
+		}
 	}
 	c.script.Emit(makeStmt("uiCanvas", map[string]any{
 		"target": c.target,
@@ -761,7 +835,7 @@ func (c *CanvasBuilder) RawOp(op uint8, args ...Expr) *CanvasBuilder {
 
 // Clear (op 0): [color, alpha]
 func (c *CanvasBuilder) Clear(color uint32, alpha float64) *CanvasBuilder {
-	return c.RawOp(CanvasOpClear, Int(int64(color)), FloatExpr(alpha))
+	return c.RawOp(CanvasOpClear, Int(int64(color)), c.floatArg(alpha))
 }
 
 func (c *CanvasBuilder) ClearExpr(color, alpha Expr) *CanvasBuilder {
@@ -771,8 +845,8 @@ func (c *CanvasBuilder) ClearExpr(color, alpha Expr) *CanvasBuilder {
 // FillRect (op 1): [x, y, w, h, color, radius, alpha]
 func (c *CanvasBuilder) FillRect(x, y, w, h float64, color uint32, radius, alpha float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpFillRect,
-		FloatExpr(x), FloatExpr(y), FloatExpr(w), FloatExpr(h),
-		Int(int64(color)), FloatExpr(radius), FloatExpr(alpha),
+		c.floatArg(x), c.floatArg(y), c.floatArg(w), c.floatArg(h),
+		Int(int64(color)), c.floatArg(radius), c.floatArg(alpha),
 	)
 }
 
@@ -783,8 +857,8 @@ func (c *CanvasBuilder) FillRectExpr(x, y, w, h, color, radius, alpha Expr) *Can
 // StrokeRect (op 2): [x, y, w, h, color, strokeWidth, radius, alpha]
 func (c *CanvasBuilder) StrokeRect(x, y, w, h float64, color uint32, strokeWidth, radius, alpha float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpStrokeRect,
-		FloatExpr(x), FloatExpr(y), FloatExpr(w), FloatExpr(h),
-		Int(int64(color)), FloatExpr(strokeWidth), FloatExpr(radius), FloatExpr(alpha),
+		c.floatArg(x), c.floatArg(y), c.floatArg(w), c.floatArg(h),
+		Int(int64(color)), c.floatArg(strokeWidth), c.floatArg(radius), c.floatArg(alpha),
 	)
 }
 
@@ -795,9 +869,9 @@ func (c *CanvasBuilder) StrokeRectExpr(x, y, w, h, color, strokeWidth, radius, a
 // FillGradient (op 3): [x, y, w, h, fromColor, toColor, angleDeg, radius]
 func (c *CanvasBuilder) FillGradient(x, y, w, h float64, fromColor, toColor uint32, angleDeg, radius float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpFillGradient,
-		FloatExpr(x), FloatExpr(y), FloatExpr(w), FloatExpr(h),
+		c.floatArg(x), c.floatArg(y), c.floatArg(w), c.floatArg(h),
 		Int(int64(fromColor)), Int(int64(toColor)),
-		FloatExpr(angleDeg), FloatExpr(radius),
+		c.floatArg(angleDeg), c.floatArg(radius),
 	)
 }
 
@@ -808,8 +882,8 @@ func (c *CanvasBuilder) FillGradientExpr(x, y, w, h, fromColor, toColor, angleDe
 // FillCircle (op 4): [cx, cy, r, color, alpha]
 func (c *CanvasBuilder) FillCircle(cx, cy, r float64, color uint32, alpha float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpFillCircle,
-		FloatExpr(cx), FloatExpr(cy), FloatExpr(r),
-		Int(int64(color)), FloatExpr(alpha),
+		c.floatArg(cx), c.floatArg(cy), c.floatArg(r),
+		Int(int64(color)), c.floatArg(alpha),
 	)
 }
 
@@ -820,8 +894,8 @@ func (c *CanvasBuilder) FillCircleExpr(cx, cy, r, color, alpha Expr) *CanvasBuil
 // StrokeCircle (op 5): [cx, cy, r, color, strokeWidth, alpha]
 func (c *CanvasBuilder) StrokeCircle(cx, cy, r float64, color uint32, strokeWidth, alpha float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpStrokeCircle,
-		FloatExpr(cx), FloatExpr(cy), FloatExpr(r),
-		Int(int64(color)), FloatExpr(strokeWidth), FloatExpr(alpha),
+		c.floatArg(cx), c.floatArg(cy), c.floatArg(r),
+		Int(int64(color)), c.floatArg(strokeWidth), c.floatArg(alpha),
 	)
 }
 
@@ -832,13 +906,39 @@ func (c *CanvasBuilder) StrokeCircleExpr(cx, cy, r, color, strokeWidth, alpha Ex
 // DrawLine (op 6): [x1, y1, x2, y2, color, strokeWidth, alpha]
 func (c *CanvasBuilder) DrawLine(x1, y1, x2, y2 float64, color uint32, strokeWidth, alpha float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpDrawLine,
-		FloatExpr(x1), FloatExpr(y1), FloatExpr(x2), FloatExpr(y2),
-		Int(int64(color)), FloatExpr(strokeWidth), FloatExpr(alpha),
+		c.floatArg(x1), c.floatArg(y1), c.floatArg(x2), c.floatArg(y2),
+		Int(int64(color)), c.floatArg(strokeWidth), c.floatArg(alpha),
 	)
 }
 
 func (c *CanvasBuilder) DrawLineExpr(x1, y1, x2, y2, color, strokeWidth, alpha Expr) *CanvasBuilder {
 	return c.RawOp(CanvasOpDrawLine, x1, y1, x2, y2, color, strokeWidth, alpha)
+}
+
+// DrawTextOptions configures optional typography parameters for DrawTextStyled.
+type DrawTextOptions struct {
+	FontSize float64
+	Bold     bool
+	FontName string
+	Align    string
+}
+
+// DrawTextStyled (op 7) draws text using ergonomic defaultable options.
+func (c *CanvasBuilder) DrawTextStyled(text string, x, y, w, h float64, color uint32, opts ...DrawTextOptions) *CanvasBuilder {
+	o := DrawTextOptions{FontSize: 14, FontName: "Segoe UI", Align: "left"}
+	if len(opts) > 0 {
+		if opts[0].FontSize != 0 {
+			o.FontSize = opts[0].FontSize
+		}
+		o.Bold = opts[0].Bold
+		if opts[0].FontName != "" {
+			o.FontName = opts[0].FontName
+		}
+		if opts[0].Align != "" {
+			o.Align = opts[0].Align
+		}
+	}
+	return c.DrawText(text, x, y, w, h, color, o.FontSize, o.Bold, o.FontName, o.Align)
 }
 
 // DrawText (op 7): [text, x, y, w, h, color, fontSize, bold, fontName, align]
@@ -851,8 +951,8 @@ func (c *CanvasBuilder) DrawText(text string, x, y, w, h float64, color uint32, 
 	}
 	return c.RawOp(CanvasOpDrawText,
 		Str(text),
-		FloatExpr(x), FloatExpr(y), FloatExpr(w), FloatExpr(h),
-		Int(int64(color)), FloatExpr(fontSize), Bool(bold),
+		c.floatArg(x), c.floatArg(y), c.floatArg(w), c.floatArg(h),
+		Int(int64(color)), c.floatArg(fontSize), Bool(bold),
 		Str(fontName), Str(align),
 	)
 }
@@ -864,7 +964,7 @@ func (c *CanvasBuilder) DrawTextExpr(text, x, y, w, h, color, fontSize, bold, fo
 // DrawImage (op 8): [src, x, y, w, h, opacity]
 func (c *CanvasBuilder) DrawImage(src string, x, y, w, h, opacity float64) *CanvasBuilder {
 	return c.RawOp(CanvasOpDrawImage,
-		Str(src), FloatExpr(x), FloatExpr(y), FloatExpr(w), FloatExpr(h), FloatExpr(opacity),
+		Str(src), c.floatArg(x), c.floatArg(y), c.floatArg(w), c.floatArg(h), c.floatArg(opacity),
 	)
 }
 
@@ -884,11 +984,11 @@ func (b *ScriptBuilder) NsDialog(op NsDialogOp, args []Expr, resultVar string) *
 		args = []Expr{}
 	}
 	fields := map[string]any{
-		"dialog_op": op,
-		"args":      args,
+		"dialogOp": op,
+		"args":     args,
 	}
 	if resultVar != "" {
-		fields["result_var"] = resultVar
+		fields["resultVar"] = resultVar
 	}
 	return b.Emit(makeStmt("nsDialog", fields))
 }
@@ -954,11 +1054,11 @@ func (b *ScriptBuilder) StartMenu(op StartMenuOp, args []Expr, resultVar string)
 		args = []Expr{}
 	}
 	fields := map[string]any{
-		"menu_op": op,
-		"args":    args,
+		"menuOp": op,
+		"args":   args,
 	}
 	if resultVar != "" {
-		fields["result_var"] = resultVar
+		fields["resultVar"] = resultVar
 	}
 	return b.Emit(makeStmt("startMenu", fields))
 }
@@ -977,15 +1077,15 @@ func (b *ScriptBuilder) LangDialog(args []Expr, resultVar string) *ScriptBuilder
 	}
 	fields := map[string]any{"args": args}
 	if resultVar != "" {
-		fields["result_var"] = resultVar
+		fields["resultVar"] = resultVar
 	}
 	return b.Emit(makeStmt("langDialog", fields))
 }
 
 func (b *ScriptBuilder) UserInfo(op UserInfoOp, resultVar string) *ScriptBuilder {
-	fields := map[string]any{"info_op": op}
+	fields := map[string]any{"infoOp": op}
 	if resultVar != "" {
-		fields["result_var"] = resultVar
+		fields["resultVar"] = resultVar
 	}
 	return b.Emit(makeStmt("userInfo", fields))
 }

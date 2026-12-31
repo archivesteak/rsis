@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{NsiError, Result, SourceSpan};
 use crate::lexer::{
-    decode_bytes, parse_int, split_physical_lines, CharsetSpec, LineParser,
+    decode_bytes_with_default, parse_int, split_physical_lines, CharsetSpec, LineParser,
 };
+use crate::ascii_ci::wildcard_match_ci;
 use crate::preproc::fmt::{format_strftime_local, format_strftime_utc, try_format_intfmt};
-use crate::preproc::text_ops::{
-    normalize_slashes, resolve_path_ci_fallback, wildcard_match_ci,
-};
+use crate::preproc::text_ops::{normalize_slashes, resolve_path_ci_fallback};
 use crate::preproc::{
     CheckedReadError, ExitCodeCmp, PackHdrSpec, PostBuildCmd, PreprocState, WarningAction,
+    MAX_MEMFILE_BYTES, MAX_TOTAL_MEMFILE_BYTES,
 };
 
 static NEXT_TEMPFILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -99,7 +99,12 @@ impl PreprocState {
 
             let content = match self.read_file_checked(&path, span, "!define /file") {
                 Ok(bytes) => {
-                    let decoded = decode_bytes(&bytes, CharsetSpec::Auto, span)?;
+                    let decoded = decode_bytes_with_default(
+                        &bytes,
+                        CharsetSpec::Auto,
+                        self.unicode_default,
+                        span,
+                    )?;
                     if native_nl {
                         decoded
                     } else {
@@ -212,10 +217,10 @@ impl PreprocState {
         };
 
         if dupe_mode == 2 {
-            self.defines.set(sym_name, value);
+            self.defines.try_set(sym_name, value, span)?;
             return Ok(());
         }
-        if !self.defines.add(sym_name.clone(), value) {
+        if !self.defines.try_add(sym_name.clone(), value, span)? {
             if dupe_mode == 1 || no_errors {
                 return Ok(());
             }
@@ -386,6 +391,9 @@ impl PreprocState {
             ));
         }
         let target = resolve_path_ci_fallback(&self.resolve_path(dir));
+        if self.is_read_restricted() {
+            self.check_read_path_allowed(&target, span, "!cd")?;
+        }
         if !target.is_dir() {
             return Err(NsiError::preproc(
                 span.clone(),
@@ -508,7 +516,7 @@ impl PreprocState {
                         p.is_file()
                             && p.file_name()
                                 .and_then(|s| s.to_str())
-                                .is_some_and(|n| wildcard_match_ci(n, spec))
+                                .is_some_and(|n| wildcard_match_ci(spec, n))
                     })
                     .collect();
                 paths.sort();
@@ -651,12 +659,14 @@ impl PreprocState {
                 ));
             }
             if let Some(old_handle) = self.defines.get(arg1).map(str::to_owned) {
-                self.memfiles.remove(&old_handle);
+                if let Some(removed) = self.memfiles.remove(&old_handle) {
+                    self.total_memfile_bytes = self.total_memfile_bytes.saturating_sub(removed.len());
+                }
             }
             let handle = format!("~M{}", self.next_memfile_id);
             self.next_memfile_id += 1;
             self.memfiles.insert(handle.clone(), String::new());
-            self.defines.set(arg1, handle);
+            self.defines.try_set(arg1, handle, span)?;
             return Ok(());
         }
 
@@ -672,12 +682,13 @@ impl PreprocState {
                         format!("!appendmemfile: memfile '{sym}' not found"),
                     )
                 })?;
-            if self.memfiles.remove(&handle).is_none() {
+            let Some(removed) = self.memfiles.remove(&handle) else {
                 return Err(NsiError::preproc(
                     span.clone(),
                     format!("!appendmemfile: invalid memfile handle for '{sym}'"),
                 ));
-            }
+            };
+            self.total_memfile_bytes = self.total_memfile_bytes.saturating_sub(removed.len());
             self.defines.remove(sym);
         } else {
             let sym = arg1;
@@ -698,7 +709,26 @@ impl PreprocState {
                     format!("!appendmemfile: invalid memfile handle for '{sym}'"),
                 )
             })?;
+            let new_buf_len = buf.len().saturating_add(data.len());
+            if new_buf_len > MAX_MEMFILE_BYTES {
+                return Err(NsiError::preproc(
+                    span.clone(),
+                    format!(
+                        "!appendmemfile: memfile '{sym}' exceeded maximum size ({MAX_MEMFILE_BYTES} bytes)"
+                    ),
+                ));
+            }
+            let new_total = self.total_memfile_bytes.saturating_add(data.len());
+            if new_total > MAX_TOTAL_MEMFILE_BYTES {
+                return Err(NsiError::preproc(
+                    span.clone(),
+                    format!(
+                        "!appendmemfile: total memfile storage exceeded maximum budget ({MAX_TOTAL_MEMFILE_BYTES} bytes)"
+                    ),
+                ));
+            }
             buf.push_str(data);
+            self.total_memfile_bytes = new_total;
         }
         Ok(())
     }
@@ -710,11 +740,13 @@ impl PreprocState {
     }
 
     /// Handle `!packhdr temp_file cmd`.
-    pub fn handle_packhdr(&mut self, temp_file: &str, cmd: &str) {
+    pub fn handle_packhdr(&mut self, temp_file: &str, cmd: &str, span: &SourceSpan) -> Result<()> {
+        self.ensure_unsafe_allowed(span, "!packhdr")?;
         self.pack_hdr = Some(PackHdrSpec {
             temp_file: normalize_slashes(temp_file),
             command: cmd.to_string(),
         });
+        Ok(())
     }
 
     /// Handle `!finalize` and `!uninstfinalize`.
@@ -724,6 +756,14 @@ impl PreprocState {
         line: &LineParser,
         span: &SourceSpan,
     ) -> Result<()> {
+        self.ensure_unsafe_allowed(
+            span,
+            if is_uninst {
+                "!uninstfinalize"
+            } else {
+                "!finalize"
+            },
+        )?;
         let cmd = line.get_str(1).to_string();
         let (cmp_op, cmp_val) = if line.num_tokens() == 2 {
             (ExitCodeCmp::Ignore, 0)
@@ -874,10 +914,16 @@ fn resolve_makensis_exe(nsis_dir: Option<&Path>) -> String {
 
 fn run_shell_command(cmd: &str, cwd: &Path) -> i32 {
     #[cfg(windows)]
-    let output = Command::new("cmd")
-        .args(["/C", cmd])
-        .current_dir(cwd)
-        .output();
+    let output = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        // `/S /C "<cmd>"` guarantees cmd.exe strips only the outermost quotes and
+        // preserves internal double-quoted executable paths and arguments verbatim.
+        c.raw_arg("/S");
+        c.raw_arg("/C");
+        c.raw_arg(format!("\"{cmd}\""));
+        c.current_dir(cwd).output()
+    };
     #[cfg(not(windows))]
     let output = Command::new("sh")
         .args(["-c", cmd])

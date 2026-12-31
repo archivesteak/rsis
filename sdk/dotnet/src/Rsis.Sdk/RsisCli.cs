@@ -94,6 +94,15 @@ public sealed class ManifestStats
     /// <summary>Number of included languages.</summary>
     [JsonPropertyName("lang_count")]
     public int LangCount { get; set; }
+    /// <summary>Number of constants in the constant pool.</summary>
+    [JsonPropertyName("const_count")]
+    public int ConstCount { get; set; }
+    /// <summary>Number of code jump/call targets.</summary>
+    [JsonPropertyName("code_target_count")]
+    public int CodeTargetCount { get; set; }
+    /// <summary>Number of control color entries.</summary>
+    [JsonPropertyName("ctl_colors_count")]
+    public int CtlColorsCount { get; set; }
     /// <summary>Uncompressed manifest size in bytes.</summary>
     [JsonPropertyName("manifest_uncompressed_bytes")]
     public long ManifestUncompressedBytes { get; set; }
@@ -105,6 +114,9 @@ public sealed class BuildReport
     /// <summary>Indicates whether the build succeeded.</summary>
     [JsonPropertyName("ok")]
     public bool Ok { get; set; }
+    /// <summary>Wire protocol identifier reported by <c>rsis</c>.</summary>
+    [JsonPropertyName("protocol")]
+    public string Protocol { get; set; } = SdkRequest.ProtocolV1;
     /// <summary>Reported frontend name (e.g. <c>sdk:dotnet</c>).</summary>
     [JsonPropertyName("frontend")]
     public string Frontend { get; set; } = string.Empty;
@@ -193,6 +205,12 @@ public sealed class DoctorReport
     /// <summary>Wire protocol version.</summary>
     [JsonPropertyName("protocol")]
     public string Protocol { get; set; } = string.Empty;
+    /// <summary>Supported SDK wire protocol versions.</summary>
+    [JsonPropertyName("supportedProtocols")]
+    public List<string> SupportedProtocols { get; set; } = [];
+    /// <summary>Feature capability flags supported by the RSIS compiler.</summary>
+    [JsonPropertyName("capabilities")]
+    public Dictionary<string, bool> Capabilities { get; set; } = [];
     /// <summary>Resolved path to <c>rsis</c>.</summary>
     [JsonPropertyName("executable")]
     public string Executable { get; set; } = string.Empty;
@@ -202,6 +220,41 @@ public sealed class DoctorReport
     /// <summary>Stub executables present in <see cref="StubsDir"/>.</summary>
     [JsonPropertyName("availableStubs")]
     public List<string> AvailableStubs { get; set; } = [];
+}
+
+/// <summary>Structured JSON IR report returned by <c>rsis sdk dump-ir</c>.</summary>
+public sealed class DumpIrReport
+{
+    /// <summary>Reported frontend identifier.</summary>
+    [JsonPropertyName("frontend")]
+    public string Frontend { get; set; } = string.Empty;
+    /// <summary>Wire protocol version.</summary>
+    [JsonPropertyName("protocol")]
+    public string Protocol { get; set; } = string.Empty;
+    /// <summary>Target architecture label.</summary>
+    [JsonPropertyName("target")]
+    public string Target { get; set; } = string.Empty;
+    /// <summary>Compression codec.</summary>
+    [JsonPropertyName("codec")]
+    public string Codec { get; set; } = string.Empty;
+    /// <summary>Whether solid compression is enabled.</summary>
+    [JsonPropertyName("solid")]
+    public bool Solid { get; set; }
+    /// <summary>Output executable path.</summary>
+    [JsonPropertyName("out_file")]
+    public string OutFile { get; set; } = string.Empty;
+    /// <summary>Number of install payload assets.</summary>
+    [JsonPropertyName("install_asset_count")]
+    public int InstallAssetCount { get; set; }
+    /// <summary>Number of uninstall payload assets.</summary>
+    [JsonPropertyName("uninstall_asset_count")]
+    public int UninstallAssetCount { get; set; }
+    /// <summary>Lowered install VM manifest JSON.</summary>
+    [JsonPropertyName("install_manifest")]
+    public JsonNode? InstallManifest { get; set; }
+    /// <summary>Optional lowered uninstall VM manifest JSON.</summary>
+    [JsonPropertyName("uninstall_manifest")]
+    public JsonNode? UninstallManifest { get; set; }
 }
 
 /// <summary>Exception thrown when an <c>rsis sdk</c> command fails.</summary>
@@ -241,23 +294,87 @@ public static class RsisCli
     {
         if (!string.IsNullOrWhiteSpace(rsisPath))
         {
-            return rsisPath;
+            return rsisPath.Trim();
         }
 
         var envBin = Environment.GetEnvironmentVariable("RSIS_BIN");
         if (!string.IsNullOrWhiteSpace(envBin))
         {
-            return envBin;
+            return envBin.Trim();
         }
 
         var envExe = Environment.GetEnvironmentVariable("RSIS_EXECUTABLE");
         if (!string.IsNullOrWhiteSpace(envExe))
         {
-            return envExe;
+            return envExe.Trim();
         }
 
         return OperatingSystem.IsWindows() ? "rsis.exe" : "rsis";
     }
+
+    private static TargetArch ParseArchEnv(string raw) =>
+        raw.Trim().ToLowerInvariant() switch
+        {
+            "x64" or "amd64" or "x86_64" => TargetArch.X64,
+            "x86" or "i386" or "i686" or "win32" => TargetArch.X86,
+            "arm64" or "aarch64" => TargetArch.Arm64,
+            _ => throw new RsisSdkException($"Unsupported RSIS_ARCH environment value '{raw}' (expected x64, x86, or arm64)."),
+        };
+
+    private static BuildOptions ResolveEffectiveOptions(BuildOptions? source)
+    {
+        var src = source ?? new BuildOptions();
+        var effective = new BuildOptions
+        {
+            RsisPath = src.RsisPath,
+            Out = src.Out,
+            BaseDir = src.BaseDir,
+            StubDir = src.StubDir,
+            Stub = src.Stub,
+            Arch = src.Arch,
+            Compressor = src.Compressor,
+            Solid = src.Solid,
+            Level = src.Level,
+            DictSize = src.DictSize,
+            Reproducible = src.Reproducible,
+            WarningsAsErrors = src.WarningsAsErrors,
+        };
+
+        if (string.IsNullOrWhiteSpace(effective.Out))
+        {
+            var envOut = Environment.GetEnvironmentVariable("RSIS_OUT");
+            if (!string.IsNullOrWhiteSpace(envOut)) effective.Out = envOut.Trim();
+        }
+        if (string.IsNullOrWhiteSpace(effective.StubDir))
+        {
+            var envStubs = Environment.GetEnvironmentVariable("RSIS_STUBS_DIR");
+            if (!string.IsNullOrWhiteSpace(envStubs)) effective.StubDir = envStubs.Trim();
+        }
+        if (!effective.Arch.HasValue)
+        {
+            var envArch = Environment.GetEnvironmentVariable("RSIS_ARCH");
+            if (!string.IsNullOrWhiteSpace(envArch)) effective.Arch = ParseArchEnv(envArch);
+        }
+        if (!effective.Reproducible)
+        {
+            var envRepro = Environment.GetEnvironmentVariable("RSIS_REPRODUCIBLE")?.Trim();
+            if (string.Equals(envRepro, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(envRepro, "1", StringComparison.Ordinal))
+            {
+                effective.Reproducible = true;
+            }
+        }
+        return effective;
+    }
+
+    private static SdkRequest WithEffectiveOptions(SdkRequest request, BuildOptions effective) =>
+        new()
+        {
+            Protocol = request.Protocol,
+            Sdk = request.Sdk,
+            Options = effective,
+            Spec = request.Spec,
+        };
 
     /// <summary>Serializes an <see cref="SdkRequest"/> envelope to UTF-8 JSON.</summary>
     public static string ToSdkRequestJson(SdkRequest request, bool indented = true)
@@ -268,17 +385,18 @@ public static class RsisCli
 
     /// <summary>Compiles an <see cref="SdkRequest"/> synchronously via <c>rsis sdk build</c>.</summary>
     public static BuildReport Build(SdkRequest request) =>
-        BuildAsync(request).GetAwaiter().GetResult();
+        RunSync(() => BuildAsync(request));
 
     /// <summary>Compiles an <see cref="SdkRequest"/> asynchronously via <c>rsis sdk build</c>.</summary>
     public static async Task<BuildReport> BuildAsync(SdkRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var opts = request.Options;
+        var opts = ResolveEffectiveOptions(request.Options);
+        var effectiveReq = WithEffectiveOptions(request, opts);
         var args = new List<string> { "sdk", "build", "--stdin" };
         AppendCommonBuildArgs(args, opts);
 
-        var json = ToSdkRequestJson(request, indented: false);
+        var json = ToSdkRequestJson(effectiveReq, indented: false);
         var res = await RunAsync(opts.RsisPath, args, json, cancellationToken).ConfigureAwait(false);
         if (res.ExitCode != 0)
         {
@@ -295,13 +413,14 @@ public static class RsisCli
 
     /// <summary>Validates an <see cref="SdkRequest"/> synchronously via <c>rsis sdk validate</c>.</summary>
     public static ValidationReport Validate(SdkRequest request) =>
-        ValidateAsync(request).GetAwaiter().GetResult();
+        RunSync(() => ValidateAsync(request));
 
     /// <summary>Validates an <see cref="SdkRequest"/> asynchronously via <c>rsis sdk validate</c>.</summary>
     public static async Task<ValidationReport> ValidateAsync(SdkRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var opts = request.Options;
+        var opts = ResolveEffectiveOptions(request.Options);
+        var effectiveReq = WithEffectiveOptions(request, opts);
         var args = new List<string> { "sdk", "validate", "--stdin" };
         if (!string.IsNullOrWhiteSpace(opts.BaseDir))
         {
@@ -309,7 +428,7 @@ public static class RsisCli
             args.Add(opts.BaseDir);
         }
 
-        var json = ToSdkRequestJson(request, indented: false);
+        var json = ToSdkRequestJson(effectiveReq, indented: false);
         var res = await RunAsync(opts.RsisPath, args, json, cancellationToken).ConfigureAwait(false);
         var cleanStdout = StripBom(res.Stdout);
         if ((res.ExitCode is 0 or 1) && !string.IsNullOrWhiteSpace(cleanStdout))
@@ -334,7 +453,21 @@ public static class RsisCli
 
     /// <summary>Lowers an <see cref="SdkRequest"/> synchronously via <c>rsis sdk dump-ir</c>.</summary>
     public static string DumpIr(SdkRequest request, bool disasm = false) =>
-        DumpIrAsync(request, disasm).GetAwaiter().GetResult();
+        RunSync(() => DumpIrAsync(request, disasm));
+
+    /// <summary>Lowers an <see cref="SdkRequest"/> synchronously and parses the typed <see cref="DumpIrReport"/>.</summary>
+    public static DumpIrReport DumpIrReport(SdkRequest request) =>
+        RunSync(() => DumpIrReportAsync(request));
+
+    /// <summary>Lowers an <see cref="SdkRequest"/> asynchronously and parses the typed <see cref="DumpIrReport"/>.</summary>
+    public static async Task<DumpIrReport> DumpIrReportAsync(
+        SdkRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var raw = await DumpIrAsync(request, disasm: false, cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<DumpIrReport>(StripBom(raw), RsisJson.WireOptions)
+            ?? throw new RsisSdkException("Failed to parse JSON output from rsis sdk dump-ir.", rawOutput: raw);
+    }
 
     /// <summary>Lowers an <see cref="SdkRequest"/> asynchronously via <c>rsis sdk dump-ir</c>.</summary>
     public static async Task<string> DumpIrAsync(
@@ -343,7 +476,8 @@ public static class RsisCli
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var opts = request.Options;
+        var opts = ResolveEffectiveOptions(request.Options);
+        var effectiveReq = WithEffectiveOptions(request, opts);
         var args = new List<string> { "sdk", "dump-ir", "--stdin" };
         if (!string.IsNullOrWhiteSpace(opts.BaseDir))
         {
@@ -355,7 +489,7 @@ public static class RsisCli
             args.Add("--disasm");
         }
 
-        var json = ToSdkRequestJson(request, indented: false);
+        var json = ToSdkRequestJson(effectiveReq, indented: false);
         var res = await RunAsync(opts.RsisPath, args, json, cancellationToken).ConfigureAwait(false);
         if (res.ExitCode != 0)
         {
@@ -366,7 +500,7 @@ public static class RsisCli
 
     /// <summary>Inspects the resolved <c>rsis</c> binary and stubs directory synchronously.</summary>
     public static DoctorReport Doctor(string? rsisPath = null, string? stubDir = null) =>
-        DoctorAsync(rsisPath, stubDir).GetAwaiter().GetResult();
+        RunSync(() => DoctorAsync(rsisPath, stubDir));
 
     /// <summary>Inspects the resolved <c>rsis</c> binary and stubs directory asynchronously.</summary>
     public static async Task<DoctorReport> DoctorAsync(
@@ -375,10 +509,13 @@ public static class RsisCli
         CancellationToken cancellationToken = default)
     {
         var args = new List<string> { "sdk", "doctor" };
-        if (!string.IsNullOrWhiteSpace(stubDir))
+        var effectiveStubDir = !string.IsNullOrWhiteSpace(stubDir)
+            ? stubDir.Trim()
+            : Environment.GetEnvironmentVariable("RSIS_STUBS_DIR")?.Trim();
+        if (!string.IsNullOrWhiteSpace(effectiveStubDir))
         {
             args.Add("--stub-dir");
-            args.Add(stubDir);
+            args.Add(effectiveStubDir);
         }
 
         var res = await RunAsync(rsisPath, args, stdinPayload: null, cancellationToken).ConfigureAwait(false);
@@ -393,7 +530,14 @@ public static class RsisCli
 
     /// <summary>Fetches the combined Draft 2020-12 JSON Schema from <c>rsis sdk schema</c>.</summary>
     public static string Schema(string? rsisPath = null) =>
-        SchemaAsync(rsisPath).GetAwaiter().GetResult();
+        RunSync(() => SchemaAsync(rsisPath));
+
+    /// <summary>
+    /// Executes an async CLI operation off any caller <see cref="SynchronizationContext"/>
+    /// so synchronous wrappers never deadlock under UI or single-threaded synchronization contexts.
+    /// </summary>
+    private static T RunSync<T>(Func<Task<T>> operation) =>
+        Task.Run(operation).GetAwaiter().GetResult();
 
     /// <summary>Fetches the combined Draft 2020-12 JSON Schema asynchronously from <c>rsis sdk schema</c>.</summary>
     public static async Task<string> SchemaAsync(string? rsisPath = null, CancellationToken cancellationToken = default)

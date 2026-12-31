@@ -7,14 +7,17 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectPropertyKind, Statement, VariableDeclaration};
+use oxc_ast::ast::{
+    BindingPattern, Expression, FormalParameters, ObjectPropertyKind, Statement,
+    VariableDeclaration,
+};
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::SourceType;
 use serde_json::Value;
 
 use crate::sdk::{CompiledScript, SdkError};
-use crate::spec::{Expr, SpecFunction, Stmt};
+use crate::spec::{Expr, NsDialogOpSpec, SpecFunction, Stmt};
 use crate::ts::lower_vm::{
     lower_arrow_body_with_synth, lower_function_body_with_synth, LowerContext,
 };
@@ -312,6 +315,74 @@ fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     expr
 }
 
+fn first_param_is_ctx(params: &FormalParameters<'_>) -> bool {
+    let Some(first) = params.items.first() else {
+        return false;
+    };
+    let name = match &first.pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+        BindingPattern::AssignmentPattern(ap) => match &ap.left {
+            BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    matches!(name, Some("ctx" | "context"))
+}
+
+/// Inspect a `$script` snippet using `oxc_parser` to determine whether its leading
+/// formal parameter is `ctx` or `context`. Handles comments, TypeScript parameter
+/// annotations, default parameter expressions, `async` modifiers, arrow functions,
+/// function expressions, and object method shorthand without string slicing.
+pub(crate) fn script_code_declares_leading_ctx(code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. Arrow / function expression form: `const __rsis_fn = (<trimmed>);`
+    {
+        let wrapped = format!("const __rsis_fn = (\n{trimmed}\n);");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
+        if !parsed.fatal_error && parsed.diagnostics.is_empty() && parsed.program.body.len() == 1 {
+            if let Some(Statement::VariableDeclaration(var_decl)) = parsed.program.body.first() {
+                if let Some(init) = first_var_init(var_decl) {
+                    match unwrap_parens(init) {
+                        Expression::ArrowFunctionExpression(arrow) => {
+                            return first_param_is_ctx(&arrow.params);
+                        }
+                        Expression::FunctionExpression(func) => {
+                            return first_param_is_ctx(&func.params);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Object method shorthand form: `const __rsis_obj = { <trimmed> };`
+    {
+        let wrapped = format!("const __rsis_obj = {{\n{trimmed}\n}};");
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
+        if !parsed.fatal_error && parsed.diagnostics.is_empty() && parsed.program.body.len() == 1 {
+            if let Some(Statement::VariableDeclaration(var_decl)) = parsed.program.body.first() {
+                if let Some(Expression::ObjectExpression(obj)) = first_var_init(var_decl) {
+                    if obj.properties.len() == 1 {
+                        if let ObjectPropertyKind::MethodProperty(method) = &obj.properties[0] {
+                            return first_param_is_ctx(&method.value.params);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn looks_like_method_shorthand(s: &str) -> bool {
     let mut chars = s.char_indices();
     let Some((_, first)) = chars.next() else {
@@ -361,19 +432,25 @@ fn make_lower_ctx<'a>(
 }
 
 /// Rename synthesized inline callback names emitted by `lower_vm` so multiple `$script` blocks
-/// within one installer never collide on `__ts_nsd_cb_<span_start>_<idx>`.
+/// within one installer never collide with each other or user-defined VM functions.
 pub(crate) fn uniquify_synth_fns(
     stmts: &mut [Stmt],
     synth_fns: &mut [SpecFunction],
     counter: &mut usize,
+    used_names_lc: &mut HashSet<String>,
 ) {
     if synth_fns.is_empty() {
         return;
     }
     let mut renames: HashMap<String, String> = HashMap::with_capacity(synth_fns.len());
     for f in synth_fns.iter_mut() {
-        let new_name = format!("__sdk_synth_{}", *counter);
-        *counter += 1;
+        let new_name = loop {
+            let cand = format!("__sdk_synth_{}", *counter);
+            *counter += 1;
+            if used_names_lc.insert(cand.to_ascii_lowercase()) {
+                break cand;
+            }
+        };
         renames.insert(f.name.clone(), new_name.clone());
         f.name = new_name;
     }
@@ -567,15 +644,28 @@ fn rewrite_stmt_fn_names(stmt: &mut Stmt, renames: &HashMap<String, String>) {
                 }
             }
         }
-        Stmt::NsDialog { args, .. } => {
-            for a in args {
-                if let Expr::Str { value } | Expr::Template { value } = a {
-                    if let Some(new_name) = renames.get(value.as_str()) {
-                        *value = new_name.clone();
-                    }
-                } else {
-                    rewrite_expr_fn_names(a, renames);
+        Stmt::NsDialog {
+            dialog_op, args, ..
+        } => {
+            let cb_arg_idx = match dialog_op {
+                NsDialogOpSpec::OnClick | NsDialogOpSpec::OnChange | NsDialogOpSpec::OnNotify => {
+                    Some(1)
                 }
+                NsDialogOpSpec::OnBack
+                | NsDialogOpSpec::CreateTimer
+                | NsDialogOpSpec::KillTimer => Some(0),
+                _ => None,
+            };
+            for (idx, a) in args.iter_mut().enumerate() {
+                if cb_arg_idx == Some(idx) {
+                    if let Expr::Str { value } | Expr::Template { value } = a {
+                        if let Some(new_name) = renames.get(value.as_str()) {
+                            *value = new_name.clone();
+                            continue;
+                        }
+                    }
+                }
+                rewrite_expr_fn_names(a, renames);
             }
         }
         Stmt::StartMenu { args, .. } | Stmt::LangDialog { args, .. } => {

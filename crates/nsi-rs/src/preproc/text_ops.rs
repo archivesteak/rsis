@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::ascii_ci;
 use crate::error::{NsiError, Result, SourceSpan};
-use crate::lexer::{decode_bytes, split_physical_lines, CharsetSpec, LineParser};
-use crate::preproc::{CheckedReadError, PreprocState};
+use crate::lexer::{decode_bytes_with_default, split_physical_lines, CharsetSpec, LineParser};
+use crate::preproc::{CheckedReadError, PreprocState, MAX_EXPAND_OUTPUT_BYTES};
 
 impl PreprocState {
     /// Handle `!searchreplace` (`scriptpp.cpp:687`).
@@ -33,13 +33,10 @@ impl PreprocState {
             ));
         }
 
-        let result = if ignore_case {
-            replace_ignore_ascii_case(src, search, replace)
-        } else {
-            src.replace(search, replace)
-        };
+        let result = replace_bounded(src, search, replace, ignore_case, MAX_EXPAND_OUTPUT_BYTES)
+            .map_err(|msg| NsiError::preproc(span.clone(), msg))?;
 
-        self.defines.set(sym, result);
+        self.defines.try_set(sym, result, span)?;
         Ok(())
     }
 
@@ -91,7 +88,7 @@ impl PreprocState {
                     ));
                 }
             };
-            let text = decode_bytes(&bytes, CharsetSpec::Auto, span)?;
+            let text = decode_bytes_with_default(&bytes, CharsetSpec::Auto, self.unicode_default, span)?;
             let logical_lines = join_continued_lines(&text);
 
             let mut best: Option<(usize, Vec<(String, String)>)> = None;
@@ -150,7 +147,7 @@ impl PreprocState {
         };
 
         for (k, v) in matched {
-            self.defines.set(k, v);
+            self.defines.try_set(k, v, span)?;
         }
         Ok(())
     }
@@ -232,11 +229,6 @@ fn resolve_path_ci_components(path: &Path) -> Option<PathBuf> {
     Some(acc)
 }
 
-/// Case-insensitive Windows/NSIS wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
-pub fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
-    ascii_ci::wildcard_match_ci(pattern, text)
-}
-
 pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
     let path_str = path.to_string_lossy();
     if !path_str.contains(['*', '?']) {
@@ -265,7 +257,7 @@ pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
             p.is_file()
                 && p.file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|n| wildcard_match_ci(n, spec))
+                    .is_some_and(|n| ascii_ci::wildcard_match_ci(spec, n))
         })
         .collect();
     out.sort_by(|a, b| {
@@ -278,26 +270,48 @@ pub(super) fn match_files_in_path(path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn replace_ignore_ascii_case(src: &str, search: &str, replace: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+fn replace_bounded(
+    src: &str,
+    search: &str,
+    replace: &str,
+    ignore_case: bool,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(src.len().min(max_bytes));
     let src_bytes = src.as_bytes();
     let search_len = search.len();
     let mut i = 0;
 
     while i < src_bytes.len() {
-        if i + search_len <= src_bytes.len()
-            && src.is_char_boundary(i + search_len)
-            && src[i..i + search_len].eq_ignore_ascii_case(search)
-        {
+        let matched = if i + search_len <= src_bytes.len() && src.is_char_boundary(i + search_len) {
+            if ignore_case {
+                src[i..i + search_len].eq_ignore_ascii_case(search)
+            } else {
+                &src[i..i + search_len] == search
+            }
+        } else {
+            false
+        };
+        if matched {
+            if out.len().saturating_add(replace.len()) > max_bytes {
+                return Err(format!(
+                    "!searchreplace output exceeded maximum size ({max_bytes} bytes)"
+                ));
+            }
             out.push_str(replace);
             i += search_len;
         } else {
             let ch = src[i..].chars().next().unwrap();
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return Err(format!(
+                    "!searchreplace output exceeded maximum size ({max_bytes} bytes)"
+                ));
+            }
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
 fn join_continued_lines(text: &str) -> Vec<String> {

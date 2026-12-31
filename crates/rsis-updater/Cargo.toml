@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Lightweight embeddable RSIS authenticated updater (Rust + C ABI) with TUF signed metadata, Authenticode SPKI pinning, and rollback protection"
 keywords = ["rsis", "updater", "tuf", "authenticode", "windows"]
 categories = ["security", "cryptography", "os"]
@@ -12,14 +13,25 @@ categories = ["security", "cryptography", "os"]
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[features]
+default = []
+ffi = []
+
 [dependencies]
-rsis-core = { workspace = true, features = ["update", "codec-zstd", "codec-lzma"] }
+rsis-core = { workspace = true, features = ["update"] }
+rsis-win32-sec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

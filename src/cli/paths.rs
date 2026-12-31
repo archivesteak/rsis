@@ -9,14 +9,7 @@ use std::path::{Path, PathBuf};
 /// Strip Windows verbatim prefix (`\\?\`) from canonicalized paths for clean display and
 /// script/command compatibility.
 pub fn clean_path(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
-    }
+    crate::compiler::paths::clean_path(path)
 }
 
 /// Canonicalize `path` if possible and strip any Windows `\\?\` verbatim prefix.
@@ -46,7 +39,10 @@ pub fn resolve_nsis_dir(
             return Some(dir.to_path_buf());
         }
     }
-    if let Some(val) = env::var_os("RSISDIR").filter(|v| !v.is_empty()) {
+    if let Some(val) = env::var_os("RSISDIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("RSIS_DIR").filter(|v| !v.is_empty()))
+    {
         return Some(PathBuf::from(val));
     }
     if let Some(val) = env::var_os("NSISDIR").filter(|v| !v.is_empty()) {
@@ -55,114 +51,86 @@ pub fn resolve_nsis_dir(
     None
 }
 
-/// Discover `--stub-dir` in priority order:
-/// 1. Explicit CLI `--stub-dir`
-/// 2. `RSIS_STUBS_DIR` environment variable
-/// 3. `<exe_dir>/stubs`
-/// 4. `<workspace>/target/stubs` (walking up from `current_exe`, `current_dir`, and `CARGO_MANIFEST_DIR`)
-/// 5. Explicit/env `<nsis_dir>/Stubs` if present on disk
+/// Discover `--stub-dir` in priority order (honoring `RSIS_STUBS_DIR` and `RSIS_STUB_DIR`,
+/// then delegating to `crate::compiler::paths::discover_stub_dir`).
 pub fn resolve_stub_dir(explicit: Option<&Path>, nsis_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         if !dir.as_os_str().is_empty() {
             return Some(dir.to_path_buf());
         }
     }
-    if let Some(val) = env::var_os("RSIS_STUBS_DIR").filter(|v| !v.is_empty()) {
+    if let Some(val) = env::var_os("RSIS_STUBS_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("RSIS_STUB_DIR").filter(|v| !v.is_empty()))
+    {
         return Some(PathBuf::from(val));
     }
-
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let sibling = exe_dir.join("stubs");
-            if sibling.is_dir() {
-                return Some(clean_path(&sibling));
-            }
-        }
-    }
-
-    if let Some(target_stubs) = find_target_stubs_dir() {
-        return Some(target_stubs);
-    }
-
-    if let Some(nd) = nsis_dir {
-        let nsis_stubs = nd.join("Stubs");
-        if nsis_stubs.is_dir() {
-            return Some(clean_path(&nsis_stubs));
-        }
-    }
-
-    None
+    crate::compiler::paths::discover_stub_dir(explicit, nsis_dir)
 }
 
-/// Walk up from `current_exe`, `current_dir`, and `CARGO_MANIFEST_DIR` to locate `<workspace>/target/stubs`.
-fn find_target_stubs_dir() -> Option<PathBuf> {
-    let mut seeds: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            seeds.push(parent.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        seeds.push(cwd);
-    }
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        seeds.push(PathBuf::from(manifest_dir));
-    }
+/// Locate the `rsis` Cargo workspace root (delegates to `crate::compiler::paths::find_workspace_root`).
+pub fn find_workspace_root() -> Option<PathBuf> {
+    crate::compiler::paths::find_workspace_root()
+}
 
-    for seed in seeds {
-        for ancestor in seed.ancestors() {
-            let under_target = ancestor.join("target").join("stubs");
-            if under_target.is_dir() {
-                return Some(clean_path(&under_target));
-            }
-            if ancestor
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
-            {
-                let direct = ancestor.join("stubs");
-                if direct.is_dir() {
-                    return Some(clean_path(&direct));
+/// Lexically normalize `path` against `current_dir()`, resolving `.` and `..`, then
+/// canonicalize the deepest existing ancestor (re-appending non-existent trailing segments)
+/// so relative or non-existent `..` paths cannot bypass `path_is_within`.
+fn canonicalize_or_normalize_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut lex = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !lex.pop() {
+                    lex.push(comp.as_os_str());
                 }
             }
+            other => lex.push(other.as_os_str()),
         }
     }
-    None
-}
 
-/// Locate the `rsis` Cargo workspace root (directory containing `Cargo.toml` and `crates/rsis-stub/Cargo.toml`).
-pub fn find_workspace_root() -> Option<PathBuf> {
-    let mut seeds: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        seeds.push(cwd);
+    if let Ok(canon) = fs::canonicalize(&lex) {
+        return clean_path(&canon);
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            seeds.push(parent.to_path_buf());
+
+    // Walk up until we find an existing ancestor to canonicalize (resolving symlinks/junctions),
+    // then re-append the normalized non-existent suffix.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
         }
-    }
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        seeds.push(PathBuf::from(manifest_dir));
-    }
-
-    for seed in seeds {
-        for ancestor in seed.ancestors() {
-            if ancestor.join("Cargo.toml").is_file()
-                && ancestor
-                    .join("crates")
-                    .join("rsis-stub")
-                    .join("Cargo.toml")
-                    .is_file()
-            {
-                return Some(clean_path(ancestor));
+        if parent.exists() {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                let mut rebuilt = clean_path(&canon_parent);
+                for seg in suffix.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                return rebuilt;
             }
+            break;
         }
+        cur = parent;
     }
-    None
+
+    clean_path(&lex)
 }
 
 /// Normalize a path string for prefix comparison (case-insensitive and backslash-normalized on Windows).
 fn normalized_cmp_str(path: &Path) -> String {
-    let cleaned = canonicalize_clean(path);
+    let cleaned = canonicalize_or_normalize_clean(path);
     let mut s = cleaned.to_string_lossy().replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
@@ -175,7 +143,7 @@ fn normalized_cmp_str(path: &Path) -> String {
 }
 
 /// Returns `true` if `path` equals or is located inside `root`.
-fn path_is_within(path: &Path, root: &Path) -> bool {
+pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
     let p = normalized_cmp_str(path);
     let r = normalized_cmp_str(root);
     if p == r {

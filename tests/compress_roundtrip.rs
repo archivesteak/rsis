@@ -442,9 +442,18 @@ fn error_handling_on_invalid_truncated_and_oversized_headers() {
         Err(CompressError::InvalidHeader(_))
     ));
 
-    // 4. ChunkHeader rejects lengths exceeding MAX_CHUNK_LEN (2 GiB) before allocation.
+    // 4. ChunkHeader allows > 2 GiB streaming lengths up to 63-bit cap while rejecting > 63-bit,
+    //    and in-memory decompress_chunk / NonSolidReader still reject > MAX_CHUNK_LEN before allocation.
+    let mut stream_64_chunk = [0u8; CHUNK_HEADER_SIZE];
+    stream_64_chunk[0..8].copy_from_slice(&(MAX_CHUNK_LEN + 1).to_le_bytes());
+    stream_64_chunk[8..16].copy_from_slice(&(16u64 | COMPRESSED_FLAG_64).to_le_bytes());
+    assert!(ChunkHeader::from_le_bytes(stream_64_chunk).is_ok());
+    assert!(matches!(
+        decompress_chunk(&stream_64_chunk, CompressionMethod::Zstd),
+        Err(CompressError::SizeOverflow(_))
+    ));
     let mut bomb_chunk = [0u8; CHUNK_HEADER_SIZE];
-    bomb_chunk[0..8].copy_from_slice(&(MAX_CHUNK_LEN + 1).to_le_bytes());
+    bomb_chunk[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
     bomb_chunk[8..16].copy_from_slice(&(16u64 | COMPRESSED_FLAG_64).to_le_bytes());
     assert!(matches!(
         ChunkHeader::from_le_bytes(bomb_chunk),
@@ -701,4 +710,39 @@ fn repro_solid_entry_bounded_read_zstd_eof_interrupted_and_fcs_cap() {
         decompress_chunk(&bad_chunk, CompressionMethod::Zstd),
         Err(CompressError::InvalidData(_))
     ));
+}
+
+#[test]
+fn audit_regressions_core_002_trailing_unconsumed_chunk_bytes_rejected() {
+    // CORE-002: Trailing garbage bytes appended inside ChunkHeader.stored_len after a valid
+    // Zstd or LZMA compressed frame MUST be rejected (no silent smuggling/desync).
+    let raw = b"RSIS trailing-byte-rejection-payload-0123456789";
+    for (method, opts) in [
+        (CompressionMethod::Zstd, CompressOptions::zstd(3)),
+        (CompressionMethod::Lzma, CompressOptions::lzma(3, 64 * 1024)),
+    ] {
+        let mut comp = compress_raw(raw, &opts).unwrap();
+        comp.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let hdr = ChunkHeader {
+            uncompressed_len: raw.len() as u64,
+            stored_len: comp.len() as u64,
+            compressed: true,
+        };
+        let hdr_bytes = hdr.to_le_bytes().unwrap();
+        let mut smuggled = hdr_bytes.to_vec();
+        smuggled.extend_from_slice(&comp);
+
+        let mut sink = Vec::new();
+        let err = decompress_chunk_to_writer(&mut Cursor::new(&comp), hdr, method, &mut sink);
+        assert!(
+            matches!(err, Err(CompressError::InvalidData(_))),
+            "CORE-002 ({method:?}): trailing unconsumed bytes in chunk must fail, got {err:?}"
+        );
+
+        let mut nr = NonSolidReader::new(Cursor::new(&smuggled), method);
+        assert!(
+            matches!(nr.read_chunk(), Err(CompressError::InvalidData(_))),
+            "CORE-002 ({method:?}): NonSolidReader must reject trailing unconsumed bytes"
+        );
+    }
 }

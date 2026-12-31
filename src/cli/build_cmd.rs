@@ -56,10 +56,12 @@ impl ResolvedInputFormat {
     }
 }
 
-/// Structured JSON output printed by `rsis build --json` and `rsis cpack --json`.
+/// Structured JSON output printed by `rsis build --json`, `rsis cpack --json`, and `rsis sdk build`.
 #[derive(Debug, Serialize)]
 pub struct BuildJsonReport {
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<&'static str>,
     pub frontend: String,
     pub out_path: String,
     pub target: String,
@@ -575,7 +577,36 @@ where
         )
     })?;
     let mut writer = BufWriter::with_capacity(STAGE_BUF_CAP, stage_file);
-    let mut report = compile_build_unit_to_writer(unit, compile_opts, &mut writer)?;
+    let gated_opts = compile_opts.clone().with_warnings_as_errors(true);
+    let mut report = match compile_build_unit_to_writer(unit, &gated_opts, &mut writer) {
+        Ok(rep) => rep,
+        Err(crate::compiler::CompileError::InvalidConfig(msg))
+            if msg.starts_with("compilation aborted due to ")
+                && msg.contains("warnings_as_errors enabled") =>
+        {
+            let mut extracted = Vec::new();
+            for line in msg.lines().skip(1) {
+                let w = line.trim().strip_prefix("- ").unwrap_or(line.trim());
+                if !w.is_empty() {
+                    let formatted = if w.starts_with("warning:") {
+                        w.to_string()
+                    } else {
+                        format!("warning: {w}")
+                    };
+                    report_warning(&formatted);
+                    extracted.push(formatted);
+                }
+            }
+            if extracted.is_empty() {
+                report_warning(&msg);
+                extracted.push(msg);
+            }
+            return Err(CliError::warnings_as_errors_with_details(
+                extracted, warn_flag,
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
     writer.flush().map_err(|err| {
         CliError::io(
             format!(
@@ -662,6 +693,7 @@ fn load_build_unit(
     no_config: bool,
     no_cd: bool,
     reproducible: bool,
+    allow_host_env: bool,
 ) -> Result<LoadedFrontend> {
     let format = resolve_input_format(input, stdin, format_arg)?;
     if !stdin {
@@ -699,12 +731,24 @@ fn load_build_unit(
 
     let unit = match format {
         ResolvedInputFormat::Toml => {
+            let cwd_for_no_cd = if base_dir.is_none() && no_cd {
+                env::current_dir().ok().map(|p| clean_path(&p))
+            } else {
+                None
+            };
             let mut spec = if stdin {
                 let text = read_stdin_string()?;
-                from_str_with_base_dir(&text, SpecFormat::Toml, base_dir.map(Path::to_path_buf))?
+                from_str_with_base_dir(
+                    &text,
+                    SpecFormat::Toml,
+                    base_dir.map(Path::to_path_buf).or_else(|| cwd_for_no_cd.clone()),
+                )?
             } else {
                 spec_from_file(input.expect("checked above"))?
             };
+            let effective_override_base = base_dir
+                .map(Path::to_path_buf)
+                .or_else(|| cwd_for_no_cd.clone());
             let ov = SpecCliOverrides {
                 arch,
                 compressor,
@@ -712,19 +756,30 @@ fn load_build_unit(
                 level,
                 dict_size,
                 effective_epoch,
-                base_dir: base_dir.map(Path::to_path_buf),
+                base_dir: effective_override_base,
                 out_file: None,
             };
             apply_spec_overrides(&mut spec, &ov);
             loaded_lang_ids.extend(append_spec_lang_files(&mut spec, lang_files, lang_source)?);
             spec_base_dir = spec.base_dir.clone();
-            let effective_base = base_dir.or(spec.base_dir.as_deref());
+            let effective_base = base_dir
+                .or(cwd_for_no_cd.as_deref())
+                .or(spec.base_dir.as_deref());
             lower_spec_with_base_dir(&spec, effective_base)?
         }
         ResolvedInputFormat::Ts => {
+            let cwd_for_no_cd = if base_dir.is_none() && no_cd {
+                env::current_dir().ok().map(|p| clean_path(&p))
+            } else {
+                None
+            };
+            let ts_base_dir = base_dir
+                .map(Path::to_path_buf)
+                .or_else(|| cwd_for_no_cd.clone());
             let ts_opts = TsEvalOptions {
-                base_dir: base_dir.map(Path::to_path_buf),
+                base_dir: ts_base_dir.clone(),
                 defines: define_map,
+                allow_host_env,
                 ..TsEvalOptions::default()
             };
             let mut spec = if stdin {
@@ -740,13 +795,15 @@ fn load_build_unit(
                 level,
                 dict_size,
                 effective_epoch,
-                base_dir: base_dir.map(Path::to_path_buf),
+                base_dir: ts_base_dir,
                 out_file: None,
             };
             apply_spec_overrides(&mut spec, &ov);
             loaded_lang_ids.extend(append_spec_lang_files(&mut spec, lang_files, lang_source)?);
             spec_base_dir = spec.base_dir.clone();
-            let effective_base = base_dir.or(spec.base_dir.as_deref());
+            let effective_base = base_dir
+                .or(cwd_for_no_cd.as_deref())
+                .or(spec.base_dir.as_deref());
             lower_spec_with_base_dir(&spec, effective_base)?
         }
         ResolvedInputFormat::Nsi => {
@@ -790,18 +847,22 @@ fn load_build_unit(
         }
     };
 
-    // Resolve output path cleanly (respecting `--out`, `--base-dir`, `--no-cd`, and protected dirs).
+    // Resolve output path cleanly (respecting `--out`, `--base-dir` / `spec.baseDir`, `--no-cd`, and protected dirs).
     let out_path = resolve_output_path(
         out_override,
         &unit.config.out_file,
         input,
-        base_dir,
+        base_dir.or(spec_base_dir.as_deref()),
         no_cd,
         nsis_dir.as_deref(),
     );
     compile_opts = compile_opts.with_out_path(out_path);
     if let Some(bd) = base_dir {
         compile_opts = compile_opts.with_base_dir(bd);
+    } else if no_cd {
+        if let Ok(cwd) = env::current_dir() {
+            compile_opts = compile_opts.with_base_dir(clean_path(&cwd));
+        }
     } else if let Some(ref sbd) = spec_base_dir {
         compile_opts = compile_opts.with_base_dir(sbd);
     } else if let Some(parent) = input
@@ -857,6 +918,7 @@ pub fn run_build(args: BuildArgs) -> Result<()> {
         args.no_config,
         args.no_cd,
         args.reproducible,
+        args.allow_host_env,
     )?;
 
     // Emit frontend echoes and warnings before backend compilation so `-W` aborts cleanly
@@ -944,8 +1006,23 @@ pub(crate) fn print_build_json(
     warnings: Vec<String>,
     echoes: Vec<String>,
 ) -> Result<()> {
+    print_build_json_with_protocol(None, frontend, target, codec, solid, report, warnings, echoes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn print_build_json_with_protocol(
+    protocol: Option<&'static str>,
+    frontend: &str,
+    target: &str,
+    codec: &str,
+    solid: bool,
+    report: &CompileReport,
+    warnings: Vec<String>,
+    echoes: Vec<String>,
+) -> Result<()> {
     let payload = BuildJsonReport {
         ok: true,
+        protocol,
         frontend: frontend.to_string(),
         out_path: report.out_path.display().to_string(),
         target: target.to_string(),
@@ -1105,6 +1182,7 @@ pub fn run_dump_ir(args: DumpIrArgs) -> Result<()> {
         args.no_config,
         args.no_cd,
         args.reproducible,
+        args.allow_host_env,
     )?;
 
     // Send warnings/echoes to stderr so stdout stays valid JSON/disassembly.

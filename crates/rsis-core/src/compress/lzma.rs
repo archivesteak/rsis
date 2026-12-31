@@ -225,6 +225,12 @@ impl<R: Read> LzmaStreamReader<R> {
     pub fn into_inner(self) -> R {
         self.inner.into_inner()
     }
+
+    /// Unwrap and return `(inner_reader, unconsumed_buffered_bytes)` so chunk framers can
+    /// detect trailing garbage bytes buffered ahead by `lzma-rust2`'s range decoder (`CORE-002`).
+    pub fn into_parts(self) -> (R, Vec<u8>) {
+        self.inner.into_parts()
+    }
 }
 
 impl<R: Read> Read for LzmaStreamReader<R> {

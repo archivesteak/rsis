@@ -112,7 +112,7 @@ fn build_synthetic_rsispak(
     trailing_sig: &[u8],
 ) -> Vec<u8> {
     assert_eq!(pe_prefix.len() % 512, 0, "PE prefix must be 512B aligned");
-    let manifest_raw = manifest.encode();
+    let manifest_raw = manifest.encode().expect("encode manifest");
     let opts = CompressOptions::new(codec);
 
     let mut flags = extra_flags;
@@ -166,8 +166,8 @@ fn build_synthetic_rsispak(
     body.extend_from_slice(&table_bytes);
 
     let mut body_hasher = RustSha256::new();
-    body_hasher.update(&body);
-    let body_sha256 = body_hasher.finalize();
+    body_hasher.update(&body).expect("hash body");
+    let body_sha256 = body_hasher.finalize().expect("finalize body hash");
 
     let hdr = RsisPakHeader {
         version: RSISPAK_VERSION,
@@ -176,6 +176,7 @@ fn build_synthetic_rsispak(
         codec,
         manifest_uncompressed_len: manifest_raw.len() as u32,
         overlay_size: (RSISPAK_HEADER_SIZE as u64) + (body.len() as u64),
+        metadata_len: 0,
         manifest_stored_len,
         asset_table_offset,
         asset_count: asset_locs.len() as u32,
@@ -202,12 +203,12 @@ fn wave2c_bcrypt_sha256_matches_rust_sha256() {
     let cases: &[&[u8]] = &[b"", b"abc", b"RSISPAK v1 CNG SHA-256 verification test!"];
     for &msg in cases {
         let mut cng = BcryptSha256::try_new().expect("CNG SHA-256 available on Windows");
-        cng.update(msg);
-        let d_cng = cng.finalize_checked().expect("finalize CNG");
+        cng.update(msg).expect("update CNG");
+        let d_cng = cng.finalize().expect("finalize CNG");
 
         let mut ref_h = RustSha256::new();
-        ref_h.update(msg);
-        let d_ref = ref_h.finalize();
+        ref_h.update(msg).expect("update ref");
+        let d_ref = ref_h.finalize().expect("finalize ref");
         assert_eq!(d_cng, d_ref);
     }
 
@@ -220,13 +221,13 @@ fn wave2c_bcrypt_sha256_matches_rust_sha256() {
         x ^= x << 5;
         *b = (x & 0xFF) as u8;
     }
-    let mut cng = BcryptSha256::new();
+    let mut cng = BcryptSha256::try_new().expect("CNG SHA-256");
     for chunk in data.chunks(1021) {
-        cng.update(chunk);
+        cng.update(chunk).expect("update chunk");
     }
     let mut ref_h = RustSha256::new();
-    ref_h.update(&data);
-    assert_eq!(cng.finalize(), ref_h.finalize());
+    ref_h.update(&data).expect("update ref");
+    assert_eq!(cng.finalize().expect("finalize"), ref_h.finalize().expect("ref finalize"));
 }
 
 #[test]
@@ -583,7 +584,7 @@ fn vm_try_catch_throw_and_throw_on_host_err() {
                     VmInstr::Jump(16),            // 13
                     // catch at pc=14
                     VmInstr::StoreGlobal(1),      // 14
-                    VmInstr::PushBool(1),         // 15
+                    VmInstr::PushBool(true),      // 15
                     VmInstr::Return,              // 16
                 ],
             },
@@ -833,7 +834,7 @@ fn vm_filesystem_fileio_ini_reg_multisz_and_env_path() {
             code: vec![
                 // CreateDir(sub_dir, set_outdir=true)
                 VmInstr::PushConst(0),
-                VmInstr::PushBool(1),
+                VmInstr::PushBool(true),
                 VmInstr::HostCall(HostOp::CreateDir, 2),
                 VmInstr::Pop,
                 // WriteTextFile + ReadTextFile
@@ -1235,7 +1236,7 @@ fn wave2c_my_delete_does_not_recurse_into_ntfs_junction() {
 
     // 1. Recursive delete of parent containing nested junction unlinks junction without touching target.
     let state = StubState::new(null_mut(), OsInfo::default());
-    my_delete(&state, &parent.to_string_lossy(), DEL_DIR | DEL_RECURSE);
+    my_delete(&state, &parent.to_string_lossy(), DEL_DIR | DEL_RECURSE).expect("delete parent");
     assert_eq!(state.exec_flags_snapshot().exec_error, 0);
     assert!(!parent.exists());
     assert!(target.exists(), "junction target directory was deleted!");
@@ -1255,7 +1256,7 @@ fn wave2c_my_delete_does_not_recurse_into_ntfs_junction() {
         .expect("invoke mklink /J (root)");
     assert!(status2.success());
     let root_with_slash = format!("{}\\", root_junc.to_string_lossy());
-    my_delete(&state, &root_with_slash, DEL_DIR | DEL_RECURSE);
+    my_delete(&state, &root_with_slash, DEL_DIR | DEL_RECURSE).expect("delete root junction");
     assert_eq!(state.exec_flags_snapshot().exec_error, 0);
     assert!(!root_junc.exists());
     assert!(target.exists(), "root junction target directory was deleted!");
@@ -1418,8 +1419,8 @@ fn wave2c_write_uninstaller_zeroes_authenticode_dd4_and_updates_checksum() {
 
     let mut state = StubState::new(null_mut(), OsInfo::default());
     state.apply_loaded_container(loaded);
-    let state = state;
-    let _guard = ActiveStateGuard::install(&state);
+    let state = std::sync::Arc::new(state);
+    let _guard = ActiveStateGuard::install_arc(&state);
 
     let res = execute_function(&state, 0, Vec::new(), null_mut()).expect("write_uninst ok");
     assert!(res.is_truthy());
@@ -1703,7 +1704,7 @@ fn wave_a_host_op_abi_and_ini_delete_regressions() {
                 VmInstr::PushConst(6),
                 VmInstr::PushConst(0),
                 VmInstr::PushConst(6), // OverwriteMode::On
-                VmInstr::PushBool(1),  // allow_skip = true
+                VmInstr::PushBool(true),  // allow_skip = true
                 VmInstr::PushConst(8), // ft_low
                 VmInstr::PushConst(9), // ft_high
                 VmInstr::HostCall(HostOp::ExtractAsset, 6),
@@ -1723,13 +1724,13 @@ fn wave_a_host_op_abi_and_ini_delete_regressions() {
                 VmInstr::Pop,
                 // 3. DeleteFile compiler ABI: (path, Bool(reboot_ok))
                 VmInstr::PushConst(4),
-                VmInstr::PushBool(0),
+                VmInstr::PushBool(false),
                 VmInstr::HostCall(HostOp::DeleteFile, 2),
                 VmInstr::Pop,
                 // 4. RmDir compiler ABI: (path, Bool(recursive), Bool(reboot_ok))
                 VmInstr::PushConst(5),
-                VmInstr::PushBool(1),
-                VmInstr::PushBool(0),
+                VmInstr::PushBool(true),
+                VmInstr::PushBool(false),
                 VmInstr::HostCall(HostOp::RmDir, 3),
                 VmInstr::Pop,
                 VmInstr::PushNull,
@@ -1759,7 +1760,8 @@ fn wave_a_host_op_abi_and_ini_delete_regressions() {
         .expect("load synthetic installer");
     let mut state = StubState::new(null_mut(), OsInfo::default());
     state.apply_loaded_container(loaded);
-    let _guard = ActiveStateGuard::install(&state);
+    let state = std::sync::Arc::new(state);
+    let _guard = ActiveStateGuard::install_arc(&state);
 
     execute_function(&state, 0, Vec::new(), null_mut()).expect("wave_a_test ok");
     assert_eq!(state.exec_flags_snapshot().exec_error, 0);
@@ -1782,7 +1784,7 @@ fn wave_a_host_op_abi_and_ini_delete_regressions() {
         VmInstr::PushConst(6),
         VmInstr::PushConst(0),
         VmInstr::PushConst(7), // OverwriteMode::Off
-        VmInstr::PushBool(0),
+        VmInstr::PushBool(false),
         VmInstr::PushConst(8),
         VmInstr::PushConst(9),
         VmInstr::HostCall(HostOp::ExtractAsset, 6),
@@ -1803,7 +1805,8 @@ fn wave_a_host_op_abi_and_ini_delete_regressions() {
             .expect("load synthetic installer 2");
     let mut state2 = StubState::new(null_mut(), OsInfo::default());
     state2.apply_loaded_container(loaded2);
-    let _guard2 = ActiveStateGuard::install(&state2);
+    let state2 = std::sync::Arc::new(state2);
+    let _guard2 = ActiveStateGuard::install_arc(&state2);
     let res2 = execute_function(&state2, 0, Vec::new(), null_mut()).expect("overwrite off ok");
     assert!(!res2.is_truthy(), "OverwriteMode::Off must return false (skipped)");
     assert_eq!(std::fs::read(&extract_dest).expect("read sentinel"), b"keep me");
@@ -2129,7 +2132,7 @@ fn wave2_fix4_vm_intrinsics_jump_dynamic_and_low_fixes() {
                     VmInstr::JumpDynamic,
                     VmInstr::Return,
                     // Catch PC 4 in caller (MUST NOT run if Function(1) throws!)
-                    VmInstr::PushBool(1),
+                    VmInstr::PushBool(true),
                     VmInstr::StoreGlobal(INST_0),
                     VmInstr::PushNull,
                     VmInstr::Return,
@@ -2146,7 +2149,8 @@ fn wave2_fix4_vm_intrinsics_jump_dynamic_and_low_fixes() {
     };
     let mut state = StubState::new(null_mut(), OsInfo::default());
     state.apply_manifest(manifest, None);
-    let _guard = ActiveStateGuard::install(&state);
+    let state = std::sync::Arc::new(state);
+    let _guard = ActiveStateGuard::install_arc(&state);
     let err = execute_function(&state, 0, Vec::new(), null_mut());
     assert!(err.is_err(), "throw in callee after JumpDynamic must not hit caller catch");
     assert_ne!(
@@ -2181,7 +2185,8 @@ fn wave2_fix4_vm_intrinsics_jump_dynamic_and_low_fixes() {
     };
     let mut rm_state = StubState::new(null_mut(), OsInfo::default());
     rm_state.apply_manifest(rm_manifest, None);
-    let _rm_guard = ActiveStateGuard::install(&rm_state);
+    let rm_state = std::sync::Arc::new(rm_state);
+    let _rm_guard = ActiveStateGuard::install_arc(&rm_state);
     let rm_res = execute_function(&rm_state, 0, Vec::new(), null_mut()).expect("rm call");
     assert_eq!(rm_res.to_i64(), 120);
 
@@ -2401,7 +2406,8 @@ fn wave2_fix4_env_set_path_reg_write_abi_reg_read_dword_ini_and_solid_cap() {
         .expect("load container");
     let mut state = StubState::new(null_mut(), OsInfo::default());
     state.apply_loaded_container(loaded);
-    let _guard = ActiveStateGuard::install(&state);
+    let state = std::sync::Arc::new(state);
+    let _guard = ActiveStateGuard::install_arc(&state);
 
     let ini_val = execute_function(&state, 0, Vec::new(), null_mut()).expect("env_and_reg_test");
     assert_eq!(ini_val.to_string_val(), "__RSIS_INI_MISSING__");
@@ -2542,7 +2548,8 @@ fn wave2_fix4_env_set_path_reg_write_abi_reg_read_dword_ini_and_solid_cap() {
     ];
     let mut f_state = StubState::new(null_mut(), OsInfo::default());
     f_state.apply_manifest(f_manifest, None);
-    let _f_guard = ActiveStateGuard::install(&f_state);
+    let f_state = std::sync::Arc::new(f_state);
+    let _f_guard = ActiveStateGuard::install_arc(&f_state);
     let s = execute_function(&f_state, 0, Vec::new(), null_mut()).expect("read utf8");
     assert_eq!(
         s.to_string_val(),
@@ -2560,7 +2567,6 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
     use crate::startmenu::{
         dispatch_startmenu, format_startmenu_autoadd, validate_startmenu_folder,
     };
-    use crate::state::RuntimeCtlColors;
     use crate::ui::{
         resolve_target_control_hwnd, sum_selected_size_kb, ui_canvas_op, ui_control_state_op,
         ui_run_async_op, ui_send_message_op, ui_set_theme_op, val_to_f32,
@@ -2777,18 +2783,12 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
     );
     assert!(nsd_state.nsdialogs.lock().controls.get(0).is_none());
 
-    // 8. High #2: GWLP_USERDATA membership check & resolve_target_control_hwnd validation.
+    // 8. High #2 / STUB-001 / ARCH-STUB-01: Lock-protected HWND-keyed RuntimeCtlColors table
+    //    (never GWLP_USERDATA, zero unlocked raw pointers) & resolve_target_control_hwnd validation.
     let sec_state = StubState::new(null_mut(), OsInfo::default());
-    let fake_ctl = RuntimeCtlColors::from_spec(CtlColorsSpec {
-        text: 0,
-        background: 0,
-        brush_style: 0,
-        bk_mode: 2,
-        flags: 0,
-    });
-    assert!(!sec_state.is_valid_ctl_color_ptr(&fake_ctl));
     let fake_hwnd = 0x12340usize as HWND;
-    let p1 = sec_state.set_hwnd_ctl_color(
+    assert!(!sec_state.has_hwnd_ctl_color(fake_hwnd));
+    sec_state.set_hwnd_ctl_color(
         fake_hwnd,
         CtlColorsSpec {
             text: 1,
@@ -2798,8 +2798,12 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
             flags: 1,
         },
     );
-    assert!(sec_state.is_valid_ctl_color_ptr(p1));
-    let p2 = sec_state.set_hwnd_ctl_color(
+    assert!(sec_state.has_hwnd_ctl_color(fake_hwnd));
+    assert_eq!(
+        sec_state.with_hwnd_ctl_color(fake_hwnd, |c| (c.text, c.bkc)),
+        Some((1, 2))
+    );
+    sec_state.set_hwnd_ctl_color(
         fake_hwnd,
         CtlColorsSpec {
             text: 3,
@@ -2809,9 +2813,13 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
             flags: 1,
         },
     );
-    assert_eq!(p1, p2, "set_hwnd_ctl_color must update per-HWND record in-place");
+    assert_eq!(
+        sec_state.with_hwnd_ctl_color(fake_hwnd, |c| (c.text, c.bkc)),
+        Some((3, 4)),
+        "set_hwnd_ctl_color must update per-HWND record in-place"
+    );
     sec_state.free_hwnd_ctl_color(fake_hwnd);
-    assert!(!sec_state.is_valid_ctl_color_ptr(p1));
+    assert!(!sec_state.has_hwnd_ctl_color(fake_hwnd));
     assert!(resolve_target_control_hwnd(&sec_state, &Value::Int(0xDEAD_BEEF)).is_null());
 
     // 9. Medium #6: ui_canvas_op drawImage rejects oversized u64 asset ID instead of truncating.
@@ -2858,7 +2866,8 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
     };
     let mut async_state = StubState::new(null_mut(), OsInfo::default());
     async_state.apply_manifest(async_manifest, None);
-    let _ag = ActiveStateGuard::install(&async_state);
+    let async_state = std::sync::Arc::new(async_state);
+    let _ag = ActiveStateGuard::install_arc(&async_state);
     // Note: in unit tests ActiveStateGuard is thread-local, so we test off-thread rejection
     // directly using a worker thread with shared reference AND verify worker wait/cancel.
     let launched = ui_run_async_op(&async_state, &[Value::Int(0)]);
@@ -2940,4 +2949,621 @@ fn wave3_fix8_regression_tests_components_startmenu_langdlg_nsdialogs_ui_d2d() {
         "4097th command must be rejected by MAX_CANVAS_COMMANDS"
     );
     crate::d2d::shutdown_d2d();
+}
+
+#[test]
+fn audit_regressions_stub_001_through_033_and_comp_abi() {
+    use rsis_core::common::RegView;
+    use rsis_core::vm::{InstTypePropAction, SectionPropAction, WinVerField};
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, OPEN_EXISTING};
+
+    use crate::d2d::sin_cos_deg;
+    use crate::langdlg::build_lang_modal_template;
+    use crate::nsdialogs::is_allowed_nsd_control_class;
+    use crate::tchar::skip_root_index;
+    use crate::upgrade::scan_declared_vm_scopes;
+    use crate::vm::{is_safe_send_message_for_class, validate_spi_buffer};
+    use crate::win32_util::{create_directories_recursive, my_open_file_no_reparse};
+
+    // STUB-002: Per-control-class SendMessage allowlist & nsDialogs control class allowlist.
+    assert!(is_safe_send_message_for_class(
+        0x0402,
+        Some("msctls_progress32"),
+        false,
+        50,
+        false,
+        0,
+        true
+    ));
+    assert!(!is_safe_send_message_for_class(
+        0x0402,
+        Some("RsisUpgradeErrorView"),
+        false,
+        50,
+        false,
+        0,
+        true
+    ));
+    assert!(!is_safe_send_message_for_class(
+        0x0400,
+        Some("msctls_progress32"),
+        false,
+        0,
+        false,
+        0,
+        true
+    ));
+    assert!(is_safe_send_message_for_class(
+        0x0400,
+        Some("#32770"),
+        false,
+        0,
+        false,
+        0,
+        true
+    ));
+    assert!(is_allowed_nsd_control_class("STATIC"));
+    assert!(is_allowed_nsd_control_class("Button"));
+    assert!(is_allowed_nsd_control_class("SysLink"));
+    assert!(!is_allowed_nsd_control_class("RsisUpgradeErrorView"));
+    assert!(!is_allowed_nsd_control_class("RsisD2DCanvas"));
+    assert!(!is_allowed_nsd_control_class("#32770"));
+
+    // STUB-003: create_directories_recursive rejects unrooted and traversal paths (returns true=err).
+    assert!(create_directories_recursive("relative\\path", false));
+    assert!(create_directories_recursive("C:\\foo\\..\\bar", false));
+    assert!(create_directories_recursive("", false));
+
+    // STUB-004: my_open_file_no_reparse rejects hardlinked files (nNumberOfLinks > 1) on write open.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let orig = tmp.path().join("orig.txt");
+    let link = tmp.path().join("hardlink.txt");
+    std::fs::write(&orig, b"protected").unwrap();
+    std::fs::hard_link(&orig, &link).unwrap();
+    let h_hl = my_open_file_no_reparse(
+        &link.to_string_lossy(),
+        GENERIC_WRITE,
+        OPEN_EXISTING,
+    );
+    assert_eq!(
+        h_hl, INVALID_HANDLE_VALUE,
+        "STUB-004: write open on hardlinked file must be rejected"
+    );
+    let solo = tmp.path().join("solo.txt");
+    let h_ok = my_open_file_no_reparse(&solo.to_string_lossy(), GENERIC_WRITE, CREATE_ALWAYS);
+    assert_ne!(h_ok, INVALID_HANDLE_VALUE);
+    unsafe {
+        CloseHandle(h_ok);
+    }
+
+    // STUB-006: skip_root_index covers \\?\UNC\server\share\, \\?\X:\, \\server\share\.
+    assert_eq!(skip_root_index(r"\\?\C:\foo\bar"), Some(7));
+    assert_eq!(skip_root_index(r"\\?\UNC\srv\shr\dir"), Some(16));
+    assert_eq!(skip_root_index(r"\\srv\shr\dir"), Some(10));
+    assert_eq!(skip_root_index(r"C:\foo"), Some(3));
+
+    // STUB-010: validate_spi_buffer enforces architecture-accurate HIGHCONTRASTW, NONCLIENTMETRICSW, ICONMETRICSW sizes.
+    let expected_hc = 8 + std::mem::size_of::<usize>();
+    assert!(validate_spi_buffer(0x0042, expected_hc as u32, expected_hc));
+    if std::mem::size_of::<usize>() == 8 {
+        assert!(!validate_spi_buffer(0x0042, 12, 12));
+    }
+    assert!(!validate_spi_buffer(0x0029, 4, 4));
+    assert!(validate_spi_buffer(0x0029, 504, 504));
+    assert!(!validate_spi_buffer(0x002D, 4, 4));
+    assert!(validate_spi_buffer(0x002D, 108, 108));
+
+    // STUB-019: build_lang_modal_template sets DS_SETFONT (0x40).
+    let modal_tpl = build_lang_modal_template();
+    assert_ne!(
+        modal_tpl[0] & 0x0000_0040,
+        0,
+        "STUB-019: LangDLL modal template must include DS_SETFONT"
+    );
+    // AF stack-mode sentinel preserved through parse_langdlg_args & dispatch_langdlg (STUB-019):
+    let af_args = vec![
+        String::from("Title"),
+        String::from("Text"),
+        String::from("AF"),
+        String::from("English"),
+        String::from("1033"),
+        String::from("A"),
+        String::from("10"),
+        String::from("Segoe UI"),
+    ];
+    let parsed_af = parse_langdlg_args(&af_args);
+    assert_eq!(parsed_af.choices.len(), 1);
+    assert_eq!(parsed_af.font_size, Some(10));
+    assert_eq!(parsed_af.font_name.as_deref(), Some("Segoe UI"));
+    // Also exercise dispatch_langdlg popping AF arguments from nsis_stack in silent mode:
+    let af_state = StubState::new(null_mut(), OsInfo::default());
+    af_state.with_exec_flags(|ef| ef.silent = 1);
+    for tok in af_args.iter().rev() {
+        af_state.nsis_push(tok.clone());
+    }
+    let picked = dispatch_langdlg(&af_state, &[]);
+    assert_eq!(
+        picked.to_string_val(),
+        "1033",
+        "STUB-019: dispatch_langdlg AF stack mode must pick 1033 and not eat font_size as lang choice"
+    );
+
+    // STUB-024: validate_filename_str preserves drive root `C:\` and normalizes `/` to `\`.
+    assert_eq!(validate_filename_str(r"C:\"), r"C:\");
+    assert_eq!(validate_filename_str("C:/Program Files/MyApp/"), r"C:\Program Files\MyApp");
+
+    // STUB-025: Quoted switches "/S" and "/NCRC" parsed cleanly, and %Ix is 64-bit on x64.
+    let parsed_cmd = parse_command_line("setup.exe \"/S\" \"/NCRC\" /D=C:\\MyApp");
+    assert!(parsed_cmd.silent, "STUB-025: quoted \"/S\" must set silent");
+    assert_ne!(
+        parsed_cmd.cl_flags & FLAG_NO_INTEGRITY,
+        0,
+        "STUB-025: quoted \"/NCRC\" must set FLAG_NO_INTEGRITY"
+    );
+    assert_eq!(parsed_cmd.install_dir.as_deref(), Some(r"C:\MyApp"));
+    if cfg!(target_pointer_width = "64") {
+        let formatted = format_int_64("%Ix", 0x1_2345_6789, true);
+        assert_eq!(formatted.to_ascii_lowercase(), "123456789");
+    }
+
+    // STUB-033: sin_cos_deg handles huge angles without NaN/Inf.
+    let (s_big, c_big) = sin_cos_deg(1.0e20);
+    assert!(s_big.is_finite() && c_big.is_finite());
+
+    // STUB-029: scan_declared_vm_scopes resolves dynamic StrConcat registry prefix and env var.
+    let mut scope_state = StubState::new(null_mut(), OsInfo::default());
+    let mut scope_man = RsisManifest::default();
+    scope_man.num_globals = 4;
+    scope_man.vm = VmModule {
+        const_pool: vec![
+            ConstValue::Int(RegRoot::Hkcu.to_u8() as i64),
+            ConstValue::Str("Software\\".into()),
+            ConstValue::Str("AcmeCorp\\MyDynamicApp".into()),
+            ConstValue::Str("InstallDir".into()),
+            ConstValue::Int(RegValueKind::Sz.to_u8() as i64),
+            ConstValue::Str("C:\\App".into()),
+            ConstValue::Int(0),
+            ConstValue::Str("ACME_".into()),
+            ConstValue::Str("HOME".into()),
+            ConstValue::Int(0),
+        ],
+        code_targets: vec![],
+        functions: vec![VmFunction {
+            name: "install".into(),
+            param_count: 0,
+            local_count: 0,
+            flags: 0,
+            code: vec![
+                // RegWrite(HKCU, StrConcat("Software\\", "AcmeCorp\\MyDynamicApp"), "InstallDir", Sz, "C:\\App")
+                VmInstr::PushConst(0),
+                VmInstr::PushConst(1),
+                VmInstr::PushConst(2),
+                VmInstr::StrConcat(2),
+                VmInstr::PushConst(3),
+                VmInstr::PushConst(4),
+                VmInstr::PushConst(5),
+                VmInstr::HostCall(HostOp::RegWrite, 5),
+                VmInstr::Pop,
+                // EnvSetPath(0, StrConcat("ACME_", "HOME"), "C:\\App", 0)
+                VmInstr::PushConst(6),
+                VmInstr::PushConst(7),
+                VmInstr::PushConst(8),
+                VmInstr::StrConcat(2),
+                VmInstr::PushConst(5),
+                VmInstr::PushConst(9),
+                VmInstr::HostCall(HostOp::EnvSetPath, 4),
+                VmInstr::Pop,
+                VmInstr::Return,
+            ],
+        }],
+    };
+    scope_state.apply_manifest(scope_man, None);
+    let scopes = scan_declared_vm_scopes(&scope_state);
+    assert!(
+        scopes
+            .reg_prefixes
+            .iter()
+            .any(|(r, sk)| *r == RegRoot::Hkcu && sk.eq_ignore_ascii_case("Software\\AcmeCorp\\MyDynamicApp")),
+        "STUB-029: dynamic StrConcat reg prefix must be discovered: {:?}",
+        scopes.reg_prefixes
+    );
+    assert!(
+        scopes.env_names.iter().any(|n| n.eq_ignore_ascii_case("ACME_HOME")),
+        "STUB-029: dynamic StrConcat env name must be discovered: {:?}",
+        scopes.env_names
+    );
+
+    // STUB-017 & STUB-030: host_file_read UTF-8 chunk-boundary lookahead rewind + UTF-16LE buffered read.
+    let utf8_boundary_path = tmp.path().join("utf8_512_boundary.bin");
+    // 511 ASCII 'a' + 0xE2 (lead byte of 3-byte UTF-8) at index 511 + invalid continuation 'X' at 512 + "tail"
+    let mut boundary_bytes = vec![b'a'; 511];
+    boundary_bytes.push(0xE2);
+    boundary_bytes.extend_from_slice(b"Xtail");
+    std::fs::write(&utf8_boundary_path, &boundary_bytes).unwrap();
+
+    let utf16_path = tmp.path().join("utf16_lines.txt");
+    let mut u16_bytes = vec![0xFFu8, 0xFE];
+    for cu in "LineOne\r\nLineTwo".encode_utf16() {
+        u16_bytes.extend_from_slice(&cu.to_le_bytes());
+    }
+    std::fs::write(&utf16_path, &u16_bytes).unwrap();
+
+    let copy_src = tmp.path().join("copy_src.txt");
+    let copy_dst = tmp.path().join("copy_dst.txt");
+    std::fs::write(&copy_src, b"copy4arg").unwrap();
+    let del_target = tmp.path().join("del_target.txt");
+    std::fs::write(&del_target, b"bye").unwrap();
+
+    // Run a single VM program exercising STUB-017, STUB-021, STUB-026, STUB-030, COMP-001..007, TS-006!
+    let mut vm_state = StubState::new(
+        null_mut(),
+        OsInfo {
+            wv_maj: 10,
+            wv_min: 0,
+            wv_build: 22631,
+            wv_sp: 0,
+            wv_prod: 1,
+        },
+    );
+    let mut man = RsisManifest::default();
+    man.num_globals = 24;
+    man.sections = vec![
+        ManifestSection {
+            name: StringTemplate::literal("Grp"),
+            flags: SF_SECGRP | SF_SELECTED,
+            inst_types_mask: 0b1,
+            size_kb: 0,
+            func_id: None,
+        },
+        ManifestSection {
+            name: StringTemplate::literal("Child"),
+            flags: SF_SELECTED,
+            inst_types_mask: 0b1,
+            size_kb: 10,
+            func_id: None,
+        },
+        ManifestSection {
+            name: StringTemplate::empty(),
+            flags: SF_SECGRPEND,
+            inst_types_mask: 0,
+            size_kb: 0,
+            func_id: None,
+        },
+    ];
+    man.inst_types = vec![StringTemplate::literal("Full")];
+    man.vm = VmModule {
+        const_pool: vec![
+            // 0..3: UTF-8 boundary read
+            ConstValue::Str(utf8_boundary_path.to_string_lossy().into_owned()),
+            ConstValue::Str("r".into()),
+            ConstValue::Int(512),
+            ConstValue::Int(0),
+            // 4..6: UTF-16 buffered read
+            ConstValue::Str(utf16_path.to_string_lossy().into_owned()),
+            ConstValue::Int(1), // bit 0 = utf16
+            // 6..8: TS-006 LIST_CONTAINS on Str
+            ConstValue::Str("hello world".into()),
+            ConstValue::Str("world".into()),
+            ConstValue::Str("missing".into()),
+            // 9..13: COMP-001 SetFlag 3-arg (AlterRegView = 11)
+            ConstValue::Int(ExecFlagId::AlterRegView.to_u8() as i64),
+            ConstValue::Int(0), // mode 0 = Set
+            ConstValue::Int(RegView::View64.to_u8() as i64),
+            ConstValue::Int(1), // mode 1 = RestoreLastUsed
+            // 13..15: COMP-002 SectionProp & InstTypeProp
+            ConstValue::Int(SectionPropAction::SetFlags.to_u8() as i64),
+            ConstValue::Int(0),
+            ConstValue::Int(SF_SECGRP as i64), // deselect group -> must clear Child!
+            ConstValue::Int(SectionPropAction::GetFlags.to_u8() as i64),
+            ConstValue::Int(1),
+            ConstValue::Int(InstTypePropAction::GetText.to_u8() as i64),
+            // 19..20: COMP-005 CopyFiles 4-arg
+            ConstValue::Str(copy_src.to_string_lossy().into_owned()),
+            ConstValue::Str(copy_dst.to_string_lossy().into_owned()),
+            // 21..22: COMP-006 GetWinVer 0..=5
+            ConstValue::Int(WinVerField::Build.to_u8() as i64),
+            ConstValue::Int(WinVerField::NtddiMajMin.to_u8() as i64),
+            // 23..25: COMP-007 CreateFont 6-arg
+            ConstValue::Str("Segoe UI".into()),
+            ConstValue::Int(14),
+            ConstValue::Int(400),
+            // 26: STUB-021 DeleteFile with prior exec_error != 0
+            ConstValue::Str(del_target.to_string_lossy().into_owned()),
+        ],
+        code_targets: vec![],
+        functions: vec![VmFunction {
+            name: "main".into(),
+            param_count: 0,
+            local_count: 2,
+            flags: FUNC_FLAG_THROW_ON_HOST_ERR,
+            code: vec![
+                // STUB-017: read 512 bytes, then read remaining bytes -> must see "Xtail" intact!
+                VmInstr::PushConst(0),
+                VmInstr::PushConst(1),
+                VmInstr::HostCall(HostOp::FileOpen, 2),
+                VmInstr::StoreLocal(0),
+                VmInstr::LoadLocal(0),
+                VmInstr::PushConst(2),
+                VmInstr::PushConst(3),
+                VmInstr::HostCall(HostOp::FileRead, 3),
+                VmInstr::Pop,
+                VmInstr::LoadLocal(0),
+                VmInstr::PushConst(2),
+                VmInstr::PushConst(3),
+                VmInstr::HostCall(HostOp::FileRead, 3),
+                VmInstr::StoreGlobal(0), // global[0] == "Xtail"
+                VmInstr::LoadLocal(0),
+                VmInstr::HostCall(HostOp::FileClose, 1),
+                VmInstr::Pop,
+
+                // STUB-030: buffered UTF-16LE read of two lines
+                VmInstr::PushConst(4),
+                VmInstr::PushConst(1),
+                VmInstr::HostCall(HostOp::FileOpen, 2),
+                VmInstr::StoreLocal(1),
+                VmInstr::LoadLocal(1),
+                VmInstr::PushConst(2),
+                VmInstr::PushConst(5),
+                VmInstr::HostCall(HostOp::FileRead, 3),
+                VmInstr::StoreGlobal(1), // global[1] == "LineOne\r\n"
+                VmInstr::LoadLocal(1),
+                VmInstr::PushConst(2),
+                VmInstr::PushConst(5),
+                VmInstr::HostCall(HostOp::FileRead, 3),
+                VmInstr::StoreGlobal(2), // global[2] == "LineTwo"
+                VmInstr::LoadLocal(1),
+                VmInstr::HostCall(HostOp::FileClose, 1),
+                VmInstr::Pop,
+
+                // TS-006: LIST_CONTAINS on Str
+                VmInstr::PushConst(6),
+                VmInstr::PushConst(7),
+                VmInstr::ListOp(LIST_CONTAINS),
+                VmInstr::StoreGlobal(3), // true
+                VmInstr::PushConst(6),
+                VmInstr::PushConst(8),
+                VmInstr::ListOp(LIST_CONTAINS),
+                VmInstr::StoreGlobal(4), // false
+
+                // COMP-001: SetFlag 3-arg Set View64 then check GetFlag, then RestoreLastUsed
+                VmInstr::PushConst(9),
+                VmInstr::PushConst(10),
+                VmInstr::PushConst(11),
+                VmInstr::HostCall(HostOp::SetFlag, 3),
+                VmInstr::Pop,
+                VmInstr::PushConst(9),
+                VmInstr::HostCall(HostOp::GetFlag, 1),
+                VmInstr::StoreGlobal(5), // View64 = 2
+                VmInstr::PushConst(9),
+                VmInstr::PushConst(12),
+                VmInstr::PushNull,
+                VmInstr::HostCall(HostOp::SetFlag, 3),
+                VmInstr::Pop,
+                VmInstr::PushConst(9),
+                VmInstr::HostCall(HostOp::GetFlag, 1),
+                VmInstr::StoreGlobal(6), // restored Default = 0
+
+                // COMP-002 & STUB-026: SectionProp SetFlags on group -> propagates to child!
+                VmInstr::PushConst(13),
+                VmInstr::PushConst(14),
+                VmInstr::PushConst(15),
+                VmInstr::HostCall(HostOp::SectionProp, 3),
+                VmInstr::Pop,
+                VmInstr::PushConst(16),
+                VmInstr::PushConst(17),
+                VmInstr::HostCall(HostOp::SectionProp, 2),
+                VmInstr::StoreGlobal(7), // Child flags: SF_SELECTED cleared!
+                VmInstr::PushConst(18),
+                VmInstr::PushConst(14),
+                VmInstr::HostCall(HostOp::InstTypeProp, 2),
+                VmInstr::StoreGlobal(8), // "Full"
+
+                // COMP-005: CopyFiles 4-arg [src, dst, silent=true, files_only=false]
+                VmInstr::PushConst(19),
+                VmInstr::PushConst(20),
+                VmInstr::PushBool(true),
+                VmInstr::PushBool(false),
+                VmInstr::HostCall(HostOp::CopyFiles, 4),
+                VmInstr::StoreGlobal(9),
+
+                // COMP-006: GetWinVer numeric 0..=5
+                VmInstr::PushConst(21),
+                VmInstr::HostCall(HostOp::GetWinVer, 1),
+                VmInstr::StoreGlobal(10), // 22631
+                VmInstr::PushConst(22),
+                VmInstr::HostCall(HostOp::GetWinVer, 1),
+                VmInstr::StoreGlobal(11), // 0x0A00_0000
+
+                // COMP-007: CreateFont 6-arg booleans
+                VmInstr::PushConst(23),
+                VmInstr::PushConst(24),
+                VmInstr::PushConst(25),
+                VmInstr::PushBool(true),
+                VmInstr::PushBool(true),
+                VmInstr::PushBool(true),
+                VmInstr::HostCall(HostOp::CreateFont, 6),
+                VmInstr::StoreGlobal(12), // non-zero HFONT
+
+                // STUB-021: DeleteFile returns true even when prior exec_error != 0
+                VmInstr::PushConst(26),
+                VmInstr::PushBool(false),
+                VmInstr::HostCall(HostOp::DeleteFile, 2),
+                VmInstr::StoreGlobal(13),
+
+                VmInstr::Return,
+            ],
+        }],
+    };
+    vm_state.apply_manifest(man, None);
+    vm_state.lock_ui().inst_types = vec!["Full".into()];
+    vm_state.add_exec_error(1); // Pre-existing error before DeleteFile (STUB-021)
+    let _res = execute_function(&vm_state, 0, vec![], null_mut()).expect("VM regression test succeeds");
+
+    assert_eq!(vm_state.get_var_str(0), "Xtail", "STUB-017: lookahead across 512B chunk must not drop bytes");
+    assert_eq!(vm_state.get_var_str(1), "LineOne\r\n", "STUB-030: UTF-16LE line 1");
+    assert_eq!(vm_state.get_var_str(2), "LineTwo", "STUB-030: UTF-16LE line 2");
+    assert_eq!(vm_state.get_var_str(3), "1", "TS-006: LIST_CONTAINS on Str match");
+    assert_eq!(vm_state.get_var_str(4), "0", "TS-006: LIST_CONTAINS on Str miss");
+    assert_eq!(vm_state.get_var_str(5), "2", "COMP-001: SetFlag 3-arg sets View64");
+    assert_eq!(vm_state.get_var_str(6), "0", "COMP-001: SetFlag 3-arg RestoreLastUsed");
+    assert_eq!(
+        strtoi64(&vm_state.get_var_str(7)) as u32 & SF_SELECTED,
+        0,
+        "COMP-002/STUB-026: deselecting group must clear child SF_SELECTED"
+    );
+    assert_eq!(vm_state.get_var_str(8), "Full", "COMP-002: InstTypeProp GetText");
+    assert_eq!(vm_state.get_var_str(9), "1", "COMP-005: 4-arg CopyFiles succeeded");
+    assert_eq!(std::fs::read(&copy_dst).unwrap(), b"copy4arg");
+    assert_eq!(vm_state.get_var_str(10), "22631", "COMP-006: GetWinVer(Build)");
+    assert_eq!(
+        strtoi64(&vm_state.get_var_str(11)),
+        0x0A00_0000,
+        "COMP-006: GetWinVer(NtddiMajMin)"
+    );
+    assert_ne!(strtoi64(&vm_state.get_var_str(12)), 0, "COMP-007: 6-arg CreateFont returned HFONT");
+    assert_eq!(vm_state.get_var_str(13), "1", "STUB-021: DeleteFile returns true despite prior exec_error");
+    assert!(!del_target.exists());
+    vm_state.cleanup();
+}
+
+#[test]
+fn arch_vm_02_strict_equality_and_container_lease_concurrency() {
+    use rsis_core::vm::{CMP_EQ, CMP_STRICT_EQ, CMP_STRICT_NE};
+
+    // 1. Strict equality (`===` / `!==`) distinguishes runtime types where loose `==` coerces.
+    let mut man = RsisManifest::default();
+    man.num_globals = 32;
+    man.vm = VmModule {
+        const_pool: vec![
+            ConstValue::Int(0),                // 0
+            ConstValue::Str(String::new()),    // 1: ""
+            ConstValue::Str("0".to_string()),  // 2: "0"
+            ConstValue::Int(42),               // 3
+            ConstValue::Str("42".to_string()), // 4
+            ConstValue::Str("abc".to_string()), // 5
+        ],
+        code_targets: Vec::new(),
+        functions: vec![VmFunction {
+            name: "strict_eq_test".to_string(),
+            param_count: 0,
+            local_count: 0,
+            flags: 0,
+            code: vec![
+                // g0: false == 0  -> true (loose)
+                VmInstr::PushBool(false),
+                VmInstr::PushConst(0),
+                VmInstr::Cmp(CMP_EQ),
+                VmInstr::StoreGlobal(0),
+                // g1: false === 0 -> false (strict)
+                VmInstr::PushBool(false),
+                VmInstr::PushConst(0),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(1),
+                // g2: "" === 0 -> false (strict)
+                VmInstr::PushConst(1),
+                VmInstr::PushConst(0),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(2),
+                // g3: null === "" -> false (strict)
+                VmInstr::PushNull,
+                VmInstr::PushConst(1),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(3),
+                // g4: "42" === 42 -> false (strict), while "42" == 42 is true
+                VmInstr::PushConst(4),
+                VmInstr::PushConst(3),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(4),
+                // g5: false !== 0 -> true
+                VmInstr::PushBool(false),
+                VmInstr::PushConst(0),
+                VmInstr::Cmp(CMP_STRICT_NE),
+                VmInstr::StoreGlobal(5),
+                // g6: true === true -> true
+                VmInstr::PushBool(true),
+                VmInstr::PushBool(true),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(6),
+                // g7: 42 === 42 -> true
+                VmInstr::PushConst(3),
+                VmInstr::PushConst(3),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(7),
+                // g8: "abc" === "abc" -> true
+                VmInstr::PushConst(5),
+                VmInstr::PushConst(5),
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(8),
+                // g9: null === null -> true
+                VmInstr::PushNull,
+                VmInstr::PushNull,
+                VmInstr::Cmp(CMP_STRICT_EQ),
+                VmInstr::StoreGlobal(9),
+                VmInstr::PushNull,
+                VmInstr::Return,
+            ],
+        }],
+    };
+    man.vm.validate().expect("strict_eq VM validates cleanly");
+
+    let mut state = StubState::new(null_mut(), OsInfo::default());
+    state.apply_manifest(man, None);
+    execute_function(&state, 0, vec![], null_mut()).expect("strict_eq_test runs");
+
+    assert_eq!(state.get_global(0), GlobalValue::Bool(true), "loose false == 0");
+    assert_eq!(state.get_global(1), GlobalValue::Bool(false), "strict false === 0");
+    assert_eq!(state.get_global(2), GlobalValue::Bool(false), "strict \"\" === 0");
+    assert_eq!(state.get_global(3), GlobalValue::Bool(false), "strict null === \"\"");
+    assert_eq!(state.get_global(4), GlobalValue::Bool(false), "strict \"42\" === 42");
+    assert_eq!(state.get_global(5), GlobalValue::Bool(true), "strict false !== 0");
+    assert_eq!(state.get_global(6), GlobalValue::Bool(true), "strict true === true");
+    assert_eq!(state.get_global(7), GlobalValue::Bool(true), "strict 42 === 42");
+    assert_eq!(state.get_global(8), GlobalValue::Bool(true), "strict \"abc\" === \"abc\"");
+    assert_eq!(state.get_global(9), GlobalValue::Bool(true), "strict null === null");
+
+    // 2. ARCH-PERF-01 / ARCH-STUB-02: Concurrent ContainerLease calls serialize instead of failing.
+    let pe_prefix = vec![0u8; 1024];
+    let payload0 = b"concurrent-asset-zero".repeat(64);
+    let payload1 = b"concurrent-asset-one".repeat(64);
+    let c_man = RsisManifest::default();
+    let exe = build_synthetic_rsispak(
+        &pe_prefix,
+        &c_man,
+        &[&payload0, &payload1],
+        CompressionMethod::None,
+        false,
+        false,
+        0,
+        &[],
+    );
+    let loaded = load_container_from_source(ImageSource::from_memory(exe), 0, null_mut(), None, true)
+        .expect("load container");
+    let mut c_state = StubState::new(null_mut(), OsInfo::default());
+    c_state.apply_loaded_container(loaded);
+    let c_state = std::sync::Arc::new(c_state);
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let st = std::sync::Arc::clone(&c_state);
+            let p0 = payload0.clone();
+            let p1 = payload1.clone();
+            handles.push(s.spawn(move || {
+                for iter in 0..8usize {
+                    let asset_id = ((t + iter) & 1) as u32;
+                    let got = st
+                        .extract_asset_bytes(asset_id, 65_536)
+                        .expect("concurrent ContainerLease must serialize, never fail");
+                    if asset_id == 0 {
+                        assert_eq!(got, p0);
+                    } else {
+                        assert_eq!(got, p1);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker joined");
+        }
+    });
 }

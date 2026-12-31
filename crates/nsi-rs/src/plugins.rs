@@ -465,13 +465,15 @@ pub fn resolve_system_call_spec(spec: &str) -> std::result::Result<SystemIntrins
 }
 
 /// Returns `true` if `target` (after `*` in `System::Call '*<target>(...)'`) refers to a managed
-/// variable/register/stack handle (`$var`, `r0..r9`, `R0..R9`, `s`) rather than a raw address.
+/// variable/register/stack handle (`$var`, `$my.buf`, `r0..r9`, `R0..R9`, `s`) rather than a raw address.
 fn is_managed_struct_handle_target(target: &str) -> bool {
     if let Some(var_name) = target.strip_prefix('$') {
         return !var_name.is_empty()
+            && !var_name.starts_with('.')
+            && !var_name.ends_with('.')
             && var_name
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
     }
     if target.eq_ignore_ascii_case("s") {
         return true;
@@ -528,6 +530,32 @@ fn contains_unquoted_char(s: &str, needle: char) -> bool {
     false
 }
 
+/// Split a `System::Call` parameter list on unquoted `,` separators.
+fn split_unquoted_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quote: Option<u8> = None;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => in_quote = Some(b),
+            b',' => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 /// Count unquoted stack-input (`s` / `S`) parameter specs inside a `System::Call` parameter list
 /// (e.g., `ts, ts`, `t s`, `i(s)`).
 fn count_system_call_stack_params(spec: &str) -> usize {
@@ -539,7 +567,7 @@ fn count_system_call_stack_params(spec: &str) -> usize {
             break;
         };
         let inner = &after_open[..close];
-        for part in inner.split(',') {
+        for part in split_unquoted_commas(inner) {
             let trimmed = part.trim();
             if trimmed.is_empty() {
                 continue;

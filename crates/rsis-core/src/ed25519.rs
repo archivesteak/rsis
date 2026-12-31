@@ -7,6 +7,7 @@
 
 use sha2::{Digest, Sha256, Sha512};
 
+use crate::common::zeroize_bytes;
 use crate::identity::{constant_time_eq_bytes, hex_decode_exact, hex_encode_32};
 
 /// Ed25519 secret seed length in bytes (`32`).
@@ -27,14 +28,6 @@ impl Drop for Ed25519SigningKey {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.seed);
     }
-}
-
-#[inline]
-fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        *b = 0;
-    }
-    std::hint::black_box(bytes);
 }
 
 impl std::fmt::Debug for Ed25519SigningKey {

@@ -13,6 +13,13 @@ import (
 type Expr struct {
 	Type   string
 	Fields map[string]any
+	err    error
+}
+
+// Err returns any deferred construction error recorded on this expression (for example,
+// passing NaN or Inf to FloatExpr).
+func (e Expr) Err() error {
+	return e.err
 }
 
 func makeExpr(typ string, fields map[string]any) Expr {
@@ -23,6 +30,9 @@ func makeExpr(typ string, fields map[string]any) Expr {
 }
 
 func (e Expr) MarshalJSON() ([]byte, error) {
+	if e.err != nil {
+		return nil, e.err
+	}
 	if e.Type == "" {
 		return nil, fmt.Errorf("rsis: Expr has empty type")
 	}
@@ -87,11 +97,13 @@ func TryFloatExpr(f float64) (Expr, error) {
 }
 
 // FloatExpr encodes a finite float64 using the RSIS float-as-string rule.
-// It panics if f is NaN or infinite. Use TryFloatExpr for error return.
+// Non-finite values (NaN, +/-Inf) do NOT panic: they return an error-carrying
+// Expr whose Err() is non-nil and whose MarshalJSON returns the error cleanly.
+// Use TryFloatExpr when you want an immediate (Expr, error) return.
 func FloatExpr(f float64) Expr {
 	e, err := TryFloatExpr(f)
 	if err != nil {
-		panic(err)
+		return Expr{err: err}
 	}
 	return e
 }
@@ -179,9 +191,11 @@ func Binary(op BinaryOp, lhs, rhs Expr) Expr {
 	return makeExpr("binary", map[string]any{"op": op, "lhs": lhs, "rhs": rhs})
 }
 
-func Eq(lhs, rhs Expr) Expr      { return Binary(BinEq, lhs, rhs) }
-func Ne(lhs, rhs Expr) Expr      { return Binary(BinNe, lhs, rhs) }
-func Lt(lhs, rhs Expr) Expr      { return Binary(BinLt, lhs, rhs) }
+func Eq(lhs, rhs Expr) Expr       { return Binary(BinEq, lhs, rhs) }
+func Ne(lhs, rhs Expr) Expr       { return Binary(BinNe, lhs, rhs) }
+func StrictEq(lhs, rhs Expr) Expr { return Binary(BinStrictEq, lhs, rhs) }
+func StrictNe(lhs, rhs Expr) Expr { return Binary(BinStrictNe, lhs, rhs) }
+func Lt(lhs, rhs Expr) Expr       { return Binary(BinLt, lhs, rhs) }
 func Le(lhs, rhs Expr) Expr      { return Binary(BinLe, lhs, rhs) }
 func Gt(lhs, rhs Expr) Expr      { return Binary(BinGt, lhs, rhs) }
 func Ge(lhs, rhs Expr) Expr      { return Binary(BinGe, lhs, rhs) }
@@ -274,8 +288,8 @@ func FullPath(path Expr, shortName ...bool) Expr {
 		short = shortName[0]
 	}
 	return makeExpr("getFullPath", map[string]any{
-		"path":       path,
-		"short_name": short,
+		"path":      path,
+		"shortName": short,
 	})
 }
 
@@ -297,19 +311,19 @@ func ExpandEnv(input Expr) Expr {
 
 func RegReadStr(root RegRoot, subkey, name Expr) Expr {
 	return makeExpr("regRead", map[string]any{
-		"root":     root,
-		"subkey":   subkey,
-		"name":     name,
-		"as_dword": false,
+		"root":    root,
+		"subkey":  subkey,
+		"name":    name,
+		"asDword": false,
 	})
 }
 
 func RegReadDword(root RegRoot, subkey, name Expr) Expr {
 	return makeExpr("regRead", map[string]any{
-		"root":     root,
-		"subkey":   subkey,
-		"name":     name,
-		"as_dword": true,
+		"root":    root,
+		"subkey":  subkey,
+		"name":    name,
+		"asDword": true,
 	})
 }
 
@@ -356,10 +370,10 @@ func UIGetText(target Expr) Expr {
 
 func UISendMessage(target, msg, wParam, lParam Expr) Expr {
 	return makeExpr("uiSendMessage", map[string]any{
-		"target":  target,
-		"msg":     msg,
-		"w_param": wParam,
-		"l_param": lParam,
+		"target": target,
+		"msg":    msg,
+		"wParam": wParam,
+		"lParam": lParam,
 	})
 }
 
@@ -387,11 +401,11 @@ func VerifySignature(path Expr, opts ...VerifySignatureOptions) Expr {
 		thumbs = []Expr{}
 	}
 	return makeExpr("verifySignature", map[string]any{
-		"path":              path,
-		"match_self":        o.MatchSelf,
-		"spki_sha256":       spki,
-		"thumbprints":       thumbs,
-		"require_timestamp": o.RequireTimestamp,
+		"path":             path,
+		"matchSelf":        o.MatchSelf,
+		"spkiSha256":       spki,
+		"thumbprints":      thumbs,
+		"requireTimestamp": o.RequireTimestamp,
 	})
 }
 

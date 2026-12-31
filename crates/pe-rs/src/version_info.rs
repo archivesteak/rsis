@@ -1,3 +1,4 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::{checked_align_up_usize, BinaryReader, BinaryWriter};
@@ -18,7 +19,8 @@ pub const SIZEOF_VS_FIXEDFILEINFO: usize = 52;
 pub const DEFAULT_VERSION_CODEPAGE: u16 = 1200;
 
 /// Win32 `VS_FIXEDFILEINFO` (52 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FixedFileInfo {
     pub signature: u32,
     pub struc_version: u32,
@@ -115,7 +117,8 @@ impl FixedFileInfo {
 }
 
 /// Language-specific `StringTable` inside `StringFileInfo`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct VersionStringTable {
     pub lang_id: u16,
     pub codepage: u16,
@@ -329,34 +332,16 @@ impl VersionInfoBuilder {
         Ok(self)
     }
 
-    /// Inserts or overwrites a key-value pair for `(lang_id, codepage)` (ignores empty keys).
+    /// Inserts or overwrites a key-value pair for `(lang_id, codepage)`, rejecting empty keys
+    /// and conflicting codepages for an existing `lang_id`.
     pub fn set_version_key(
         &mut self,
         lang_id: u16,
         codepage: u16,
         key: impl Into<String>,
         value: impl Into<String>,
-    ) -> &mut Self {
-        let key = key.into();
-        if key.is_empty() {
-            return self;
-        }
-        let value = value.into();
-        let table = self.get_or_create_table(lang_id, codepage);
-        if let Some((_, existing)) = table
-            .entries
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-        {
-            *existing = value;
-        } else {
-            let insert_pos = table
-                .entries
-                .binary_search_by(|(k, _)| k.to_ascii_lowercase().cmp(&key.to_ascii_lowercase()))
-                .unwrap_or_else(|pos| pos);
-            table.entries.insert(insert_pos, (key, value));
-        }
-        self
+    ) -> Result<&mut Self> {
+        self.try_set_version_key(lang_id, codepage, key, value)
     }
 
     /// Looks up a key in the string table for `lang_id`.
@@ -504,31 +489,27 @@ impl VersionInfoBuilder {
         Ok(out)
     }
 
-    /// Builds `(lang_id, resource_bytes)` pairs for every configured language table.
-    ///
-    /// Prefer [`VersionInfoBuilder::try_build_all`] when string values may exceed 64 KiB.
-    pub fn build_all(&self) -> Vec<(u16, Vec<u8>)> {
+    /// Builds `(lang_id, resource_bytes)` pairs for every configured language table, returning an
+    /// error if any language table exceeds the 16-bit Win32 version block length limit (`65_535` bytes).
+    pub fn build_all(&self) -> Result<Vec<(u16, Vec<u8>)>> {
         self.try_build_all()
-            .expect("version info table serialization fits in u16")
     }
 
-    /// Fallible variant of [`VersionInfoBuilder::apply_to_pe`].
+    /// Writes all built `RT_VERSION` (ID `1`) resources into `editor`.
+    /// Returns the number of language version resources written.
     pub fn try_apply_to_pe(&self, editor: &mut ResourceEditor) -> Result<usize> {
         let resources = self.try_build_all()?;
         let count = resources.len();
         for (lang_id, bytes) in resources {
-            editor.update_resource(RT_VERSION, VS_VERSION_INFO_ID, lang_id, bytes);
+            editor.update_resource(RT_VERSION, VS_VERSION_INFO_ID, lang_id, bytes)?;
         }
         Ok(count)
     }
 
     /// Writes all built `RT_VERSION` (ID `1`) resources into `editor`.
     /// Returns the number of language version resources written.
-    ///
-    /// Prefer [`VersionInfoBuilder::try_apply_to_pe`] when string values may exceed 64 KiB.
-    pub fn apply_to_pe(&self, editor: &mut ResourceEditor) -> usize {
+    pub fn apply_to_pe(&self, editor: &mut ResourceEditor) -> Result<usize> {
         self.try_apply_to_pe(editor)
-            .expect("version info table serialization fits in u16")
     }
 }
 
@@ -557,7 +538,8 @@ fn write_version_header(
 }
 
 /// Parsed representation of a Win32 `VS_VERSIONINFO` resource for inspection and verification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ParsedVersionInfo {
     pub fixed_info: Option<FixedFileInfo>,
     pub string_tables: Vec<VersionStringTable>,

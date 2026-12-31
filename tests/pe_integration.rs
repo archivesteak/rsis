@@ -5,8 +5,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use rsis::pe::binary::{
-    align_up_u32, read_u16_at, read_u32_at, write_u16_at, write_u32_at, BinaryWriter,
+    checked_align_up_u32, read_u16_at, read_u32_at, write_u16_at, write_u32_at, BinaryWriter,
 };
+
+#[inline]
+fn align_up_u32(value: u32, align: u32) -> u32 {
+    checked_align_up_u32(value, align).expect("align_up_u32 overflow in test")
+}
 use rsis::pe::{
     apply_font_to_dialogs, calculate_pe_checksum_auto, copy_ui_dialogs, generate_unicons_offsets,
     BitmapEditor, BrandingPosition, DialogItemTemplate, DialogStringOrId, DialogTemplate, DpiAware,
@@ -156,7 +161,7 @@ fn parse_compiled_rust_stubs_and_all_dialog_resources() {
             let parsed = DialogTemplate::parse(raw)
                 .unwrap_or_else(|e| panic!("parse dialog {dlg_id}: {e}"));
             assert!(parsed.width() > 0 && parsed.height() > 0);
-            let reserialized = parsed.to_bytes();
+            let reserialized = parsed.to_bytes().expect("serialize dialog");
             let reparsed = DialogTemplate::parse(&reserialized).expect("reparse dialog");
             assert_eq!(parsed, reparsed, "dialog {dlg_id} round-trip mismatch");
         }
@@ -171,7 +176,8 @@ fn parse_compiled_rust_stubs_and_all_dialog_resources() {
                 .get_resource(RT_DIALOG, dlg_id, ANY_LANG_ID)
                 .unwrap_or_else(|| panic!("missing dialog {dlg_id} in modern.exe"));
             let parsed = DialogTemplate::parse(raw).expect("parse modern.exe dialog");
-            let reparsed = DialogTemplate::parse(&parsed.to_bytes()).expect("reparse");
+            let reparsed =
+                DialogTemplate::parse(&parsed.to_bytes().expect("serialize")).expect("reparse");
             assert_eq!(parsed, reparsed);
         }
     }
@@ -260,7 +266,7 @@ fn full_stub_transformation_manifest_version_icon_bitmap_font_and_unicon_patch()
         .disable_window_filtering(true)
         .add_all_supported_os();
     let expected_manifest = manifest.generate();
-    assert!(manifest.apply_to_pe_default_lang(&mut editor));
+    assert!(manifest.apply_to_pe_default_lang(&mut editor).unwrap());
 
     // 4. Replace RT_VERSION (ID 1)
     let mut ver = VersionInfoBuilder::new();
@@ -276,7 +282,7 @@ fn full_stub_transformation_manifest_version_icon_bitmap_font_and_unicon_patch()
         .unwrap();
     ver.add_version_key_default("LegalCopyright", "Copyright (C) 2026 RSIS")
         .unwrap();
-    assert_eq!(ver.apply_to_pe(&mut editor), 1);
+    assert_eq!(ver.apply_to_pe(&mut editor).unwrap(), 1);
 
     // 5. Replace RT_GROUP_ICON (103) + RT_ICON reserving slots for uninst.ico
     let inst_group = IconEditor::parse_ico(&inst_ico).expect("parse rsis.ico");
@@ -292,12 +298,14 @@ fn full_stub_transformation_manifest_version_icon_bitmap_font_and_unicon_patch()
     assert!(bmp_info.bpp <= 8);
 
     // 7. Add UTF-16LE named string resource
-    editor.update_resource(
-        "RSIS_CUSTOM",
-        "HELLO_WORLD",
-        DEFAULT_LANG_ID,
-        b"payload-123".to_vec(),
-    );
+    editor
+        .update_resource(
+            "RSIS_CUSTOM",
+            "HELLO_WORLD",
+            DEFAULT_LANG_ID,
+            b"payload-123".to_vec(),
+        )
+        .unwrap();
 
     // 8. Save to disk, reload, and verify every PE invariant
     let modified_bytes = editor.save().expect("save modified PE");
@@ -443,7 +451,7 @@ fn dialog_template_ex_rtl_branding_and_dlu_conversion() {
         ],
     };
 
-    let bytes = orig.to_bytes();
+    let bytes = orig.to_bytes().expect("serialize DLGTEMPLATEEX");
     let parsed = DialogTemplate::parse(&bytes).expect("parse DLGTEMPLATEEX");
     assert_eq!(parsed, orig);
 
@@ -566,7 +574,7 @@ fn version_info_multi_language_and_duplicate_key_error() {
     let dup = vi.add_version_key(1033, 1200, "filedescription", "Other");
     assert!(matches!(dup, Err(PeError::DuplicateVersionKey { .. })));
 
-    let built = vi.build_all();
+    let built = vi.build_all().unwrap();
     assert_eq!(built.len(), 2);
     assert_eq!(built[0].0, 1031);
     assert_eq!(built[1].0, 1033);
@@ -594,8 +602,8 @@ fn resource_editor_delete_prunes_empty_dirs_and_preserves_trailing_overlay() {
     stub_with_overlay.extend_from_slice(overlay);
 
     let mut editor = ResourceEditor::from_pe_bytes(&stub_with_overlay).expect("open stub+overlay");
-    editor.update_resource(RT_RCDATA, 999, 1033, vec![1, 2, 3, 4]);
-    editor.update_resource(RT_RCDATA, 999, 1031, vec![5, 6, 7, 8]);
+    editor.update_resource(RT_RCDATA, 999, 1033, vec![1, 2, 3, 4]).unwrap();
+    editor.update_resource(RT_RCDATA, 999, 1031, vec![5, 6, 7, 8]).unwrap();
     assert!(editor.delete_resource(RT_RCDATA, 999, ALL_LANG_ID));
     assert!(editor.get_resource(RT_RCDATA, 999, ANY_LANG_ID).is_none());
     assert!(editor.root().get(&ResourceId::Id(RT_RCDATA)).is_none());
@@ -645,7 +653,7 @@ fn icon_mismatched_counts_png_extra_icon_and_langid_zero() {
     };
     assert!(uninst_4.icons[0].is_png());
 
-    let uninst_ico_bytes = uninst_4.to_ico_bytes();
+    let uninst_ico_bytes = uninst_4.to_ico_bytes().unwrap();
     assert_eq!(IconGroup::from_ico_bytes(&uninst_ico_bytes).unwrap(), uninst_4);
 
     // Case A: 2 installer images vs 4 uninstaller images + extra icon
@@ -732,7 +740,8 @@ fn bitmap_validation_and_all_compiled_rust_stubs_save_and_reload() {
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
         let mut re = ResourceEditor::from_pe_bytes(&bytes)
             .unwrap_or_else(|e| panic!("parse stub {name}: {e}"));
-        re.update_resource("TEST_TYPE", "UTF16_NAME_Ü", DEFAULT_LANG_ID, vec![9, 8, 7]);
+        re.update_resource("TEST_TYPE", "UTF16_NAME_Ü", DEFAULT_LANG_ID, vec![9, 8, 7])
+            .unwrap();
         let saved = re.save_and_reload().expect("save_and_reload stub");
         assert_pe_invariants(&saved);
         let off = re
@@ -914,7 +923,9 @@ fn multi_trailing_section_shift_no_double_shift_and_debug_symtab() {
     img[dbg_off + 24..dbg_off + 28].copy_from_slice(&0xA40u32.to_le_bytes());
 
     let mut editor = ResourceEditor::from_pe_bytes(&img).expect("open synthetic PE");
-    editor.update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![0xCDu8; 0x1500]);
+    editor
+        .update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![0xCDu8; 0x1500])
+        .unwrap();
     let saved = editor.save().expect("save resized .rsrc");
     assert_pe_invariants(&saved);
 
@@ -980,7 +991,7 @@ fn pe_hardening_constants_timestamp_relocs_safe_seh_and_dag_budget() {
 
     pe.update_checksum().unwrap();
     assert!(pe.verify_checksum());
-    pe.set_time_date_stamp(0x1122_3344);
+    pe.set_time_date_stamp(0x1122_3344).unwrap();
     assert_eq!(pe.headers().file_header.time_date_stamp, 0x1122_3344);
     assert!(pe.verify_checksum());
 
@@ -1220,25 +1231,37 @@ fn repro_pe_rs_security_and_correctness_bugs() {
 
     // 7. ResourceEditor::save() clears DataDirectory[4] (Authenticode) and strips EOF cert blob.
     let mut signed_pe = build_synthetic_pe32_plus(
-        &[SyntheticSection {
-            name: b".rsrc\0\0\0",
-            virtual_size: 0x10,
-            virtual_address: 0x1000,
-            raw_size: 0x200,
-            raw_ptr: 0x400,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
-        }],
         &[
-            (IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x1000, 0x10),
-            (rsis::pe::IMAGE_DIRECTORY_ENTRY_SECURITY, 0x600, 0x40),
+            SyntheticSection {
+                name: b".text\0\0\0",
+                virtual_size: 0x10,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+                characteristics: IMAGE_SCN_CNT_CODE
+                    | rsis::pe::IMAGE_SCN_MEM_EXECUTE
+                    | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".rsrc\0\0\0",
+                virtual_size: 0x10,
+                virtual_address: 0x2000,
+                raw_size: 0x200,
+                raw_ptr: 0x600,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+        ],
+        &[
+            (IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x2000, 0x10),
+            (rsis::pe::IMAGE_DIRECTORY_ENTRY_SECURITY, 0x800, 0x40),
         ],
         0,
-        0x640,
+        0x840,
     );
-    // Minimal empty root dir in .rsrc at 0x400
-    signed_pe[0x600..0x640].fill(0xAA);
+    // Minimal empty root dir in .rsrc at 0x600; trailing cert blob at 0x800..0x840
+    signed_pe[0x800..0x840].fill(0xAA);
     let mut re = ResourceEditor::from_pe_bytes(&signed_pe).unwrap();
-    re.update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![1, 2, 3, 4]);
+    re.update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![1, 2, 3, 4]).unwrap();
     let resaved = re.save().unwrap();
     assert_pe_invariants(&resaved);
     let resaved_pe = PeFile::parse(&resaved).unwrap();
@@ -1449,4 +1472,133 @@ fn repro_pe_rs_security_and_correctness_bugs() {
 
     // 17. checked_align_up_u32 returns None on overflow instead of unaligned MAX.
     assert_eq!(rsis::pe::binary::checked_align_up_u32(u32::MAX, 0x1000), None);
+}
+
+#[test]
+fn audit_regressions_pe_001_002_003_comp_010_012() {
+    use rsis::pe::{
+        build_mui2_dialogs, build_mui2_dialogs_with_options, normalize_debug_directory_timestamps,
+        Mui2HeaderMode, StreamingPeChecksum, IDD_DIR, IDD_INSTFILES, IDD_LICENSE, IDD_SELCOM,
+        IDD_UNINST, IMAGE_SCN_MEM_EXECUTE,
+    };
+
+    // PE-001: ResourceEditor::save() MUST reject overwriting a merged/shared .rsrc section
+    // (where AddressOfEntryPoint or another non-resource data directory resides inside .rsrc).
+    let merged_pe = build_synthetic_pe32_plus(
+        &[SyntheticSection {
+            name: b".rsrc\0\0\0",
+            virtual_size: 0x100,
+            virtual_address: 0x1000, // collides with AddressOfEntryPoint = 0x1000
+            raw_size: 0x200,
+            raw_ptr: 0x400,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        }],
+        &[(IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x1000, 0x10)],
+        0,
+        0x600,
+    );
+    let mut merged_re = ResourceEditor::from_pe_bytes(&merged_pe).unwrap();
+    merged_re.update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![1, 2, 3]).unwrap();
+    assert!(
+        matches!(merged_re.save(), Err(PeError::InvalidResourceSection(_))),
+        "PE-001: save() must refuse in-place overwrite of merged .rsrc containing entrypoint"
+    );
+
+    // PE-002: Truncated .rsrc section (raw_ptr + raw_size > file.len()) must fail cleanly,
+    // not produce a wrong raw_delta or panic.
+    let mut trunc_pe = build_synthetic_pe32_plus(
+        &[
+            SyntheticSection {
+                name: b".text\0\0\0",
+                virtual_size: 0x10,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            },
+            SyntheticSection {
+                name: b".rsrc\0\0\0",
+                virtual_size: 0x10,
+                virtual_address: 0x2000,
+                raw_size: 0x400, // claims 0x400 bytes at 0x600..0xA00
+                raw_ptr: 0x600,
+                characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            },
+        ],
+        &[(IMAGE_DIRECTORY_ENTRY_RESOURCE, 0x2000, 0x10)],
+        0,
+        0x700, // truncated inside .rsrc
+    );
+    let mut trunc_re = ResourceEditor::from_pe_bytes(&trunc_pe).unwrap();
+    trunc_re.update_resource(RT_RCDATA, 1, DEFAULT_LANG_ID, vec![9, 8, 7]).unwrap();
+    assert!(
+        trunc_re.save().is_err(),
+        "PE-002: truncated .rsrc section must fail cleanly"
+    );
+    trunc_pe.clear();
+
+    // PE-003: MUI2 standard inner pages scale with custom windowSize AND remain bit-identical at default (331x222).
+    let def_a = build_mui2_dialogs(Mui2HeaderMode::Icon);
+    let def_b = build_mui2_dialogs_with_options(Mui2HeaderMode::Icon, Some((331, 222)), false);
+    assert_eq!(def_a, def_b, "PE-003: dx=0, dy=0 must be bit-identical");
+
+    let big = build_mui2_dialogs_with_options(Mui2HeaderMode::Icon, Some((411, 262)), false);
+    for id in [IDD_LICENSE, IDD_DIR, IDD_SELCOM, IDD_INSTFILES, IDD_UNINST] {
+        let std_tpl = &def_a.iter().find(|(i, _)| *i == id).unwrap().1;
+        let big_tpl = &big.iter().find(|(i, _)| *i == id).unwrap().1;
+        assert_eq!(big_tpl.width, std_tpl.width + 80, "dialog {id} width scaled");
+        assert_eq!(
+            big_tpl.height,
+            std_tpl.height + 40,
+            "dialog {id} height scaled"
+        );
+    }
+
+    // COMP-010: StreamingPeChecksum::append_aligned matches calculate_pe_checksum_auto bit-for-bit
+    // for both even and odd trailing overlay lengths.
+    let stub = fs::read(rsis_stub_x64()).expect("read stub");
+    for extra_len in [0usize, 1, 17, 128, 513, 4096] {
+        let mut full = stub.clone();
+        let extra: Vec<u8> = (0..extra_len).map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8).collect();
+        full.extend_from_slice(&extra);
+        let pe = PeFile::parse(&full).unwrap();
+        let csum_off = pe.headers().checksum_offset as u64;
+        let expected = calculate_pe_checksum_auto(&full).unwrap();
+
+        let mut head = StreamingPeChecksum::new(csum_off);
+        head.update(&stub);
+        let mut tail = StreamingPeChecksum::new(u64::MAX);
+        tail.update(&extra);
+        head.append_aligned(tail);
+        assert_eq!(
+            head.finalize(),
+            expected,
+            "COMP-010: streaming checksum mismatch for extra_len={extra_len}"
+        );
+    }
+
+    // COMP-012: normalize_debug_directory_timestamps zeros/normalizes IMAGE_DEBUG_DIRECTORY.TimeDateStamp.
+    let mut dbg_pe = build_synthetic_pe32_plus(
+        &[
+            SyntheticSection {
+                name: b".text\0\0\0",
+                virtual_size: 0x100,
+                virtual_address: 0x1000,
+                raw_size: 0x200,
+                raw_ptr: 0x400,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            },
+        ],
+        &[(IMAGE_DIRECTORY_ENTRY_DEBUG, 0x1020, 28)],
+        0,
+        0x600,
+    );
+    // Write a non-deterministic TimeDateStamp at offset +4 of the 28-byte IMAGE_DEBUG_DIRECTORY
+    dbg_pe[0x420 + 4..0x420 + 8].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    let dbg_hdrs = rsis::pe::PeHeaders::parse(&dbg_pe).unwrap();
+    normalize_debug_directory_timestamps(&mut dbg_pe, &dbg_hdrs, 1_700_000_000).unwrap();
+    assert_eq!(
+        read_u32_at(&dbg_pe, 0x420 + 4, "debug timestamp").unwrap(),
+        1_700_000_000
+    );
 }

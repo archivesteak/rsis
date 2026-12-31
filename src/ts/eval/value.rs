@@ -1,6 +1,8 @@
 //! Primitive coercions, JS equality, `parseInt`, UTF-16 string helpers, and bounded JSON
 //! conversions for compile-time values.
 
+use std::rc::Rc;
+
 use indexmap::IndexMap;
 
 use super::{EvalValue, MAX_JSON_DEPTH};
@@ -22,6 +24,13 @@ impl<'a> EvalValue<'a> {
     }
 
     pub(super) fn to_js_string(&self) -> String {
+        self.to_js_string_bounded(MAX_JSON_DEPTH)
+    }
+
+    fn to_js_string_bounded(&self, remaining_depth: usize) -> String {
+        if remaining_depth == 0 {
+            return String::new();
+        }
         match self {
             Self::Undefined => "undefined".to_string(),
             Self::Null => "null".to_string(),
@@ -45,12 +54,14 @@ impl<'a> EvalValue<'a> {
             }
             Self::String(s) => s.clone(),
             Self::Array(arr) => arr
+                .borrow()
+                .items
                 .iter()
                 .map(|v| {
                     if v.is_nullish() {
                         String::new()
                     } else {
-                        v.to_js_string()
+                        v.to_js_string_bounded(remaining_depth - 1)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -62,6 +73,13 @@ impl<'a> EvalValue<'a> {
 
     /// JS `ToNumber` coercion returning `None` when the result is `NaN` (e.g. `undefined`, `"abc"`).
     pub(super) fn to_number(&self) -> Option<f64> {
+        self.to_number_bounded(MAX_JSON_DEPTH)
+    }
+
+    fn to_number_bounded(&self, remaining_depth: usize) -> Option<f64> {
+        if remaining_depth == 0 {
+            return None;
+        }
         match self {
             Self::Number(n) => {
                 if n.is_nan() {
@@ -74,11 +92,14 @@ impl<'a> EvalValue<'a> {
             Self::Null => Some(0.0),
             Self::Undefined => None,
             Self::String(s) => parse_js_number_str(s),
-            Self::Array(arr) => match arr.len() {
-                0 => Some(0.0),
-                1 => arr[0].to_number(),
-                _ => None,
-            },
+            Self::Array(arr) => {
+                let b = arr.borrow();
+                match b.items.len() {
+                    0 => Some(0.0),
+                    1 => b.items[0].to_number_bounded(remaining_depth - 1),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -120,15 +141,17 @@ impl<'a> EvalValue<'a> {
             }
             Self::String(s) => Some(serde_json::Value::String(s.clone())),
             Self::Array(arr) => {
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
+                let b = arr.borrow();
+                let mut out = Vec::with_capacity(b.items.len());
+                for item in &b.items {
                     out.push(item.to_pure_json_bounded(remaining_depth - 1)?);
                 }
                 Some(serde_json::Value::Array(out))
             }
             Self::Object(map) => {
-                let mut out = serde_json::Map::with_capacity(map.len());
-                for (k, v) in map {
+                let b = map.borrow();
+                let mut out = serde_json::Map::with_capacity(b.entries.len());
+                for (k, v) in &b.entries {
                     if let Some(jv) = v.to_pure_json_bounded(remaining_depth - 1) {
                         out.insert(k.clone(), jv);
                     }
@@ -167,14 +190,14 @@ impl<'a> EvalValue<'a> {
                 for item in arr {
                     out.push(Self::from_json_bounded(item, remaining_depth - 1, span)?);
                 }
-                Ok(Self::Array(out))
+                Ok(Self::array(out))
             }
             serde_json::Value::Object(map) => {
                 let mut out = IndexMap::with_capacity(map.len());
                 for (k, v) in map {
                     out.insert(k, Self::from_json_bounded(v, remaining_depth - 1, span)?);
                 }
-                Ok(Self::Object(out))
+                Ok(Self::object(out))
             }
         }
     }
@@ -185,6 +208,8 @@ impl<'a> EvalValue<'a> {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -199,6 +224,8 @@ impl<'a> EvalValue<'a> {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
+            (Self::Object(a), Self::Object(b)) => Rc::ptr_eq(a, b),
             (Self::Number(n), Self::String(s)) | (Self::String(s), Self::Number(n)) => {
                 match parse_js_number_str(s) {
                     Some(parsed) => *n == parsed,

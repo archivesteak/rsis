@@ -2,6 +2,13 @@
 
 use super::error::ContainerError;
 
+/// TLV section flag bit 0: unknown sections with this flag MUST be rejected by older decoders;
+/// unknown sections without this flag are skipped cleanly in O(1).
+pub const TLV_FLAG_CRITICAL: u16 = 1 << 0;
+
+/// Exact header byte size of a TLV section (`tag: [u8; 4]`, `flags: u16`, `len: u32`).
+pub const TLV_HEADER_SIZE: usize = 10;
+
 /// Bounds-checked little-endian cursor over an immutable byte slice.
 ///
 /// Every read method checks remaining capacity and returns [`ContainerError`] rather than panicking.
@@ -168,6 +175,21 @@ impl<'a> CursorReader<'a> {
         }
         Ok(count)
     }
+
+    /// Read a length-framed TLV section `[tag: [u8; 4]][flags: u16][len: u32][payload]`.
+    pub fn read_tlv(&mut self, max_len: usize) -> Result<([u8; 4], u16, &'a [u8]), ContainerError> {
+        let tag = self.read_array::<4>()?;
+        let flags = self.read_u16()?;
+        let len = self.read_u32()? as usize;
+        if len > max_len {
+            return Err(ContainerError::LimitExceeded {
+                kind: "tlv.payload",
+                limit: max_len,
+            });
+        }
+        let payload = self.read_bytes(len)?;
+        Ok((tag, flags, payload))
+    }
 }
 
 /// Little-endian binary serializer backed by a growable `Vec<u8>`.
@@ -273,6 +295,70 @@ impl CursorWriter {
     #[inline]
     pub fn write_bool(&mut self, v: bool) {
         self.buf.push(u8::from(v));
+    }
+
+    /// Checked write of a `u32` collection length, returning `LimitExceeded` if it overflows `u32`.
+    #[inline]
+    pub fn try_write_count(
+        &mut self,
+        count: usize,
+        kind: &'static str,
+    ) -> Result<(), ContainerError> {
+        let len = u32::try_from(count).map_err(|_| ContainerError::LimitExceeded {
+            kind,
+            limit: u32::MAX as usize,
+        })?;
+        self.write_u32(len);
+        Ok(())
+    }
+
+    /// Checked write of a `u32`-length-prefixed byte slice.
+    #[inline]
+    pub fn try_write_len_bytes(&mut self, bytes: &[u8]) -> Result<(), ContainerError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| ContainerError::LimitExceeded {
+            kind: "byte slice length",
+            limit: u32::MAX as usize,
+        })?;
+        self.write_u32(len);
+        self.write_bytes(bytes);
+        Ok(())
+    }
+
+    /// Checked write of a `u32`-length-prefixed UTF-8 string.
+    #[inline]
+    pub fn try_write_str(&mut self, s: &str) -> Result<(), ContainerError> {
+        self.try_write_len_bytes(s.as_bytes())
+    }
+
+    /// Checked write of an optional UTF-8 string prefixed by a 1-byte presence flag.
+    #[inline]
+    pub fn try_write_opt_str(&mut self, opt: Option<&str>) -> Result<(), ContainerError> {
+        match opt {
+            Some(s) => {
+                self.write_bool(true);
+                self.try_write_str(s)?;
+            }
+            None => self.write_bool(false),
+        }
+        Ok(())
+    }
+
+    /// Write a length-framed TLV section `[tag: [u8; 4]][flags: u16][len: u32][payload]`.
+    pub fn try_write_tlv(
+        &mut self,
+        tag: [u8; 4],
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<(), ContainerError> {
+        let len = u32::try_from(payload.len()).map_err(|_| ContainerError::LimitExceeded {
+            kind: "tlv.payload",
+            limit: u32::MAX as usize,
+        })?;
+        self.write_bytes(&tag);
+        self.write_u16(flags);
+        self.write_u32(len);
+        self.write_bytes(payload);
+        Ok(())
     }
 
     /// Write a `u32`-length-prefixed byte slice.

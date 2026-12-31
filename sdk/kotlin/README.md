@@ -13,7 +13,9 @@ kotlinc Main.kt -cp rsis-kotlin.jar -d app.jar
 java -cp "rsis-kotlin.jar;app.jar" MainKt
 ```
 
-## 2. Raw Kotlin DSL
+## 2. Raw Kotlin DSL (Classic Native Win32 MUI2 Default)
+
+Out of the box, RSIS builds classic native Win32 MUI2 installers matching NSIS visuals:
 
 ```kotlin
 import dev.rsis.sdk.*
@@ -26,33 +28,19 @@ val installer = rsisInstaller("MyApp") {
     arch = TargetArch.X64
     installDir = "\$LOCALAPPDATA\\MyApp"
     autoUninstall = true
+    variable("CHANNEL", "stable")
+    langString("INSTALLING", 1033, "Installing MyApp...")
     compression { codec = CompressionCodec.ZSTD; level = 6 }
     pe { requestExecutionLevel = ExecutionLevel.USER; dpiAware = DpiAware.PER_MONITOR }
     upgrade { mode = UpgradeMode.REINSTALL; closeProcesses("MyApp.exe") }
     arp { registryRoot = RegRoot.HKCU; noModify = true; noRepair = true }
     ui {
         theme = UiTheme.MUI2
-        colorScheme = UiColorScheme.DARK
-        backdrop = UiBackdrop.MICA
-        cornerPreference = UiCornerPreference.ROUND
-        welcome { title = "Welcome" }
-        screen(fullWindow = true) {
-            layout = column(padding = Edges.all(12), gap = 10) {
-                canvas("hero", height = 64)
-                row(gap = 10, flex = 1) {
-                    card(flex = 1, padding = Edges.all(10), borderRadius = 10) {
-                        label("title", "Workspace", bold = true, height = 12)
-                        textInput("ws", bindVar = "WORKSPACE", placeholder = "Default")
-                    }
-                }
-            }
-            onShow {
-                ui.canvas.clear("hero", 0x000000, 0.0)
-                ui.canvas.fillGradient("hero", 0, 0, 0, 0, 0x1e3a8a, 0x6d28d9, 20, 12)
-                ui.canvas.flush("hero")
-            }
-        }
+        welcome { title = "Welcome to MyApp" }
+        page(PageKind.WELCOME)
+        page(PageKind.DIRECTORY)
         page(PageKind.INST_FILES)
+        page(PageKind.FINISH)
         finish { title = "Complete" }
     }
     section("Core") {
@@ -71,7 +59,52 @@ val installer = rsisInstaller("MyApp") {
 val report = RsisCli.build(installer, RsisBuildOptions(out = Paths.get("dist/MyApp-setup.exe")))
 ```
 
+### Opt-In Modern Theme & Direct2D Canvas
+
+For custom installer screens that opt out of classic Win32 defaults, you can explicitly enable Dark mode, Mica backdrop, rounded corners, and a Direct2D `canvas(...)`:
+
+```kotlin
+val customUiInstaller = rsisInstaller("MyApp") {
+    id = "com.example.myapp"
+    version = "1.0.0"
+    installDir = "\$LOCALAPPDATA\\MyApp"
+    autoUninstall = true
+    variable("WORKSPACE", "")
+    pe { requestExecutionLevel = ExecutionLevel.USER }
+    ui {
+        theme = UiTheme.MUI2
+        colorScheme = UiColorScheme.DARK
+        backdrop = UiBackdrop.MICA
+        cornerPreference = UiCornerPreference.ROUND
+        screen(fullWindow = true) {
+            column(padding = Edges.all(12), gap = 10) {
+                canvas("hero", height = 64)
+                row(gap = 10, flex = 1) {
+                    card(flex = 1, padding = Edges.all(10), borderRadius = 10) {
+                        label("title", "Workspace", bold = true, height = 12)
+                        textInput("ws", bindVar = "WORKSPACE", placeholder = "Default")
+                    }
+                }
+            }
+            onShow {
+                ui.canvas("hero") {
+                    clear(0x000000, 0.0)
+                    fillGradient(0, 0, 0, 0, 0x1e3a8a, 0x6d28d9, 20, 12)
+                    flush()
+                }
+            }
+        }
+        page(PageKind.INST_FILES)
+    }
+    section("Core") {
+        inlineFile("hello", "\$INSTDIR\\hello.txt")
+    }
+}
+```
+
 ## 3. Raw Kotlin / Compose Multiplatform Packaging Registry
+
+Matches Compose Multiplatform `WindowsPlatformSettings` semantics: `menu = true` creates a Start Menu shortcut and `shortcut = true` (or `desktopShortcut = true`) creates a Desktop shortcut.
 
 ```kotlin
 import dev.rsis.sdk.packaging.*
@@ -90,7 +123,7 @@ if (RsisTargetFormat.isCompatibleWith()) {
                 perUserInstall = true,
                 menu = true,
                 menuGroup = "Acme",
-                desktopShortcut = true,
+                shortcut = true,
                 customizer = {
                     variable("CHANNEL", "stable")
                 }

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping, Sequence, Union
+import os
+from typing import Any, Mapping, Sequence, Union, overload
 
 from .enums import (
     Backdrop,
+    BrandingPosition,
+    BrandingTrim,
     ColorScheme,
     ControlKind,
     CornerPreference,
@@ -28,6 +32,279 @@ def _enum_val(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
 
 
+def _drop_none(data: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if v is not None}
+
+
+def _to_subconfig_dict(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return dict(value.to_dict())
+    if isinstance(value, Mapping):
+        return {k: _enum_val(v) if isinstance(v, Enum) else v for k, v in value.items()}
+    raise TypeError(f"Expected typed config dataclass or mapping, got {type(value).__name__}")
+
+
+@dataclass(frozen=True)
+class WelcomePage:
+    """Typed MUI2 welcome page configuration (`WelcomePageSpec`)."""
+
+    title: str | None = None
+    title_3lines: bool | None = None
+    text: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "title": self.title,
+                "title3Lines": self.title_3lines,
+                "text": self.text,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class LicensePage:
+    """Typed license page configuration (`LicensePageSpec`)."""
+
+    file: str | os.PathLike[str] | None = None
+    text: str | None = None
+    checkbox: bool | None = None
+    checkbox_text: str | None = None
+    radio_buttons: bool | None = None
+    radio_accept_text: str | None = None
+    radio_decline_text: str | None = None
+    force_selection: bool | None = None
+    text_top: str | None = None
+    text_bottom: str | None = None
+    button_text: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "file": os.fspath(self.file) if self.file is not None else None,
+                "text": self.text,
+                "checkbox": self.checkbox,
+                "checkboxText": self.checkbox_text,
+                "radioButtons": self.radio_buttons,
+                "radioAcceptText": self.radio_accept_text,
+                "radioDeclineText": self.radio_decline_text,
+                "forceSelection": self.force_selection,
+                "textTop": self.text_top,
+                "textBottom": self.text_bottom,
+                "buttonText": self.button_text,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class StartMenu:
+    """Typed Start Menu page configuration (`StartMenuSpec`)."""
+
+    default_folder: str | None = None
+    registry_root: RegRoot | str | None = None
+    registry_key: str | None = None
+    registry_value: str | None = None
+    var_name: str | None = None
+    no_disable: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "defaultFolder": self.default_folder,
+                "registryRoot": _enum_val(self.registry_root)
+                if self.registry_root is not None
+                else None,
+                "registryKey": self.registry_key,
+                "registryValue": self.registry_value,
+                "varName": self.var_name,
+                "noDisable": self.no_disable,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class FinishPage:
+    """Typed MUI2 finish page configuration (`FinishPageSpec`)."""
+
+    title: str | None = None
+    title_3lines: bool | None = None
+    text: str | None = None
+    text_reboot: str | None = None
+    run: str | None = None
+    run_parameters: str | None = None
+    run_text: str | None = None
+    run_not_checked: bool | None = None
+    show_readme: str | None = None
+    show_readme_text: str | None = None
+    show_readme_not_checked: bool | None = None
+    link_text: str | None = None
+    link_location: str | None = None
+    no_reboot_support: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "title": self.title,
+                "title3Lines": self.title_3lines,
+                "text": self.text,
+                "textReboot": self.text_reboot,
+                "run": self.run,
+                "runParameters": self.run_parameters,
+                "runText": self.run_text,
+                "runNotChecked": self.run_not_checked,
+                "showReadme": self.show_readme,
+                "showReadmeText": self.show_readme_text,
+                "showReadmeNotChecked": self.show_readme_not_checked,
+                "linkText": self.link_text,
+                "linkLocation": self.link_location,
+                "noRebootSupport": self.no_reboot_support,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class ButtonTexts:
+    """Typed wizard button label overrides (`ButtonTextsSpec`)."""
+
+    next: str | None = None
+    back: str | None = None
+    cancel: str | None = None
+    install: str | None = None
+    uninstall: str | None = None
+    close: str | None = None
+    browse: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "next": self.next,
+                "back": self.back,
+                "cancel": self.cancel,
+                "install": self.install,
+                "uninstall": self.uninstall,
+                "close": self.close,
+                "browse": self.browse,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class FileErrorText:
+    """Typed file extraction error prompt strings (`FileErrorTextSpec`)."""
+
+    text: str | None = None
+    no_ignore: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none({"text": self.text, "noIgnore": self.no_ignore})
+
+
+@dataclass(frozen=True)
+class VersionInfo:
+    """Typed PE VS_VERSION_INFO metadata (`SpecVersionInfo`)."""
+
+    product_version: str | None = None
+    file_version: str | None = None
+    company_name: str | None = None
+    file_description: str | None = None
+    legal_copyright: str | None = None
+    product_name: str | None = None
+    original_filename: str | None = None
+    internal_name: str | None = None
+    comments: str | None = None
+    legal_trademarks: str | None = None
+    private_build: str | None = None
+    special_build: str | None = None
+    lang_id: int | None = None
+    codepage: int | None = None
+    extra_keys: Mapping[str, str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "productVersion": self.product_version,
+                "fileVersion": self.file_version,
+                "companyName": self.company_name,
+                "fileDescription": self.file_description,
+                "legalCopyright": self.legal_copyright,
+                "productName": self.product_name,
+                "originalFilename": self.original_filename,
+                "internalName": self.internal_name,
+                "comments": self.comments,
+                "legalTrademarks": self.legal_trademarks,
+                "privateBuild": self.private_build,
+                "specialBuild": self.special_build,
+                "langId": self.lang_id,
+                "codepage": self.codepage,
+                "extraKeys": dict(self.extra_keys) if self.extra_keys is not None else None,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class BrandingImage:
+    """Typed classic branding bitmap configuration (`BrandingImageSpec`)."""
+
+    file: str | os.PathLike[str]
+    position: BrandingPosition | str | None = None
+    width: int | None = None
+    height: int | None = None
+    padding: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "file": os.fspath(self.file),
+                "position": _enum_val(self.position) if self.position is not None else None,
+                "width": self.width,
+                "height": self.height,
+                "padding": self.padding,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class Branding:
+    """Typed footer branding configuration (`BrandingSpec`)."""
+
+    text: str | None = None
+    trim: BrandingTrim | str | None = None
+    image: BrandingImage | Mapping[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _drop_none(
+            {
+                "text": self.text,
+                "trim": _enum_val(self.trim) if self.trim is not None else None,
+                "image": _to_subconfig_dict(self.image),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class ExtraIcon:
+    """Typed extra PE icon resource (`ExtraIconSpec`)."""
+
+    id: int
+    file: str | os.PathLike[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"id": int(self.id), "file": os.fspath(self.file)}
+
+
+@dataclass(frozen=True)
+class ManifestAppend:
+    """Typed custom PE manifest XML append entry (`ManifestAppendSpec`)."""
+
+    xpath: str
+    xml: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"xpath": self.xpath, "xml": self.xml}
+
+
 def _normalize_edges(edges: EdgesLike | None) -> int | list[int] | None:
     if edges is None:
         return None
@@ -39,10 +316,6 @@ def _normalize_edges(edges: EdgesLike | None) -> int | list[int] | None:
     if len(items) not in (2, 4):
         raise ValueError(f"Edges sequence must have length 2 or 4, got {len(items)}")
     return [int(x) for x in items]
-
-
-def _drop_none(data: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in data.items() if v is not None}
 
 
 def _attach_handler(
@@ -107,7 +380,7 @@ class Control:
         fit: ImageFit | str = ImageFit.CONTAIN,
         value: int = 0,
         min_value: int = 0,
-        max_value: int = 100,
+        max_value: int = 0,
         marquee: bool = False,
         disabled: bool = False,
         hidden: bool = False,
@@ -168,14 +441,26 @@ class Control:
         if on_change is not None:
             self.on_change(on_change)
 
-    def on_click(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def on_click(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def on_click(self, handler: CallbackLike) -> Control: ...
+
+    def on_click(self, handler: CallbackLike | None = None) -> ScriptBuilder | Control:
         """Attach an `onClick` handler (context manager when omitted, fluent when passed)."""
         builder = _attach_handler(
             self._registry, self._data, "onClick", f"click_{self.id}", handler
         )
         return builder if builder is not None else self
 
-    def on_change(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def on_change(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def on_change(self, handler: CallbackLike) -> Control: ...
+
+    def on_change(self, handler: CallbackLike | None = None) -> ScriptBuilder | Control:
         """Attach an `onChange` handler (context manager when omitted, fluent when passed)."""
         builder = _attach_handler(
             self._registry, self._data, "onChange", f"change_{self.id}", handler
@@ -578,7 +863,7 @@ class Page(_ControlHostMixin):
         click_next_text: str | None = None,
         cancel_text: str | None = None,
         dir_var: str | None = None,
-        license: Mapping[str, Any] | None = None,
+        license: LicensePage | Mapping[str, Any] | None = None,
         flags: int = 0,
         parms: Sequence[str] = (),
     ) -> None:
@@ -586,6 +871,7 @@ class Page(_ControlHostMixin):
         self._kind: PageKind | str | None = kind
         self._controls: list[Control] = []
         self._layout: LayoutContainer | None = None
+        self._has_on_create: bool = False
         self._data: dict[str, Any] = _drop_none(
             {
                 "dlgId": dlg_id,
@@ -601,7 +887,7 @@ class Page(_ControlHostMixin):
                 "clickNextText": click_next_text,
                 "cancelText": cancel_text,
                 "dirVar": dir_var,
-                "license": dict(license) if license is not None else None,
+                "license": _to_subconfig_dict(license),
                 "flags": flags,
                 "parms": list(parms),
             }
@@ -658,30 +944,64 @@ class Page(_ControlHostMixin):
     def spacer(self, *, flex: int = 1, **kwargs: Any) -> LayoutContainer:
         return self._set_layout(LayoutKind.SPACER, flex=flex, **kwargs)
 
-    def pre_func(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def pre_func(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def pre_func(self, handler: CallbackLike) -> Page: ...
+
+    def pre_func(self, handler: CallbackLike | None = None) -> ScriptBuilder | Page:
         builder = _attach_handler(self._registry, self._data, "preFunc", "page_pre", handler)
         return builder if builder is not None else self
 
-    def on_create(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def on_create(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def on_create(self, handler: CallbackLike) -> Page: ...
+
+    def on_create(self, handler: CallbackLike | None = None) -> ScriptBuilder | Page:
+        self._has_on_create = True
         if is_script_block(handler):
             self._data["onCreate"] = dict(handler)  # type: ignore[arg-type]
             return self
-        builder = _attach_handler(self._registry, self._data, "onCreate", "page_create", handler)
+        builder = _attach_handler(self._registry, self._data, "preFunc", "page_create", handler)
         return builder if builder is not None else self
 
-    def on_show(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def on_show(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def on_show(self, handler: CallbackLike) -> Page: ...
+
+    def on_show(self, handler: CallbackLike | None = None) -> ScriptBuilder | Page:
+        if is_script_block(handler):
+            self._data["onShow"] = dict(handler)  # type: ignore[arg-type]
+            return self
         builder = _attach_handler(self._registry, self._data, "showFunc", "page_show", handler)
         return builder if builder is not None else self
 
-    def leave_func(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def leave_func(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def leave_func(self, handler: CallbackLike) -> Page: ...
+
+    def leave_func(self, handler: CallbackLike | None = None) -> ScriptBuilder | Page:
         builder = _attach_handler(self._registry, self._data, "leaveFunc", "page_leave", handler)
         return builder if builder is not None else self
 
-    def on_leave(self, handler: CallbackLike | None = None) -> Any:
+    @overload
+    def on_leave(self, handler: None = None) -> ScriptBuilder: ...
+
+    @overload
+    def on_leave(self, handler: CallbackLike) -> Page: ...
+
+    def on_leave(self, handler: CallbackLike | None = None) -> ScriptBuilder | Page:
         if is_script_block(handler):
             self._data["onLeave"] = dict(handler)  # type: ignore[arg-type]
             return self
-        builder = _attach_handler(self._registry, self._data, "onLeave", "page_leave", handler)
+        builder = _attach_handler(self._registry, self._data, "leaveFunc", "page_leave", handler)
         return builder if builder is not None else self
 
     def to_dict(self) -> dict[str, Any]:
@@ -690,7 +1010,7 @@ class Page(_ControlHostMixin):
             out["kind"] = _enum_val(self._kind)
         elif self._controls or self._layout is not None:
             out["kind"] = PageKind.NATIVE_CUSTOM.value
-        elif "onCreate" in out:
+        elif self._has_on_create or "onCreate" in out:
             out["kind"] = PageKind.CUSTOM.value
         else:
             out["kind"] = PageKind.NATIVE_CUSTOM.value
@@ -729,13 +1049,13 @@ def build_ui_config(
     caption: str | None = None,
     uninstall_caption: str | None = None,
     completed_text: str | None = None,
-    button_texts: Mapping[str, str] | None = None,
+    button_texts: ButtonTexts | Mapping[str, str] | None = None,
     space_texts: str | Mapping[str, Any] | None = None,
-    file_error_text: Mapping[str, str] | None = None,
-    welcome: Mapping[str, Any] | None = None,
-    license: Mapping[str, Any] | None = None,
-    start_menu: Mapping[str, Any] | None = None,
-    finish: Mapping[str, Any] | None = None,
+    file_error_text: FileErrorText | Mapping[str, str] | None = None,
+    welcome: WelcomePage | Mapping[str, Any] | None = None,
+    license: LicensePage | Mapping[str, Any] | None = None,
+    start_menu: StartMenu | Mapping[str, Any] | None = None,
+    finish: FinishPage | Mapping[str, Any] | None = None,
     enable_last_page_cancel: bool = False,
     uninst_enable_last_page_cancel: bool = False,
 ) -> dict[str, Any]:
@@ -753,12 +1073,6 @@ def build_ui_config(
             font_dict = dict(font)
         else:
             font_dict = {"faceName": str(font[0]), "size": int(font[1])}
-
-    sm_dict: dict[str, Any] | None = None
-    if start_menu is not None:
-        sm_dict = {
-            k: _enum_val(v) if isinstance(v, RegRoot) else v for k, v in start_menu.items()
-        }
 
     return _drop_none(
         {
@@ -789,13 +1103,13 @@ def build_ui_config(
             "caption": caption,
             "uninstallCaption": uninstall_caption,
             "completedText": completed_text,
-            "buttonTexts": dict(button_texts) if button_texts is not None else None,
+            "buttonTexts": _to_subconfig_dict(button_texts),
             "spaceTexts": space_texts,
-            "fileErrorText": dict(file_error_text) if file_error_text is not None else None,
-            "welcome": dict(welcome) if welcome is not None else None,
-            "license": dict(license) if license is not None else None,
-            "startMenu": sm_dict,
-            "finish": dict(finish) if finish is not None else None,
+            "fileErrorText": _to_subconfig_dict(file_error_text),
+            "welcome": _to_subconfig_dict(welcome),
+            "license": _to_subconfig_dict(license),
+            "startMenu": _to_subconfig_dict(start_menu),
+            "finish": _to_subconfig_dict(finish),
             "enableLastPageCancel": enable_last_page_cancel,
             "uninstEnableLastPageCancel": uninst_enable_last_page_cancel,
         }
@@ -803,9 +1117,20 @@ def build_ui_config(
 
 
 __all__ = [
+    "Branding",
+    "BrandingImage",
+    "ButtonTexts",
     "Control",
     "EdgesLike",
+    "ExtraIcon",
+    "FileErrorText",
+    "FinishPage",
     "LayoutContainer",
+    "LicensePage",
+    "ManifestAppend",
     "Page",
+    "StartMenu",
+    "VersionInfo",
+    "WelcomePage",
     "build_ui_config",
 ]

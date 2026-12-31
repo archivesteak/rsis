@@ -1,8 +1,9 @@
 //! Pure-Rust typed stack VM bytecode ISA ([`VmModule`], [`VmInstr`], [`HostOp`]).
 //!
-//! Zero `serde` / `thiserror` dependency under `stub-core`. Supports both deterministic binary
-//! encoding/decoding via [`CursorWriter`]/[`CursorReader`] with strict decode safety caps and
-//! human-readable disassembly.
+//! Zero `serde` / `thiserror` dependency with `default-features = false`. Supports both
+//! deterministic binary encoding/decoding via [`CursorWriter`]/[`CursorReader`] with strict
+//! decode safety caps, canonical single-source `HostOp` arity validation (`define_host_ops!`),
+//! and human-readable disassembly.
 
 use std::fmt::Write as _;
 
@@ -25,59 +26,230 @@ pub const MAX_FUNC_NAME_LEN: usize = 1024;
 /// Function flag: convert host-call errors into VM exceptions (used by TS/modern scripts).
 pub const FUNC_FLAG_THROW_ON_HOST_ERR: u8 = 1 << 0;
 
-// Bitwise sub-opcodes for `VmInstr::BitOp`.
-pub const BIT_AND: u8 = 0;
-pub const BIT_OR: u8 = 1;
-pub const BIT_XOR: u8 = 2;
-pub const BIT_NOT: u8 = 3;
-pub const BIT_SHL: u8 = 4;
-pub const BIT_SAR: u8 = 5;
-pub const BIT_SHR: u8 = 6;
-pub const BIT_OP_MAX: u8 = BIT_SHR;
+/// Strongly-typed bitwise sub-opcodes for [`VmInstr::BitOp`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum BitOp {
+    And = 0,
+    Or = 1,
+    Xor = 2,
+    Not = 3,
+    Shl = 4,
+    Sar = 5,
+    Shr = 6,
+}
 
-// Comparison sub-opcodes for `VmInstr::Cmp`.
-pub const CMP_EQ: u8 = 0;
-pub const CMP_NE: u8 = 1;
-pub const CMP_LT: u8 = 2;
-pub const CMP_LE: u8 = 3;
-pub const CMP_GT: u8 = 4;
-pub const CMP_GE: u8 = 5;
-pub const CMP_ULT: u8 = 6;
-pub const CMP_ULE: u8 = 7;
-pub const CMP_UGT: u8 = 8;
-pub const CMP_UGE: u8 = 9;
-pub const CMP_STREQ_CI: u8 = 10;
-pub const CMP_STRNE_CI: u8 = 11;
-pub const CMP_STREQ: u8 = 12;
-pub const CMP_STRNE: u8 = 13;
-pub const CMP_OP_MAX: u8 = CMP_STRNE;
+impl BitOp {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
 
-// String sub-opcodes for `VmInstr::StrOp`.
-pub const STR_LEN: u8 = 0;
-pub const STR_SLICE: u8 = 1;
-pub const STR_FMT32: u8 = 2;
-pub const STR_FMT64: u8 = 3;
-pub const STR_LOWER: u8 = 4;
-pub const STR_UPPER: u8 = 5;
-pub const STR_TRIM: u8 = 6;
-pub const STR_CONTAINS: u8 = 7;
-pub const STR_STARTS_WITH: u8 = 8;
-pub const STR_ENDS_WITH: u8 = 9;
-pub const STR_REPLACE: u8 = 10;
-pub const STR_SPLIT: u8 = 11;
-pub const STR_INDEX_OF: u8 = 12;
-pub const STR_OP_MAX: u8 = STR_INDEX_OF;
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::And),
+            1 => Some(Self::Or),
+            2 => Some(Self::Xor),
+            3 => Some(Self::Not),
+            4 => Some(Self::Shl),
+            5 => Some(Self::Sar),
+            6 => Some(Self::Shr),
+            _ => None,
+        }
+    }
+}
 
-// Collection sub-opcodes for `VmInstr::ListOp`.
-pub const LIST_LEN: u8 = 0;
-pub const LIST_PUSH: u8 = 1;
-pub const LIST_POP: u8 = 2;
-pub const LIST_JOIN: u8 = 3;
-pub const LIST_CONTAINS: u8 = 4;
-pub const MAP_KEYS: u8 = 5;
-pub const MAP_HAS: u8 = 6;
-pub const MAP_DELETE: u8 = 7;
-pub const LIST_OP_MAX: u8 = MAP_DELETE;
+pub const BIT_AND: BitOp = BitOp::And;
+pub const BIT_OR: BitOp = BitOp::Or;
+pub const BIT_XOR: BitOp = BitOp::Xor;
+pub const BIT_NOT: BitOp = BitOp::Not;
+pub const BIT_SHL: BitOp = BitOp::Shl;
+pub const BIT_SAR: BitOp = BitOp::Sar;
+pub const BIT_SHR: BitOp = BitOp::Shr;
+pub const BIT_OP_MAX: u8 = BitOp::Shr as u8;
+
+/// Strongly-typed comparison sub-opcodes for [`VmInstr::Cmp`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum CmpOp {
+    Eq = 0,
+    Ne = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+    Ult = 6,
+    Ule = 7,
+    Ugt = 8,
+    Uge = 9,
+    StrEqCi = 10,
+    StrNeCi = 11,
+    StrEq = 12,
+    StrNe = 13,
+    /// Type-checked strict equality (`===`: `false === 0`, `"" === 0`, `null === ""` are `false`).
+    StrictEq = 14,
+    /// Type-checked strict inequality (`!==`).
+    StrictNe = 15,
+}
+
+impl CmpOp {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Eq),
+            1 => Some(Self::Ne),
+            2 => Some(Self::Lt),
+            3 => Some(Self::Le),
+            4 => Some(Self::Gt),
+            5 => Some(Self::Ge),
+            6 => Some(Self::Ult),
+            7 => Some(Self::Ule),
+            8 => Some(Self::Ugt),
+            9 => Some(Self::Uge),
+            10 => Some(Self::StrEqCi),
+            11 => Some(Self::StrNeCi),
+            12 => Some(Self::StrEq),
+            13 => Some(Self::StrNe),
+            14 => Some(Self::StrictEq),
+            15 => Some(Self::StrictNe),
+            _ => None,
+        }
+    }
+}
+
+pub const CMP_EQ: CmpOp = CmpOp::Eq;
+pub const CMP_NE: CmpOp = CmpOp::Ne;
+pub const CMP_LT: CmpOp = CmpOp::Lt;
+pub const CMP_LE: CmpOp = CmpOp::Le;
+pub const CMP_GT: CmpOp = CmpOp::Gt;
+pub const CMP_GE: CmpOp = CmpOp::Ge;
+pub const CMP_ULT: CmpOp = CmpOp::Ult;
+pub const CMP_ULE: CmpOp = CmpOp::Ule;
+pub const CMP_UGT: CmpOp = CmpOp::Ugt;
+pub const CMP_UGE: CmpOp = CmpOp::Uge;
+pub const CMP_STREQ_CI: CmpOp = CmpOp::StrEqCi;
+pub const CMP_STRNE_CI: CmpOp = CmpOp::StrNeCi;
+pub const CMP_STREQ: CmpOp = CmpOp::StrEq;
+pub const CMP_STRNE: CmpOp = CmpOp::StrNe;
+pub const CMP_STRICT_EQ: CmpOp = CmpOp::StrictEq;
+pub const CMP_STRICT_NE: CmpOp = CmpOp::StrictNe;
+pub const CMP_OP_MAX: u8 = CmpOp::StrictNe as u8;
+
+/// Strongly-typed string sub-opcodes for [`VmInstr::StrOp`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum StrOp {
+    Len = 0,
+    /// Canonical stack order (bottom -> top): `[src, max_len, start_offset]`.
+    Slice = 1,
+    Fmt32 = 2,
+    Fmt64 = 3,
+    Lower = 4,
+    Upper = 5,
+    Trim = 6,
+    Contains = 7,
+    StartsWith = 8,
+    EndsWith = 9,
+    Replace = 10,
+    Split = 11,
+    IndexOf = 12,
+}
+
+impl StrOp {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Len),
+            1 => Some(Self::Slice),
+            2 => Some(Self::Fmt32),
+            3 => Some(Self::Fmt64),
+            4 => Some(Self::Lower),
+            5 => Some(Self::Upper),
+            6 => Some(Self::Trim),
+            7 => Some(Self::Contains),
+            8 => Some(Self::StartsWith),
+            9 => Some(Self::EndsWith),
+            10 => Some(Self::Replace),
+            11 => Some(Self::Split),
+            12 => Some(Self::IndexOf),
+            _ => None,
+        }
+    }
+}
+
+pub const STR_LEN: StrOp = StrOp::Len;
+/// Canonical stack order (bottom -> top): `[src, max_len, start_offset]`.
+/// The VM pops `start_offset` first, then `max_len`, then `src`.
+pub const STR_SLICE: StrOp = StrOp::Slice;
+pub const STR_FMT32: StrOp = StrOp::Fmt32;
+pub const STR_FMT64: StrOp = StrOp::Fmt64;
+pub const STR_LOWER: StrOp = StrOp::Lower;
+pub const STR_UPPER: StrOp = StrOp::Upper;
+pub const STR_TRIM: StrOp = StrOp::Trim;
+pub const STR_CONTAINS: StrOp = StrOp::Contains;
+pub const STR_STARTS_WITH: StrOp = StrOp::StartsWith;
+pub const STR_ENDS_WITH: StrOp = StrOp::EndsWith;
+pub const STR_REPLACE: StrOp = StrOp::Replace;
+pub const STR_SPLIT: StrOp = StrOp::Split;
+pub const STR_INDEX_OF: StrOp = StrOp::IndexOf;
+pub const STR_OP_MAX: u8 = StrOp::IndexOf as u8;
+
+/// Strongly-typed collection sub-opcodes for [`VmInstr::ListOp`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum ListOp {
+    Len = 0,
+    Push = 1,
+    Pop = 2,
+    Join = 3,
+    Contains = 4,
+    MapKeys = 5,
+    MapHas = 6,
+    MapDelete = 7,
+}
+
+impl ListOp {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Len),
+            1 => Some(Self::Push),
+            2 => Some(Self::Pop),
+            3 => Some(Self::Join),
+            4 => Some(Self::Contains),
+            5 => Some(Self::MapKeys),
+            6 => Some(Self::MapHas),
+            7 => Some(Self::MapDelete),
+            _ => None,
+        }
+    }
+}
+
+pub const LIST_LEN: ListOp = ListOp::Len;
+pub const LIST_PUSH: ListOp = ListOp::Push;
+pub const LIST_POP: ListOp = ListOp::Pop;
+pub const LIST_JOIN: ListOp = ListOp::Join;
+pub const LIST_CONTAINS: ListOp = ListOp::Contains;
+pub const MAP_KEYS: ListOp = ListOp::MapKeys;
+pub const MAP_HAS: ListOp = ListOp::MapHas;
+pub const MAP_DELETE: ListOp = ListOp::MapDelete;
+pub const LIST_OP_MAX: u8 = ListOp::MapDelete as u8;
 
 /// Built-in runtime state variables accessed via `LoadBuiltin` / `StoreBuiltin`.
 #[repr(u8)]
@@ -630,392 +802,616 @@ impl SystemIntrinsicOp {
     }
 }
 
-/// Host runtime operations invoked via [`VmInstr::HostCall`].
+/// Canonical action discriminant (`args[0]`) for [`HostOp::SectionProp`].
+///
+/// Shared between all compiler lowerers and `rsis-stub` to prevent ABI drift.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub enum HostOp {
-    // Lifecycle / flags / UI strings (0x00..=0x0F)
-    Abort,
-    Quit,
-    Reboot,
-    Sleep,
-    GetFlag,
-    SetFlag,
-    TestAndMaskFlag,
-    ResolveKnownFolder,
-    ResolveKnownFolderByGuid,
-    ResolveLangStr,
-    ResolveUiStr,
-    WriteUninstaller,
-    WriteUninstallRegistry,
-    ReceiptRecord,
-    WriteInstallReceipt,
-    UpgradePrevious,
-
-    // Filesystem / assets (0x10..=0x29)
-    ExtractAsset,
-    CreateDir,
-    DeleteFile,
-    RmDir,
-    Rename,
-    CopyFiles,
-    FileExists,
-    DirExists,
-    GetFileTime,
-    SetFileAttributes,
-    GetFileSize,
-    GetFullPathName,
-    SearchPath,
-    GetTempFileName,
-    GetDllVersion,
-    FileOpen,
-    FileClose,
-    FileRead,
-    FileWrite,
-    FileSeek,
-    FindFirst,
-    FindNext,
-    FindClose,
-    ReadTextFile,
-    WriteTextFile,
-    ReadDir,
-
-    // Registry / Env / INI (0x30..=0x38)
-    RegRead,
-    RegWrite,
-    RegDelete,
-    RegEnum,
-    GetEnv,
-    ExpandEnv,
-    EnvSetPath,
-    IniRead,
-    IniWrite,
-
-    // Process / OS / Shell (0x40..=0x4B)
-    Exec,
-    ShellExec,
-    CreateShortcut,
-    ProcessCheck,
-    ProcessKill,
-    GetOsVersion,
-    GetWinVer,
-    IsAdmin,
-    IsWow64,
-    DllRegister,
-    Int64Op,
-    VerifySignature,
-
-    // Win32 UI & Classic/MUI2 Parity (0x50..=0x6E)
-    DetailPrint,
-    MessageBox,
-    SetDetailsView,
-    BringToFront,
-    LockWindow,
-    FindWindow,
-    SendMessage,
-    IsWindow,
-    GetDlgItem,
-    ShowWindow,
-    EnableControl,
-    SetControlText,
-    GetControlText,
-    SetBrandingText,
-    SetWindowTitle,
-    SetCtlColors,
-    LoadAndSetImage,
-    CreateFont,
-    SectionProp,
-    InstTypeProp,
-    UiCreatePage,
-    UiGetControl,
-    UiSetControl,
-    UiSetNextEnabled,
-    UiSetHeader,
-    UiControlState,
-    UiWizardButton,
-    UiCanvas,
-    UiSetTheme,
-    UiSendMessage,
-    UiRunAsync,
-
-    // Built-in native plugin operations (0x70..=0x74; carries 1-byte sub-opcode where applicable)
-    NsDialogs(NsDialogOp),
-    StartMenu(StartMenuOp),
-    LangDllDialog,
-    UserInfo(UserInfoOp),
-    SystemIntrinsic(SystemIntrinsicOp),
+pub enum SectionPropAction {
+    GetFlags = 0,
+    SetFlags = 1,
+    GetText = 2,
+    SetText = 3,
+    GetInstTypes = 4,
+    SetInstTypes = 5,
+    GetSize = 6,
+    SetSize = 7,
+    AddSize = 8,
 }
 
-impl HostOp {
-    /// Encode `HostOp` into `w` (1-byte primary tag + optional 1-byte sub-op).
-    pub fn write_to(self, w: &mut CursorWriter) {
-        match self {
-            // Lifecycle / flags / UI strings
-            Self::Abort => w.write_u8(0x00),
-            Self::Quit => w.write_u8(0x01),
-            Self::Reboot => w.write_u8(0x02),
-            Self::Sleep => w.write_u8(0x03),
-            Self::GetFlag => w.write_u8(0x04),
-            Self::SetFlag => w.write_u8(0x05),
-            Self::TestAndMaskFlag => w.write_u8(0x06),
-            Self::ResolveKnownFolder => w.write_u8(0x07),
-            Self::ResolveKnownFolderByGuid => w.write_u8(0x08),
-            Self::ResolveLangStr => w.write_u8(0x09),
-            Self::ResolveUiStr => w.write_u8(0x0A),
-            Self::WriteUninstaller => w.write_u8(0x0B),
-            Self::WriteUninstallRegistry => w.write_u8(0x0C),
-            Self::ReceiptRecord => w.write_u8(0x0D),
-            Self::WriteInstallReceipt => w.write_u8(0x0E),
-            Self::UpgradePrevious => w.write_u8(0x0F),
-
-            // Filesystem / assets
-            Self::ExtractAsset => w.write_u8(0x10),
-            Self::CreateDir => w.write_u8(0x11),
-            Self::DeleteFile => w.write_u8(0x12),
-            Self::RmDir => w.write_u8(0x13),
-            Self::Rename => w.write_u8(0x14),
-            Self::CopyFiles => w.write_u8(0x15),
-            Self::FileExists => w.write_u8(0x16),
-            Self::DirExists => w.write_u8(0x17),
-            Self::GetFileTime => w.write_u8(0x18),
-            Self::SetFileAttributes => w.write_u8(0x19),
-            Self::GetFileSize => w.write_u8(0x1A),
-            Self::GetFullPathName => w.write_u8(0x1B),
-            Self::SearchPath => w.write_u8(0x1C),
-            Self::GetTempFileName => w.write_u8(0x1D),
-            Self::GetDllVersion => w.write_u8(0x1E),
-            Self::FileOpen => w.write_u8(0x1F),
-            Self::FileClose => w.write_u8(0x20),
-            Self::FileRead => w.write_u8(0x21),
-            Self::FileWrite => w.write_u8(0x22),
-            Self::FileSeek => w.write_u8(0x23),
-            Self::FindFirst => w.write_u8(0x24),
-            Self::FindNext => w.write_u8(0x25),
-            Self::FindClose => w.write_u8(0x26),
-            Self::ReadTextFile => w.write_u8(0x27),
-            Self::WriteTextFile => w.write_u8(0x28),
-            Self::ReadDir => w.write_u8(0x29),
-
-            // Registry / Env / INI
-            Self::RegRead => w.write_u8(0x30),
-            Self::RegWrite => w.write_u8(0x31),
-            Self::RegDelete => w.write_u8(0x32),
-            Self::RegEnum => w.write_u8(0x33),
-            Self::GetEnv => w.write_u8(0x34),
-            Self::ExpandEnv => w.write_u8(0x35),
-            Self::EnvSetPath => w.write_u8(0x36),
-            Self::IniRead => w.write_u8(0x37),
-            Self::IniWrite => w.write_u8(0x38),
-
-            // Process / OS / Shell
-            Self::Exec => w.write_u8(0x40),
-            Self::ShellExec => w.write_u8(0x41),
-            Self::CreateShortcut => w.write_u8(0x42),
-            Self::ProcessCheck => w.write_u8(0x43),
-            Self::ProcessKill => w.write_u8(0x44),
-            Self::GetOsVersion => w.write_u8(0x45),
-            Self::GetWinVer => w.write_u8(0x46),
-            Self::IsAdmin => w.write_u8(0x47),
-            Self::IsWow64 => w.write_u8(0x48),
-            Self::DllRegister => w.write_u8(0x49),
-            Self::Int64Op => w.write_u8(0x4A),
-            Self::VerifySignature => w.write_u8(0x4B),
-
-            // Win32 UI & Classic/MUI2 Parity
-            Self::DetailPrint => w.write_u8(0x50),
-            Self::MessageBox => w.write_u8(0x51),
-            Self::SetDetailsView => w.write_u8(0x52),
-            Self::BringToFront => w.write_u8(0x53),
-            Self::LockWindow => w.write_u8(0x54),
-            Self::FindWindow => w.write_u8(0x55),
-            Self::SendMessage => w.write_u8(0x56),
-            Self::IsWindow => w.write_u8(0x57),
-            Self::GetDlgItem => w.write_u8(0x58),
-            Self::ShowWindow => w.write_u8(0x59),
-            Self::EnableControl => w.write_u8(0x5A),
-            Self::SetControlText => w.write_u8(0x5B),
-            Self::GetControlText => w.write_u8(0x5C),
-            Self::SetBrandingText => w.write_u8(0x5D),
-            Self::SetWindowTitle => w.write_u8(0x5E),
-            Self::SetCtlColors => w.write_u8(0x5F),
-            Self::LoadAndSetImage => w.write_u8(0x60),
-            Self::CreateFont => w.write_u8(0x61),
-            Self::SectionProp => w.write_u8(0x62),
-            Self::InstTypeProp => w.write_u8(0x63),
-            Self::UiCreatePage => w.write_u8(0x64),
-            Self::UiGetControl => w.write_u8(0x65),
-            Self::UiSetControl => w.write_u8(0x66),
-            Self::UiSetNextEnabled => w.write_u8(0x67),
-            Self::UiSetHeader => w.write_u8(0x68),
-            Self::UiControlState => w.write_u8(0x69),
-            Self::UiWizardButton => w.write_u8(0x6A),
-            Self::UiCanvas => w.write_u8(0x6B),
-            Self::UiSetTheme => w.write_u8(0x6C),
-            Self::UiSendMessage => w.write_u8(0x6D),
-            Self::UiRunAsync => w.write_u8(0x6E),
-
-            // Built-in native plugin operations
-            Self::NsDialogs(op) => {
-                w.write_u8(0x70);
-                w.write_u8(op.to_u8());
-            }
-            Self::StartMenu(op) => {
-                w.write_u8(0x71);
-                w.write_u8(op.to_u8());
-            }
-            Self::LangDllDialog => w.write_u8(0x72),
-            Self::UserInfo(op) => {
-                w.write_u8(0x73);
-                w.write_u8(op.to_u8());
-            }
-            Self::SystemIntrinsic(op) => {
-                w.write_u8(0x74);
-                w.write_u8(op.to_u8());
-            }
-        }
+impl SectionPropAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
     }
 
-    /// Decode `HostOp` from `r`.
-    pub fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
-        let tag = r.read_u8()?;
-        match tag {
-            0x00 => Ok(Self::Abort),
-            0x01 => Ok(Self::Quit),
-            0x02 => Ok(Self::Reboot),
-            0x03 => Ok(Self::Sleep),
-            0x04 => Ok(Self::GetFlag),
-            0x05 => Ok(Self::SetFlag),
-            0x06 => Ok(Self::TestAndMaskFlag),
-            0x07 => Ok(Self::ResolveKnownFolder),
-            0x08 => Ok(Self::ResolveKnownFolderByGuid),
-            0x09 => Ok(Self::ResolveLangStr),
-            0x0A => Ok(Self::ResolveUiStr),
-            0x0B => Ok(Self::WriteUninstaller),
-            0x0C => Ok(Self::WriteUninstallRegistry),
-            0x0D => Ok(Self::ReceiptRecord),
-            0x0E => Ok(Self::WriteInstallReceipt),
-            0x0F => Ok(Self::UpgradePrevious),
-
-            0x10 => Ok(Self::ExtractAsset),
-            0x11 => Ok(Self::CreateDir),
-            0x12 => Ok(Self::DeleteFile),
-            0x13 => Ok(Self::RmDir),
-            0x14 => Ok(Self::Rename),
-            0x15 => Ok(Self::CopyFiles),
-            0x16 => Ok(Self::FileExists),
-            0x17 => Ok(Self::DirExists),
-            0x18 => Ok(Self::GetFileTime),
-            0x19 => Ok(Self::SetFileAttributes),
-            0x1A => Ok(Self::GetFileSize),
-            0x1B => Ok(Self::GetFullPathName),
-            0x1C => Ok(Self::SearchPath),
-            0x1D => Ok(Self::GetTempFileName),
-            0x1E => Ok(Self::GetDllVersion),
-            0x1F => Ok(Self::FileOpen),
-            0x20 => Ok(Self::FileClose),
-            0x21 => Ok(Self::FileRead),
-            0x22 => Ok(Self::FileWrite),
-            0x23 => Ok(Self::FileSeek),
-            0x24 => Ok(Self::FindFirst),
-            0x25 => Ok(Self::FindNext),
-            0x26 => Ok(Self::FindClose),
-            0x27 => Ok(Self::ReadTextFile),
-            0x28 => Ok(Self::WriteTextFile),
-            0x29 => Ok(Self::ReadDir),
-
-            0x30 => Ok(Self::RegRead),
-            0x31 => Ok(Self::RegWrite),
-            0x32 => Ok(Self::RegDelete),
-            0x33 => Ok(Self::RegEnum),
-            0x34 => Ok(Self::GetEnv),
-            0x35 => Ok(Self::ExpandEnv),
-            0x36 => Ok(Self::EnvSetPath),
-            0x37 => Ok(Self::IniRead),
-            0x38 => Ok(Self::IniWrite),
-
-            0x40 => Ok(Self::Exec),
-            0x41 => Ok(Self::ShellExec),
-            0x42 => Ok(Self::CreateShortcut),
-            0x43 => Ok(Self::ProcessCheck),
-            0x44 => Ok(Self::ProcessKill),
-            0x45 => Ok(Self::GetOsVersion),
-            0x46 => Ok(Self::GetWinVer),
-            0x47 => Ok(Self::IsAdmin),
-            0x48 => Ok(Self::IsWow64),
-            0x49 => Ok(Self::DllRegister),
-            0x4A => Ok(Self::Int64Op),
-            0x4B => Ok(Self::VerifySignature),
-
-            0x50 => Ok(Self::DetailPrint),
-            0x51 => Ok(Self::MessageBox),
-            0x52 => Ok(Self::SetDetailsView),
-            0x53 => Ok(Self::BringToFront),
-            0x54 => Ok(Self::LockWindow),
-            0x55 => Ok(Self::FindWindow),
-            0x56 => Ok(Self::SendMessage),
-            0x57 => Ok(Self::IsWindow),
-            0x58 => Ok(Self::GetDlgItem),
-            0x59 => Ok(Self::ShowWindow),
-            0x5A => Ok(Self::EnableControl),
-            0x5B => Ok(Self::SetControlText),
-            0x5C => Ok(Self::GetControlText),
-            0x5D => Ok(Self::SetBrandingText),
-            0x5E => Ok(Self::SetWindowTitle),
-            0x5F => Ok(Self::SetCtlColors),
-            0x60 => Ok(Self::LoadAndSetImage),
-            0x61 => Ok(Self::CreateFont),
-            0x62 => Ok(Self::SectionProp),
-            0x63 => Ok(Self::InstTypeProp),
-            0x64 => Ok(Self::UiCreatePage),
-            0x65 => Ok(Self::UiGetControl),
-            0x66 => Ok(Self::UiSetControl),
-            0x67 => Ok(Self::UiSetNextEnabled),
-            0x68 => Ok(Self::UiSetHeader),
-            0x69 => Ok(Self::UiControlState),
-            0x6A => Ok(Self::UiWizardButton),
-            0x6B => Ok(Self::UiCanvas),
-            0x6C => Ok(Self::UiSetTheme),
-            0x6D => Ok(Self::UiSendMessage),
-            0x6E => Ok(Self::UiRunAsync),
-
-            0x70 => {
-                let sub = r.read_u8()?;
-                let op = NsDialogOp::from_u8(sub).ok_or(ContainerError::InvalidEnum {
-                    kind: "NsDialogOp",
-                    value: sub as u32,
-                })?;
-                Ok(Self::NsDialogs(op))
-            }
-            0x71 => {
-                let sub = r.read_u8()?;
-                let op = StartMenuOp::from_u8(sub).ok_or(ContainerError::InvalidEnum {
-                    kind: "StartMenuOp",
-                    value: sub as u32,
-                })?;
-                Ok(Self::StartMenu(op))
-            }
-            0x72 => Ok(Self::LangDllDialog),
-            0x73 => {
-                let sub = r.read_u8()?;
-                let op = UserInfoOp::from_u8(sub).ok_or(ContainerError::InvalidEnum {
-                    kind: "UserInfoOp",
-                    value: sub as u32,
-                })?;
-                Ok(Self::UserInfo(op))
-            }
-            0x74 => {
-                let sub = r.read_u8()?;
-                let op = SystemIntrinsicOp::from_u8(sub).ok_or(ContainerError::InvalidEnum {
-                    kind: "SystemIntrinsicOp",
-                    value: sub as u32,
-                })?;
-                Ok(Self::SystemIntrinsic(op))
-            }
-            other => Err(ContainerError::InvalidEnum {
-                kind: "HostOp",
-                value: other as u32,
-            }),
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::GetFlags),
+            1 => Some(Self::SetFlags),
+            2 => Some(Self::GetText),
+            3 => Some(Self::SetText),
+            4 => Some(Self::GetInstTypes),
+            5 => Some(Self::SetInstTypes),
+            6 => Some(Self::GetSize),
+            7 => Some(Self::SetSize),
+            8 => Some(Self::AddSize),
+            _ => None,
         }
+    }
+}
+
+/// Canonical action discriminant (`args[0]`) for [`HostOp::InstTypeProp`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum InstTypePropAction {
+    GetCurrent = 0,
+    SetCurrent = 1,
+    GetText = 2,
+    SetText = 3,
+}
+
+impl InstTypePropAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::GetCurrent),
+            1 => Some(Self::SetCurrent),
+            2 => Some(Self::GetText),
+            3 => Some(Self::SetText),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical numeric field discriminant (`args[0]`) for [`HostOp::GetWinVer`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum WinVerField {
+    Major = 0,
+    Minor = 1,
+    Build = 2,
+    ServicePack = 3,
+    Product = 4,
+    NtddiMajMin = 5,
+}
+
+impl WinVerField {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Major),
+            1 => Some(Self::Minor),
+            2 => Some(Self::Build),
+            3 => Some(Self::ServicePack),
+            4 => Some(Self::Product),
+            5 => Some(Self::NtddiMajMin),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical mode discriminant (`args[1]`) for [`HostOp::SetFlag`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum FlagSetMode {
+    Set = 0,
+    RestoreLastUsed = 1,
+    SetWithHackSave = 2,
+    RestoreHack = 3,
+}
+
+impl FlagSetMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Set),
+            1 => Some(Self::RestoreLastUsed),
+            2 => Some(Self::SetWithHackSave),
+            3 => Some(Self::RestoreHack),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical operation discriminant (`args[3]`) for [`HostOp::EnvSetPath`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum EnvAction {
+    Set = 0,
+    AppendPath = 1,
+    PrependPath = 2,
+    RemovePath = 3,
+    Delete = 4,
+}
+
+impl EnvAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Set),
+            1 => Some(Self::AppendPath),
+            2 => Some(Self::PrependPath),
+            3 => Some(Self::RemovePath),
+            4 => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical record discriminant (`args[0]`) for [`HostOp::ReceiptRecord`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum ReceiptRecordKind {
+    File = 0,
+    Shortcut = 1,
+    Dir = 2,
+    Ini = 3,
+    RegValue = 4,
+    RegKeyIfEmpty = 5,
+    Env = 6,
+    Uninstaller = 7,
+}
+
+impl ReceiptRecordKind {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::File),
+            1 => Some(Self::Shortcut),
+            2 => Some(Self::Dir),
+            3 => Some(Self::Ini),
+            4 => Some(Self::RegValue),
+            5 => Some(Self::RegKeyIfEmpty),
+            6 => Some(Self::Env),
+            7 => Some(Self::Uninstaller),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical upgrade strategy for [`crate::vm::ManifestUpgradePlan`] / [`HostOp::UpgradePrevious`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum UpgradeMode {
+    #[default]
+    None = 0,
+    Reinstall = 1,
+    InPlace = 2,
+}
+
+impl UpgradeMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Reinstall),
+            2 => Some(Self::InPlace),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical legacy non-RSIS migration policy for [`crate::vm::ManifestUpgradePlan`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum LegacyMigrationPolicy {
+    #[default]
+    Auto = 0,
+    Block = 1,
+    Prompt = 2,
+    Allow = 3,
+}
+
+impl LegacyMigrationPolicy {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Block),
+            2 => Some(Self::Prompt),
+            3 => Some(Self::Allow),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical button selector (`args[0]`) for [`HostOp::UiWizardButton`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum UiWizardButtonId {
+    Next = 0,
+    Back = 1,
+    Cancel = 2,
+}
+
+impl UiWizardButtonId {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Next),
+            1 => Some(Self::Back),
+            2 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical action discriminant (`args[1]`) for [`HostOp::UiWizardButton`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum UiWizardButtonAction {
+    SetEnabled = 0,
+    SetVisible = 1,
+    SetText = 2,
+}
+
+impl UiWizardButtonAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SetEnabled),
+            1 => Some(Self::SetVisible),
+            2 => Some(Self::SetText),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical action discriminant (`args[1]`) for [`HostOp::UiControlState`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum UiControlAction {
+    SetEnabled = 0,
+    SetVisible = 1,
+    GetState = 2,
+    SetState = 3,
+    SetColors = 4,
+    SetFont = 5,
+    AddItem = 6,
+    GetSelection = 7,
+    SetImage = 8,
+    GetText = 9,
+    SetText = 10,
+    SetBounds = 11,
+    SetPlaceholder = 12,
+    SetProgress = 13,
+    SetMarquee = 14,
+    SetTooltip = 15,
+}
+
+impl UiControlAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::SetEnabled),
+            1 => Some(Self::SetVisible),
+            2 => Some(Self::GetState),
+            3 => Some(Self::SetState),
+            4 => Some(Self::SetColors),
+            5 => Some(Self::SetFont),
+            6 => Some(Self::AddItem),
+            7 => Some(Self::GetSelection),
+            8 => Some(Self::SetImage),
+            9 => Some(Self::GetText),
+            10 => Some(Self::SetText),
+            11 => Some(Self::SetBounds),
+            12 => Some(Self::SetPlaceholder),
+            13 => Some(Self::SetProgress),
+            14 => Some(Self::SetMarquee),
+            15 => Some(Self::SetTooltip),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical drawing sub-op (`args[1]`) for [`HostOp::UiCanvas`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum UiCanvasAction {
+    Clear = 0,
+    FillRect = 1,
+    StrokeRect = 2,
+    FillGradient = 3,
+    FillCircle = 4,
+    StrokeCircle = 5,
+    DrawLine = 6,
+    DrawText = 7,
+    DrawImage = 8,
+    Flush = 9,
+}
+
+impl UiCanvasAction {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Clear),
+            1 => Some(Self::FillRect),
+            2 => Some(Self::StrokeRect),
+            3 => Some(Self::FillGradient),
+            4 => Some(Self::FillCircle),
+            5 => Some(Self::StrokeCircle),
+            6 => Some(Self::DrawLine),
+            7 => Some(Self::DrawText),
+            8 => Some(Self::DrawImage),
+            9 => Some(Self::Flush),
+            _ => None,
+        }
+    }
+}
+
+/// Permitted stack argument count for a [`HostOp`] enforced by [`VmModule::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostArity {
+    Fixed(u8),
+    Range(u8, u8),
+}
+
+impl HostArity {
+    #[inline]
+    pub const fn accepts(self, argc: u8) -> bool {
+        match self {
+            Self::Fixed(n) => argc == n,
+            Self::Range(min, max) => argc >= min && argc <= max,
+        }
+    }
+}
+
+/// Single-source ABI specification for a [`HostOp`] (wire tag, name, and canonical arity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostOpSpec {
+    pub tag: u8,
+    pub name: &'static str,
+    pub arity: HostArity,
+}
+
+/// Single-source declaration of all non-sub-op and sub-op [`HostOp`] variants, generating
+/// binary encoding, decoding, and [`HostOp::spec`] arity tables from one authoritative table.
+macro_rules! define_host_ops {
+    (
+        simple {
+            $($variant:ident = $tag:literal, arity: $arity:expr;)*
+        }
+        subop {
+            $($sub_variant:ident($sub_ty:ty) = $sub_tag:literal, kind: $sub_kind:literal, arity: $sub_arity:expr;)*
+        }
+    ) => {
+        /// Host runtime operations invoked via [`VmInstr::HostCall`].
+        ///
+        /// Every variant has an authoritative wire tag and canonical argument arity enforced by
+        /// [`VmModule::validate`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+        pub enum HostOp {
+            $($variant,)*
+            $($sub_variant($sub_ty),)*
+        }
+
+        impl HostOp {
+            /// Returns the canonical wire tag, name, and arity specification for this `HostOp`.
+            pub const fn spec(self) -> HostOpSpec {
+                match self {
+                    $(Self::$variant => HostOpSpec {
+                        tag: $tag,
+                        name: stringify!($variant),
+                        arity: $arity,
+                    },)*
+                    $(Self::$sub_variant(_) => HostOpSpec {
+                        tag: $sub_tag,
+                        name: stringify!($sub_variant),
+                        arity: $sub_arity,
+                    },)*
+                }
+            }
+
+            /// Returns the canonical [`HostArity`] accepted by this `HostOp`.
+            #[inline]
+            pub const fn arity(self) -> HostArity {
+                self.spec().arity
+            }
+
+            /// Encode `HostOp` into `w` (1-byte primary tag + optional 1-byte sub-op).
+            pub fn write_to(self, w: &mut CursorWriter) {
+                match self {
+                    $(Self::$variant => w.write_u8($tag),)*
+                    $(Self::$sub_variant(op) => {
+                        w.write_u8($sub_tag);
+                        w.write_u8(op.to_u8());
+                    })*
+                }
+            }
+
+            /// Decode `HostOp` from `r`.
+            pub fn read_from(r: &mut CursorReader<'_>) -> Result<Self, ContainerError> {
+                let tag = r.read_u8()?;
+                match tag {
+                    $($tag => Ok(Self::$variant),)*
+                    $($sub_tag => {
+                        let sub = r.read_u8()?;
+                        let op = <$sub_ty>::from_u8(sub).ok_or(ContainerError::InvalidEnum {
+                            kind: $sub_kind,
+                            value: sub as u32,
+                        })?;
+                        Ok(Self::$sub_variant(op))
+                    })*
+                    other => Err(ContainerError::InvalidEnum {
+                        kind: "HostOp",
+                        value: other as u32,
+                    }),
+                }
+            }
+        }
+    };
+}
+
+define_host_ops! {
+    simple {
+        // Lifecycle / flags / UI strings (0x00..=0x0F)
+        Abort = 0x00, arity: HostArity::Fixed(1);
+        Quit = 0x01, arity: HostArity::Fixed(0);
+        Reboot = 0x02, arity: HostArity::Fixed(0);
+        Sleep = 0x03, arity: HostArity::Fixed(1);
+        GetFlag = 0x04, arity: HostArity::Fixed(1);
+        SetFlag = 0x05, arity: HostArity::Fixed(3);
+        TestAndMaskFlag = 0x06, arity: HostArity::Fixed(2);
+        ResolveKnownFolder = 0x07, arity: HostArity::Fixed(1);
+        ResolveKnownFolderByGuid = 0x08, arity: HostArity::Range(1, 2);
+        ResolveLangStr = 0x09, arity: HostArity::Fixed(1);
+        ResolveUiStr = 0x0A, arity: HostArity::Fixed(1);
+        WriteUninstaller = 0x0B, arity: HostArity::Fixed(1);
+        WriteUninstallRegistry = 0x0C, arity: HostArity::Fixed(1);
+        ReceiptRecord = 0x0D, arity: HostArity::Range(2, 5);
+        WriteInstallReceipt = 0x0E, arity: HostArity::Fixed(2);
+        UpgradePrevious = 0x0F, arity: HostArity::Fixed(1);
+
+        // Filesystem / assets (0x10..=0x29)
+        ExtractAsset = 0x10, arity: HostArity::Fixed(6);
+        CreateDir = 0x11, arity: HostArity::Fixed(3);
+        DeleteFile = 0x12, arity: HostArity::Fixed(2);
+        RmDir = 0x13, arity: HostArity::Fixed(3);
+        Rename = 0x14, arity: HostArity::Fixed(3);
+        CopyFiles = 0x15, arity: HostArity::Fixed(4);
+        FileExists = 0x16, arity: HostArity::Fixed(1);
+        DirExists = 0x17, arity: HostArity::Fixed(1);
+        GetFileTime = 0x18, arity: HostArity::Fixed(1);
+        SetFileAttributes = 0x19, arity: HostArity::Fixed(2);
+        GetFileSize = 0x1A, arity: HostArity::Fixed(1);
+        GetFullPathName = 0x1B, arity: HostArity::Fixed(2);
+        SearchPath = 0x1C, arity: HostArity::Fixed(1);
+        GetTempFileName = 0x1D, arity: HostArity::Fixed(1);
+        GetDllVersion = 0x1E, arity: HostArity::Fixed(2);
+        FileOpen = 0x1F, arity: HostArity::Fixed(2);
+        FileClose = 0x20, arity: HostArity::Fixed(1);
+        FileRead = 0x21, arity: HostArity::Fixed(4);
+        FileWrite = 0x22, arity: HostArity::Fixed(5);
+        FileSeek = 0x23, arity: HostArity::Fixed(3);
+        FindFirst = 0x24, arity: HostArity::Fixed(1);
+        FindNext = 0x25, arity: HostArity::Fixed(1);
+        FindClose = 0x26, arity: HostArity::Fixed(1);
+        ReadTextFile = 0x27, arity: HostArity::Fixed(1);
+        WriteTextFile = 0x28, arity: HostArity::Fixed(2);
+        ReadDir = 0x29, arity: HostArity::Fixed(1);
+
+        // Registry / Env / INI (0x30..=0x38)
+        RegRead = 0x30, arity: HostArity::Fixed(4);
+        RegWrite = 0x31, arity: HostArity::Fixed(5);
+        RegDelete = 0x32, arity: HostArity::Fixed(4);
+        RegEnum = 0x33, arity: HostArity::Fixed(4);
+        GetEnv = 0x34, arity: HostArity::Fixed(1);
+        ExpandEnv = 0x35, arity: HostArity::Fixed(1);
+        EnvSetPath = 0x36, arity: HostArity::Fixed(4);
+        IniRead = 0x37, arity: HostArity::Fixed(3);
+        IniWrite = 0x38, arity: HostArity::Fixed(4);
+
+        // Process / OS / Shell (0x40..=0x4B)
+        Exec = 0x40, arity: HostArity::Fixed(2);
+        ShellExec = 0x41, arity: HostArity::Fixed(7);
+        CreateShortcut = 0x42, arity: HostArity::Fixed(9);
+        ProcessCheck = 0x43, arity: HostArity::Fixed(1);
+        ProcessKill = 0x44, arity: HostArity::Fixed(2);
+        GetOsVersion = 0x45, arity: HostArity::Fixed(0);
+        GetWinVer = 0x46, arity: HostArity::Fixed(1);
+        IsAdmin = 0x47, arity: HostArity::Fixed(0);
+        IsWow64 = 0x48, arity: HostArity::Fixed(0);
+        DllRegister = 0x49, arity: HostArity::Fixed(5);
+        Int64Op = 0x4A, arity: HostArity::Range(2, 3);
+        VerifySignature = 0x4B, arity: HostArity::Fixed(3);
+
+        // Win32 UI & Classic/MUI2 Parity (0x50..=0x6E)
+        DetailPrint = 0x50, arity: HostArity::Fixed(2);
+        MessageBox = 0x51, arity: HostArity::Fixed(3);
+        SetDetailsView = 0x52, arity: HostArity::Fixed(2);
+        BringToFront = 0x53, arity: HostArity::Fixed(0);
+        LockWindow = 0x54, arity: HostArity::Fixed(1);
+        FindWindow = 0x55, arity: HostArity::Fixed(4);
+        SendMessage = 0x56, arity: HostArity::Fixed(7);
+        IsWindow = 0x57, arity: HostArity::Fixed(1);
+        GetDlgItem = 0x58, arity: HostArity::Fixed(2);
+        ShowWindow = 0x59, arity: HostArity::Fixed(2);
+        EnableControl = 0x5A, arity: HostArity::Fixed(2);
+        SetControlText = 0x5B, arity: HostArity::Fixed(2);
+        GetControlText = 0x5C, arity: HostArity::Fixed(1);
+        SetBrandingText = 0x5D, arity: HostArity::Fixed(1);
+        SetWindowTitle = 0x5E, arity: HostArity::Fixed(1);
+        SetCtlColors = 0x5F, arity: HostArity::Fixed(2);
+        LoadAndSetImage = 0x60, arity: HostArity::Fixed(9);
+        CreateFont = 0x61, arity: HostArity::Fixed(6);
+        SectionProp = 0x62, arity: HostArity::Fixed(3);
+        InstTypeProp = 0x63, arity: HostArity::Fixed(3);
+        UiCreatePage = 0x64, arity: HostArity::Range(0, 4);
+        UiGetControl = 0x65, arity: HostArity::Fixed(1);
+        UiSetControl = 0x66, arity: HostArity::Fixed(2);
+        UiSetNextEnabled = 0x67, arity: HostArity::Fixed(1);
+        UiSetHeader = 0x68, arity: HostArity::Fixed(2);
+        UiControlState = 0x69, arity: HostArity::Range(2, 16);
+        UiWizardButton = 0x6A, arity: HostArity::Fixed(3);
+        UiCanvas = 0x6B, arity: HostArity::Range(2, 16);
+        UiSetTheme = 0x6C, arity: HostArity::Fixed(4);
+        UiSendMessage = 0x6D, arity: HostArity::Fixed(4);
+        UiRunAsync = 0x6E, arity: HostArity::Fixed(2);
+        LangDllDialog = 0x72, arity: HostArity::Fixed(0);
+    }
+    subop {
+        NsDialogs(NsDialogOp) = 0x70, kind: "NsDialogOp", arity: HostArity::Range(0, 16);
+        StartMenu(StartMenuOp) = 0x71, kind: "StartMenuOp", arity: HostArity::Range(0, 4);
+        UserInfo(UserInfoOp) = 0x73, kind: "UserInfoOp", arity: HostArity::Fixed(0);
+        SystemIntrinsic(SystemIntrinsicOp) = 0x74, kind: "SystemIntrinsicOp", arity: HostArity::Range(0, 16);
     }
 }
 
@@ -1042,7 +1438,7 @@ pub enum CodeTarget {
 pub enum VmInstr {
     Nop,
     PushNull,
-    PushBool(u8),
+    PushBool(bool),
     PushConst(u32),
     Pop,
     Dup,
@@ -1060,18 +1456,18 @@ pub enum VmInstr {
     Div,
     Mod,
     Neg,
-    BitOp(u8),
+    BitOp(BitOp),
     Not,
-    Cmp(u8),
+    Cmp(CmpOp),
     ToInt(IntWidth),
     ToStr,
     StrConcat(u16),
-    StrOp(u8),
+    StrOp(StrOp),
     NewList(u16),
     NewMap(u16),
     GetIndex,
     SetIndex,
-    ListOp(u8),
+    ListOp(ListOp),
     Jump(u32),
     JumpIfFalse(u32),
     JumpIfTrue(u32),
@@ -1096,7 +1492,7 @@ impl VmInstr {
             Self::PushNull => w.write_u8(0x01),
             Self::PushBool(b) => {
                 w.write_u8(0x02);
-                w.write_u8(u8::from(b != 0));
+                w.write_bool(b);
             }
             Self::PushConst(idx) => {
                 w.write_u8(0x03);
@@ -1141,12 +1537,12 @@ impl VmInstr {
             Self::Neg => w.write_u8(0x13),
             Self::BitOp(op) => {
                 w.write_u8(0x14);
-                w.write_u8(op);
+                w.write_u8(op.to_u8());
             }
             Self::Not => w.write_u8(0x15),
             Self::Cmp(op) => {
                 w.write_u8(0x16);
-                w.write_u8(op);
+                w.write_u8(op.to_u8());
             }
             Self::ToInt(width) => {
                 w.write_u8(0x17);
@@ -1159,7 +1555,7 @@ impl VmInstr {
             }
             Self::StrOp(op) => {
                 w.write_u8(0x1A);
-                w.write_u8(op);
+                w.write_u8(op.to_u8());
             }
             Self::NewList(count) => {
                 w.write_u8(0x1B);
@@ -1173,7 +1569,7 @@ impl VmInstr {
             Self::SetIndex => w.write_u8(0x1E),
             Self::ListOp(op) => {
                 w.write_u8(0x1F);
-                w.write_u8(op);
+                w.write_u8(op.to_u8());
             }
             Self::Jump(pc) => {
                 w.write_u8(0x20);
@@ -1226,13 +1622,14 @@ impl VmInstr {
             0x01 => Ok(Self::PushNull),
             0x02 => {
                 let b = r.read_u8()?;
-                if b > 1 {
-                    return Err(ContainerError::InvalidEnum {
+                match b {
+                    0 => Ok(Self::PushBool(false)),
+                    1 => Ok(Self::PushBool(true)),
+                    _ => Err(ContainerError::InvalidEnum {
                         kind: "PushBool",
                         value: b as u32,
-                    });
+                    }),
                 }
-                Ok(Self::PushBool(b))
             }
             0x03 => Ok(Self::PushConst(r.read_u32()?)),
             0x04 => Ok(Self::Pop),
@@ -1273,24 +1670,20 @@ impl VmInstr {
             0x12 => Ok(Self::Mod),
             0x13 => Ok(Self::Neg),
             0x14 => {
-                let op = r.read_u8()?;
-                if op > BIT_OP_MAX {
-                    return Err(ContainerError::InvalidEnum {
-                        kind: "BitOp",
-                        value: op as u32,
-                    });
-                }
+                let raw = r.read_u8()?;
+                let op = BitOp::from_u8(raw).ok_or(ContainerError::InvalidEnum {
+                    kind: "BitOp",
+                    value: raw as u32,
+                })?;
                 Ok(Self::BitOp(op))
             }
             0x15 => Ok(Self::Not),
             0x16 => {
-                let op = r.read_u8()?;
-                if op > CMP_OP_MAX {
-                    return Err(ContainerError::InvalidEnum {
-                        kind: "CmpOp",
-                        value: op as u32,
-                    });
-                }
+                let raw = r.read_u8()?;
+                let op = CmpOp::from_u8(raw).ok_or(ContainerError::InvalidEnum {
+                    kind: "CmpOp",
+                    value: raw as u32,
+                })?;
                 Ok(Self::Cmp(op))
             }
             0x17 => {
@@ -1304,13 +1697,11 @@ impl VmInstr {
             0x18 => Ok(Self::ToStr),
             0x19 => Ok(Self::StrConcat(r.read_u16()?)),
             0x1A => {
-                let op = r.read_u8()?;
-                if op > STR_OP_MAX {
-                    return Err(ContainerError::InvalidEnum {
-                        kind: "StrOp",
-                        value: op as u32,
-                    });
-                }
+                let raw = r.read_u8()?;
+                let op = StrOp::from_u8(raw).ok_or(ContainerError::InvalidEnum {
+                    kind: "StrOp",
+                    value: raw as u32,
+                })?;
                 Ok(Self::StrOp(op))
             }
             0x1B => Ok(Self::NewList(r.read_u16()?)),
@@ -1318,13 +1709,11 @@ impl VmInstr {
             0x1D => Ok(Self::GetIndex),
             0x1E => Ok(Self::SetIndex),
             0x1F => {
-                let op = r.read_u8()?;
-                if op > LIST_OP_MAX {
-                    return Err(ContainerError::InvalidEnum {
-                        kind: "ListOp",
-                        value: op as u32,
-                    });
-                }
+                let raw = r.read_u8()?;
+                let op = ListOp::from_u8(raw).ok_or(ContainerError::InvalidEnum {
+                    kind: "ListOp",
+                    value: raw as u32,
+                })?;
                 Ok(Self::ListOp(op))
             }
             0x20 => Ok(Self::Jump(r.read_u32()?)),
@@ -1384,12 +1773,21 @@ impl VmModule {
         Self::default()
     }
 
-    /// Encode this `VmModule` into standalone bytes (with `RSISVM\x01\0` magic header).
-    pub fn encode(&self) -> Vec<u8> {
+    /// Validate and encode this `VmModule` into standalone bytes (with `RSISVM\x01\0` magic header).
+    pub fn encode(&self) -> Result<Vec<u8>, ContainerError> {
+        self.validate()?;
         let mut w = CursorWriter::new();
         w.write_bytes(&VM_MODULE_MAGIC);
-        self.write_body(&mut w);
-        w.into_vec()
+        self.write_body(&mut w)?;
+        Ok(w.into_vec())
+    }
+
+    /// Encode this `VmModule` without invoking `self.validate()` (primarily for negative validation tests).
+    pub fn encode_unchecked(&self) -> Result<Vec<u8>, ContainerError> {
+        let mut w = CursorWriter::new();
+        w.write_bytes(&VM_MODULE_MAGIC);
+        self.write_body(&mut w)?;
+        Ok(w.into_vec())
     }
 
     /// Decode a standalone `VmModule` produced by [`Self::encode`].
@@ -1405,12 +1803,94 @@ impl VmModule {
                 "trailing bytes after VmModule body",
             ));
         }
+        module.validate()?;
         Ok(module)
     }
 
+    /// Validate bytecode structural cross-references: const-pool indices, function IDs,
+    /// jump/try target PCs, local slot bounds, and dynamic code target entries.
+    pub fn validate(&self) -> Result<(), ContainerError> {
+        let const_len = self.const_pool.len();
+        let func_len = self.functions.len();
+
+        for target in &self.code_targets {
+            match *target {
+                CodeTarget::Function(fid) => {
+                    if (fid as usize) >= func_len {
+                        return Err(ContainerError::InvalidLayout(
+                            "VmModule code_target references out-of-range function ID",
+                        ));
+                    }
+                }
+                CodeTarget::Label { func_id, pc } => {
+                    let Some(func) = self.functions.get(func_id as usize) else {
+                        return Err(ContainerError::InvalidLayout(
+                            "VmModule label code_target references out-of-range function ID",
+                        ));
+                    };
+                    if (pc as usize) > func.code.len() {
+                        return Err(ContainerError::InvalidLayout(
+                            "VmModule label code_target PC exceeds function code length",
+                        ));
+                    }
+                }
+            }
+        }
+
+        for func in &self.functions {
+            let code_len = func.code.len();
+            let max_locals = (func.local_count as usize).max(func.param_count as usize);
+            for instr in &func.code {
+                match *instr {
+                    VmInstr::PushConst(idx) => {
+                        if (idx as usize) >= const_len {
+                            return Err(ContainerError::InvalidLayout(
+                                "PushConst index exceeds VmModule const_pool length",
+                            ));
+                        }
+                    }
+                    VmInstr::LoadLocal(slot) | VmInstr::StoreLocal(slot) => {
+                        if (slot as usize) >= max_locals {
+                            return Err(ContainerError::InvalidLayout(
+                                "local slot index exceeds function local_count",
+                            ));
+                        }
+                    }
+                    VmInstr::Jump(pc)
+                    | VmInstr::JumpIfFalse(pc)
+                    | VmInstr::JumpIfTrue(pc)
+                    | VmInstr::TryPush(pc) => {
+                        if (pc as usize) > code_len {
+                            return Err(ContainerError::InvalidLayout(
+                                "branch/try target PC exceeds function code length",
+                            ));
+                        }
+                    }
+                    VmInstr::Call(fid, _) => {
+                        if (fid as usize) >= func_len {
+                            return Err(ContainerError::InvalidLayout(
+                                "Call target function ID out of range",
+                            ));
+                        }
+                    }
+                    VmInstr::HostCall(op, argc) => {
+                        if !op.arity().accepts(argc) {
+                            return Err(ContainerError::InvalidLayout(
+                                "HostCall argument count violates canonical HostOp ABI",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Write the `VmModule` body directly into an existing [`CursorWriter`].
-    pub(crate) fn write_body(&self, w: &mut CursorWriter) {
-        w.write_u32(self.const_pool.len() as u32);
+    pub(crate) fn write_body(&self, w: &mut CursorWriter) -> Result<(), ContainerError> {
+        w.try_write_count(self.const_pool.len(), "vm.const_pool")?;
         for val in &self.const_pool {
             match val {
                 ConstValue::Int(i) => {
@@ -1419,12 +1899,12 @@ impl VmModule {
                 }
                 ConstValue::Str(s) => {
                     w.write_u8(1);
-                    w.write_str(s);
+                    w.try_write_str(s)?;
                 }
             }
         }
 
-        w.write_u32(self.code_targets.len() as u32);
+        w.try_write_count(self.code_targets.len(), "vm.code_targets")?;
         for target in &self.code_targets {
             match *target {
                 CodeTarget::Function(func_id) => {
@@ -1439,17 +1919,18 @@ impl VmModule {
             }
         }
 
-        w.write_u32(self.functions.len() as u32);
+        w.try_write_count(self.functions.len(), "vm.functions")?;
         for func in &self.functions {
-            w.write_str(&func.name);
+            w.try_write_str(&func.name)?;
             w.write_u8(func.param_count);
             w.write_u16(func.local_count);
             w.write_u8(func.flags);
-            w.write_u32(func.code.len() as u32);
+            w.try_write_count(func.code.len(), "vm.function.code")?;
             for instr in &func.code {
                 instr.write_to(w);
             }
         }
+        Ok(())
     }
 
     /// Read the `VmModule` body from an existing [`CursorReader`] with strict safety caps.

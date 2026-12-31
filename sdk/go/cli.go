@@ -79,12 +79,16 @@ type BuildSectionStats struct {
 	FunctionCount             int   `json:"function_count"`
 	InstructionCount          int   `json:"instruction_count"`
 	LangCount                 int   `json:"lang_count"`
+	ConstCount                int   `json:"const_count"`
+	CodeTargetCount           int   `json:"code_target_count"`
+	CtlColorsCount            int   `json:"ctl_colors_count"`
 	ManifestUncompressedBytes int64 `json:"manifest_uncompressed_bytes"`
 }
 
 // BuildReport is the structured stdout JSON returned by `rsis sdk build`.
 type BuildReport struct {
 	Ok                    bool               `json:"ok"`
+	Protocol              string             `json:"protocol,omitempty"`
 	Frontend              string             `json:"frontend"`
 	OutPath               string             `json:"out_path"`
 	Target                string             `json:"target"`
@@ -116,12 +120,14 @@ type ValidationReport struct {
 
 // DoctorReport is the structured stdout JSON returned by `rsis sdk doctor`.
 type DoctorReport struct {
-	Ok             bool     `json:"ok"`
-	Version        string   `json:"version"`
-	Protocol       string   `json:"protocol"`
-	Executable     string   `json:"executable"`
-	StubsDir       string   `json:"stubsDir"`
-	AvailableStubs []string `json:"availableStubs"`
+	Ok                 bool            `json:"ok"`
+	Version            string          `json:"version"`
+	Protocol           string          `json:"protocol"`
+	SupportedProtocols []string        `json:"supportedProtocols,omitempty"`
+	Capabilities       map[string]bool `json:"capabilities,omitempty"`
+	Executable         string          `json:"executable"`
+	StubsDir           string          `json:"stubsDir"`
+	AvailableStubs     []string        `json:"availableStubs"`
 }
 
 // DumpIRReport is the structured stdout JSON returned by `rsis sdk dump-ir`.
@@ -144,8 +150,8 @@ type DumpIRReport struct {
 //  3. RSIS_EXECUTABLE environment variable
 //  4. "rsis" (or "rsis.exe" on Windows) on PATH
 func ResolveRsisExecutable(explicitPath string) (string, error) {
-	if explicitPath != "" {
-		return explicitPath, nil
+	if v := strings.TrimSpace(explicitPath); v != "" {
+		return v, nil
 	}
 	if v := strings.TrimSpace(os.Getenv("RSIS_BIN")); v != "" {
 		return v, nil
@@ -162,11 +168,49 @@ func ResolveRsisExecutable(explicitPath string) (string, error) {
 	return "", fmt.Errorf("rsis: executable not found (set RunOptions.RsisPath, RSIS_BIN, RSIS_EXECUTABLE, or add rsis to PATH)")
 }
 
-func firstOpt(opts []RunOptions) RunOptions {
-	if len(opts) > 0 {
-		return opts[0]
+// mergeRunOptions merges zero or more RunOptions left-to-right so later non-zero
+// fields cleanly override earlier ones rather than silently dropping opts[1:].
+func mergeRunOptions(opts []RunOptions) RunOptions {
+	var merged RunOptions
+	for _, o := range opts {
+		if o.RsisPath != "" {
+			merged.RsisPath = o.RsisPath
+		}
+		if o.Out != "" {
+			merged.Out = o.Out
+		}
+		if o.BaseDir != "" {
+			merged.BaseDir = o.BaseDir
+		}
+		if o.StubDir != "" {
+			merged.StubDir = o.StubDir
+		}
+		if o.Stub != "" {
+			merged.Stub = o.Stub
+		}
+		if o.Arch != "" {
+			merged.Arch = o.Arch
+		}
+		if o.Compressor != "" {
+			merged.Compressor = o.Compressor
+		}
+		if o.Solid != nil {
+			merged.Solid = o.Solid
+		}
+		if o.Level != nil {
+			merged.Level = o.Level
+		}
+		if o.DictSize != nil {
+			merged.DictSize = o.DictSize
+		}
+		if o.Reproducible {
+			merged.Reproducible = true
+		}
+		if o.WarningsAsErrors {
+			merged.WarningsAsErrors = true
+		}
 	}
-	return RunOptions{}
+	return merged
 }
 
 func buildRequest(spec InstallerSpec, opt RunOptions) SDKRequest {
@@ -201,7 +245,7 @@ func buildRequest(spec InstallerSpec, opt RunOptions) SDKRequest {
 
 // ToSDKRequestJSON encodes an InstallerSpec inside the versioned rsis-sdk/v1 wire envelope.
 func ToSDKRequestJSON(spec InstallerSpec, opts ...RunOptions) ([]byte, error) {
-	req := buildRequest(spec, firstOpt(opts))
+	req := buildRequest(spec, mergeRunOptions(opts))
 	return json.MarshalIndent(req, "", "  ")
 }
 
@@ -267,7 +311,7 @@ func parseFailureError(subcommand string, exitCode int, stdout, stderr []byte, f
 
 // Build compiles an InstallerSpec via `rsis sdk build`, piping rsis-sdk/v1 JSON over stdin.
 func Build(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*BuildReport, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	payload, err := ToSDKRequestJSON(spec, opt)
 	if err != nil {
 		return nil, err
@@ -319,7 +363,7 @@ func Build(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*BuildR
 // When semantic validation fails (exit code 1 with valid JSON report), it returns
 // the populated *ValidationReport (with Ok == false and Diagnostics) and a nil error.
 func Validate(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*ValidationReport, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	payload, err := ToSDKRequestJSON(spec, opt)
 	if err != nil {
 		return nil, err
@@ -351,7 +395,7 @@ func Validate(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*Val
 
 // DumpIR returns the compiled VM IR report via `rsis sdk dump-ir`.
 func DumpIR(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*DumpIRReport, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	payload, err := ToSDKRequestJSON(spec, opt)
 	if err != nil {
 		return nil, err
@@ -380,7 +424,7 @@ func DumpIR(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (*DumpI
 
 // DumpIRDisasm returns the human-readable VmModule disassembly via `rsis sdk dump-ir --disasm`.
 func DumpIRDisasm(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (string, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	payload, err := ToSDKRequestJSON(spec, opt)
 	if err != nil {
 		return "", err
@@ -401,7 +445,7 @@ func DumpIRDisasm(ctx context.Context, spec InstallerSpec, opts ...RunOptions) (
 
 // Doctor queries the rsis executable and stub environment via `rsis sdk doctor`.
 func Doctor(ctx context.Context, opts ...RunOptions) (*DoctorReport, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	var args []string
 	if opt.StubDir != "" {
 		args = append(args, "--stub-dir", opt.StubDir)
@@ -426,7 +470,7 @@ func Doctor(ctx context.Context, opts ...RunOptions) (*DoctorReport, error) {
 
 // Schema returns the combined Draft 2020-12 JSON Schema emitted by `rsis sdk schema`.
 func Schema(ctx context.Context, opts ...RunOptions) (string, error) {
-	opt := firstOpt(opts)
+	opt := mergeRunOptions(opts)
 	stdout, stderr, exitCode, runErr := invokeRSIS(ctx, "schema", nil, nil, opt)
 	if runErr != nil {
 		if ctx != nil && ctx.Err() != nil {

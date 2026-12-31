@@ -389,6 +389,12 @@ impl<R: Read> ZstdReader<R> {
         })
     }
 
+    /// Returns `true` if unconsumed input bytes remain in the internal read-ahead buffer.
+    #[inline]
+    pub fn has_buffered_trailing_input(&self) -> bool {
+        self.cursor < self.filled
+    }
+
     /// Unwrap and return the underlying reader.
     pub fn into_inner(self) -> R {
         self.source

@@ -477,6 +477,8 @@ fn repro_wave2_spec_security_lowering_and_validation() {
                 match_self: true,
                 spki_sha256: vec![Expr::str("aa".repeat(32))],
                 thumbprints: Vec::new(),
+                spki_sha256_list: None,
+                thumbprints_list: None,
                 require_timestamp: false,
             },
         });
@@ -491,6 +493,8 @@ fn repro_wave2_spec_security_lowering_and_validation() {
                 match_self: false,
                 spki_sha256: vec![Expr::str("aa".repeat(32))],
                 thumbprints: vec![Expr::str("bb".repeat(32))],
+                spki_sha256_list: None,
+                thumbprints_list: None,
                 require_timestamp: false,
             },
         });
@@ -514,7 +518,7 @@ fn repro_wave2_spec_security_lowering_and_validation() {
         let unit = lower_spec_with_base_dir(&spec, None).expect("lower MultiSzApp");
         assert_eq!(unit.install_assets.len(), 1);
         let raw = match &unit.install_assets[0].source {
-            rsis::ir::DatablockSource::Bytes(b) => b.clone(),
+            rsis::compiler::DatablockSource::Bytes(b) => b.clone(),
             _ => panic!("expected inline asset bytes for MultiSz"),
         };
         let mut expected = Vec::new();
@@ -819,4 +823,349 @@ fn repro_wave2_spec_security_lowering_and_validation() {
             "undefined Expr::Call target should be caught: {paths:?}"
         );
     }
+}
+
+#[test]
+fn review3_spec_001_to_007_confinement_sections_scoping_and_validation() {
+    use rsis::spec::{
+        lower_spec_with_base_dir, Expr, FileEntrySpec, IniEntrySpec, OverwriteModeSpec,
+        RegEntrySpec, RegRootSpec, RegValueKindSpec, ShortcutSpec, SpecLanguage, SpecSection,
+        Stmt, UninstallSpec,
+    };
+    use rsis::vm::VmInstr;
+
+    // SPEC-001: host read confinement rejects files outside allowed_read_roots,
+    // and validate_all rejects .. segments in dest/destDir/dirs/shortcuts/ini.
+    {
+        let allowed = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "do-not-read").unwrap();
+
+        let mut confined = InstallerSpec::new("ConfinedApp")
+            .with_allowed_read_roots(vec![allowed.path().to_path_buf()]);
+        confined.files.push(FileEntrySpec {
+            source: Some(secret.clone()),
+            inline_bytes: None,
+            inline_text: None,
+            dest: r"$INSTDIR\secret.txt".into(),
+            overwrite: OverwriteModeSpec::On,
+            reserve: false,
+            no_compress: false,
+            compress_level: None,
+            attributes: None,
+        });
+        assert!(
+            lower_spec_with_base_dir(&confined, Some(allowed.path())).is_err(),
+            "SPEC-001: host file outside allowed_read_roots must be rejected"
+        );
+
+        let mut bad_paths = InstallerSpec::new("BadDestPaths");
+        bad_paths.files.push(FileEntrySpec {
+            source: None,
+            inline_bytes: Some(vec![1]),
+            inline_text: None,
+            dest: r"$INSTDIR\..\escape.txt".into(),
+            overwrite: OverwriteModeSpec::On,
+            reserve: false,
+            no_compress: false,
+            compress_level: None,
+            attributes: None,
+        });
+        bad_paths.dirs.push(r"$INSTDIR\..\evil".into());
+        bad_paths.shortcuts.push(ShortcutSpec {
+            link: r"$DESKTOP\..\evil.lnk".into(),
+            target: r"$INSTDIR\app.exe".into(),
+            parameters: None,
+            icon_file: None,
+            icon_index: 0,
+            show_cmd: None,
+            hotkey: 0,
+            description: None,
+            no_working_dir: false,
+            remove_on_uninstall: false,
+        });
+        bad_paths.ini.push(IniEntrySpec {
+            file: r"$INSTDIR\..\evil.ini".into(),
+            section: "s".into(),
+            key: "k".into(),
+            value: "v".into(),
+            remove_on_uninstall: false,
+        });
+        let diags: Vec<String> = bad_paths.validate_all().into_iter().map(|d| d.path).collect();
+        assert!(diags.iter().any(|p| p == "files[0].dest"), "{diags:?}");
+        assert!(diags.iter().any(|p| p == "dirs[0]"), "{diags:?}");
+        assert!(diags.iter().any(|p| p == "shortcuts[0].link"), "{diags:?}");
+        assert!(diags.iter().any(|p| p == "ini[0].file"), "{diags:?}");
+    }
+
+    // SPEC-002: installTypes + top-level files + sections gives synthetic MAIN section all install types
+    {
+        let mut s = InstallerSpec::new("InstTypesMain");
+        s.install_types = vec!["Full".into(), "Minimal".into()];
+        s.files.push(FileEntrySpec {
+            source: None,
+            inline_bytes: Some(b"core".to_vec()),
+            inline_text: None,
+            dest: r"$INSTDIR\core.txt".into(),
+            overwrite: OverwriteModeSpec::On,
+            reserve: false,
+            no_compress: false,
+            compress_level: None,
+            attributes: None,
+        });
+        let mut extra = SpecSection::new("Extra");
+        extra.install_types = vec![1];
+        s.sections.push(extra);
+        let unit = lower_spec_with_base_dir(&s, None).expect("lower InstTypesMain");
+        assert!(unit.install_manifest.sections.len() >= 2);
+        let main_sec = &unit.install_manifest.sections[0];
+        assert_ne!(
+            main_sec.inst_types_mask & 0b11,
+            0,
+            "SPEC-002: synthetic MAIN section must be selected in install types"
+        );
+        assert_eq!(main_sec.inst_types_mask & 0b11, 0b11);
+    }
+
+    // SPEC-003: lexical block scoping prevents inner Let from overwriting outer local
+    {
+        let mut s = InstallerSpec::new("LexicalScopes");
+        s.steps = vec![
+            Stmt::Let {
+                name: "x".into(),
+                value: Expr::str("outer"),
+            },
+            Stmt::If {
+                cond: Expr::bool(true),
+                then_body: vec![
+                    Stmt::Let {
+                        name: "x".into(),
+                        value: Expr::str("inner"),
+                    },
+                    Stmt::DetailPrint {
+                        text: Expr::var("x"),
+                    },
+                ],
+                else_body: Vec::new(),
+            },
+            Stmt::DetailPrint {
+                text: Expr::var("x"),
+            },
+        ];
+        let unit = lower_spec_with_base_dir(&s, None).expect("lower LexicalScopes");
+        let sec_fn = &unit.install_manifest.vm.functions[0];
+        assert!(
+            sec_fn.local_count >= 2,
+            "SPEC-003: inner Let must allocate a distinct local slot (got local_count={})",
+            sec_fn.local_count
+        );
+    }
+
+    // SPEC-004: spec.variables initializers are emitted into uninstaller callbacks too
+    {
+        let mut s = InstallerSpec::new("UninstVars");
+        s.auto_uninstall = Some(true);
+        s.variables.insert("APP_CHANNEL".into(), "stable".into());
+        s.uninstall = Some(UninstallSpec {
+            enabled: true,
+            steps: vec![Stmt::DetailPrint {
+                text: Expr::var("APP_CHANNEL"),
+            }],
+            ..UninstallSpec::default()
+        });
+        let unit = lower_spec_with_base_dir(&s, None).expect("lower UninstVars");
+        let un_man = unit.uninstall_manifest.expect("uninstaller manifest");
+        let un_on_init = un_man.callbacks[rsis::common::CallbackKind::OnInit.as_index()]
+            .expect("SPEC-004: uninstaller must have .onInit initializing spec.variables");
+        let disasm = un_man.vm.functions[un_on_init as usize].code.clone();
+        assert!(
+            disasm.iter().any(|i| matches!(i, VmInstr::StoreGlobal(_))),
+            "SPEC-004: uninstaller .onInit must store spec.variables defaults"
+        );
+    }
+
+    // SPEC-007: invalid REG_BINARY hex and unknown ^Builtin rejected
+    {
+        let mut bad = InstallerSpec::new("BadRegAndBuiltin");
+        bad.registry.push(RegEntrySpec {
+            root: RegRootSpec::Hkcu,
+            subkey: r"Software\Bad".into(),
+            name: "Bin".into(),
+            kind: RegValueKindSpec::Binary,
+            value: "ZZ1".into(),
+            remove_on_uninstall: false,
+        });
+        let mut lang = SpecLanguage {
+            lang_id: 1033,
+            name: None,
+            font_name: None,
+            font_size: None,
+            rtl: false,
+            file: None,
+            strings: Default::default(),
+        };
+        lang.strings.insert("^NoSuchBuiltinKey".into(), "x".into());
+        bad.languages.push(lang);
+        let diags: Vec<String> = bad.validate_all().into_iter().map(|d| d.path).collect();
+        assert!(diags.iter().any(|p| p == "registry[0].value"), "{diags:?}");
+        assert!(
+            diags.iter().any(|p| p.contains("languages[0].strings")),
+            "{diags:?}"
+        );
+    }
+}
+
+#[test]
+fn pass2_spec_inline_text_unknown_fields_flat_enums_camelcase_ast_and_prelude() {
+    use rsis::prelude::*;
+    use rsis::spec::{Expr, LicenseForceSelectionSpec, SpecInstallColors, SpecLicenseBg, SupportedOsListSpec};
+
+    // 1. Native `inlineText` + `#RRGGBB` colors + ergonomic flat enums in TOML
+    let toml_doc = r##"
+schemaVersion = 1
+name = "ErgonomicApp"
+version = "1.0.0"
+outFile = "ergo.exe"
+uninstall = false
+
+[pe]
+dpiAware = true
+longPathAware = true
+supportedOs = ["Win8.1", "Win10"]
+
+[ui]
+theme = "mui2"
+accentColor = "#3B82F6"
+licenseBg = "#F8FAFC"
+installColors = { foreground = "#FFFFFF", background = "#111827" }
+spaceTexts = false
+
+[ui.license]
+text = "MIT License"
+forceSelection = "checkbox"
+
+[[files]]
+inlineText = "Hello native inlineText\n"
+dest = "$INSTDIR\\hello.txt"
+"##;
+    let spec = from_toml(toml_doc).expect("ergonomic TOML parses");
+    spec.validate().expect("ergonomic TOML validates");
+    assert_eq!(spec.files[0].inline_text.as_deref(), Some("Hello native inlineText\n"));
+    assert_eq!(spec.files[0].effective_inline_bytes().as_deref(), Some(b"Hello native inlineText\n".as_slice()));
+    assert_eq!(spec.ui.accent_color, Some(0x3B82F6));
+    assert_eq!(spec.ui.license_bg, Some(SpecLicenseBg::Rgb(0xF8FAFC)));
+    assert_eq!(
+        spec.ui.install_colors,
+        Some(SpecInstallColors::Custom {
+            foreground_rgb: 0xFFFFFF,
+            background_rgb: 0x111827
+        })
+    );
+    assert_eq!(
+        spec.pe.supported_os,
+        SupportedOsListSpec::Explicit(vec!["Win8.1".into(), "Win10".into()])
+    );
+    assert_eq!(
+        spec.ui.license.as_ref().unwrap().force_selection,
+        LicenseForceSelectionSpec::Checkbox { accept_text: None }
+    );
+    assert!(!spec.uninstall.as_ref().unwrap().enabled);
+
+    // 2. Mutual exclusion between `inlineText` and `source` / `inlineBytes`
+    let bad_file = from_toml(
+        r#"
+name = "Conflict"
+[[files]]
+inlineText = "abc"
+inlineBytes = [1, 2, 3]
+dest = "$INSTDIR\\x.txt"
+"#,
+    )
+    .expect("parses before validate");
+    let err = bad_file.validate().expect_err("must reject inlineText + inlineBytes");
+    assert!(err.to_string().contains("inlineText"), "got: {err}");
+
+    // 3. Strict unknown-field diagnostics with Levenshtein "did you mean" hints
+    let typo_err = from_toml(
+        r#"
+name = "TypoApp"
+outFil = "typo.exe"
+[ui]
+them = "mui2"
+"#,
+    )
+    .expect_err("unknown fields must fail");
+    let msg = typo_err.to_string();
+    assert!(msg.contains("outFil") && msg.contains("outFile"), "expected outFile hint, got: {msg}");
+    assert!(msg.contains("them") && msg.contains("theme"), "expected theme hint, got: {msg}");
+
+    // 4. Canonical `camelCase` serialized AST JSON + `snake_case` deserialization backward compat
+    let stmt = Stmt::DeleteFile {
+        path: Expr::str("$INSTDIR\\old.bin"),
+        reboot_ok: true,
+    };
+    let json_val = serde_json::to_value(&stmt).expect("serialize Stmt");
+    assert_eq!(json_val["rebootOk"], serde_json::Value::Bool(true));
+    assert!(json_val.get("reboot_ok").is_none());
+
+    let legacy_snake = r#"{
+        "type": "deleteFile",
+        "path": { "type": "str", "value": "$INSTDIR\\old.bin" },
+        "reboot_ok": true
+    }"#;
+    let parsed_legacy: Stmt = serde_json::from_str(legacy_snake).expect("legacy snake_case AST still parses");
+    assert_eq!(parsed_legacy, stmt);
+
+    // 5. Prelude builder ergonomics: lossless SectionBuilder, non-double-nested ScreenBuilder::layout, Page.on_show
+    let built_sec = SectionBuilder::new("Opt")
+        .file_text("hello", "$INSTDIR\\opt.txt")
+        .run(|ctx| {
+            ctx.detail_print(expr::template("Hi"));
+            let _ = Expr::from(7u32) + Expr::from(3i32);
+        })
+        .build_bundle();
+    assert!(!built_sec.section.steps.is_empty());
+
+    let inst = Installer::new("PreludeApp")
+        .arch(Arch::X64)
+        .compression(Codec::Zstd, Some(3))
+        .execution_level(ExecLevel::User)
+        .callbacks(|cb| cb.on_init(|ctx| { ctx.detail_print("init"); }))
+        .screen(|s| {
+            s.layout(|l| l.row(|r| r.label("lbl", "Hello")))
+                .on_show_inline(|ctx| { ctx.detail_print("shown"); })
+        })
+        .page(SpecPage::new(PageKind::InstFiles))
+        .build()
+        .expect("prelude builder valid");
+    // Root layout must be Row directly (NOT double-nested Column -> Row!)
+    match inst.ui.pages[0].layout.as_ref().expect("layout present") {
+        rsis::spec::SpecLayoutNode::Container(c) => {
+            assert_eq!(c.node_type, LayoutKind::Row, "layout must not double-wrap Row in Column");
+        }
+        other => panic!("expected Container, got {other:?}"),
+    }
+    assert!(!inst.ui.pages[0].on_show.is_empty(), "SpecPage.on_show must be populated");
+
+    // Inline onShow statements also deserialize from TOML directly onto SpecPage.on_show
+    let toml_on_show = from_toml(
+        r#"
+name = "OnShowApp"
+[[ui.pages]]
+kind = "welcome"
+[[ui.pages.onShow]]
+type = "detailPrint"
+text = { type = "str", value = "welcome shown" }
+[[ui.pages]]
+kind = "instFiles"
+[[sections]]
+name = "Main"
+[[sections.files]]
+dest = "$INSTDIR\\app.txt"
+inlineText = "ok"
+"#,
+    )
+    .expect("TOML page.onShow should parse");
+    assert_eq!(toml_on_show.ui.pages[0].on_show.len(), 1);
 }

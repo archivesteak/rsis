@@ -3,6 +3,109 @@
 // ============================================================================
 
 const EXPR_BRAND = Symbol.for("@rsis/sdk/ExprNode");
+const RAW_AST_BRAND = Symbol.for("@rsis/sdk/RawExprAst");
+
+function tagRawAst(node) {
+  if (node && typeof node === "object" && !Object.prototype.hasOwnProperty.call(node, RAW_AST_BRAND)) {
+    Object.defineProperty(node, RAW_AST_BRAND, { value: true, enumerable: false });
+  }
+  return node;
+}
+
+const EXACT_KEYS = (obj, allowed) => {
+  const keys = Object.keys(obj);
+  return keys.length === allowed.length && allowed.every((k) => Object.prototype.hasOwnProperty.call(obj, k));
+};
+
+const SUBSET_KEYS = (obj, required, allowed) => {
+  const keys = Object.keys(obj);
+  return (
+    required.every((k) => Object.prototype.hasOwnProperty.call(obj, k)) &&
+    keys.every((k) => allowed.includes(k))
+  );
+};
+
+function isRawExprAst(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (value[RAW_AST_BRAND] === true) return true;
+  if (typeof value.type !== "string" || !KNOWN_EXPR_TYPES.has(value.type)) return false;
+  switch (value.type) {
+    case "null":
+    case "isAdmin":
+    case "isWow64":
+    case "getOsVersion":
+      return EXACT_KEYS(value, ["type"]);
+    case "bool":
+      return EXACT_KEYS(value, ["type", "value"]) && typeof value.value === "boolean";
+    case "int":
+      return EXACT_KEYS(value, ["type", "value"]) && typeof value.value === "number";
+    case "str":
+    case "template":
+      return EXACT_KEYS(value, ["type", "value"]) && typeof value.value === "string";
+    case "var":
+    case "langStr":
+      return EXACT_KEYS(value, ["type", "name"]) && typeof value.name === "string";
+    case "builtin":
+    case "knownFolder":
+      return EXACT_KEYS(value, ["type", "id"]) && typeof value.id === "string";
+    case "list":
+      return EXACT_KEYS(value, ["type", "items"]) && Array.isArray(value.items);
+    case "map":
+      return (
+        EXACT_KEYS(value, ["type", "entries"]) &&
+        Boolean(value.entries) &&
+        typeof value.entries === "object" &&
+        !Array.isArray(value.entries)
+      );
+    case "unary":
+      return EXACT_KEYS(value, ["type", "op", "expr"]) && typeof value.op === "string";
+    case "binary":
+      return EXACT_KEYS(value, ["type", "op", "lhs", "rhs"]) && typeof value.op === "string";
+    case "index":
+      return EXACT_KEYS(value, ["type", "target", "index"]);
+    case "call":
+      return EXACT_KEYS(value, ["type", "func", "args"]) && typeof value.func === "string" && Array.isArray(value.args);
+    case "strOp":
+    case "listOp":
+      return EXACT_KEYS(value, ["type", "op", "args"]) && typeof value.op === "string" && Array.isArray(value.args);
+    case "fileExists":
+    case "dirExists":
+    case "getFileSize":
+    case "readTextFile":
+    case "readDir":
+    case "getSignerPublicKeyHash":
+    case "getSignerThumbprint":
+    case "getInstallerIdentity":
+      return EXACT_KEYS(value, ["type", "path"]);
+    case "getFullPath":
+      return SUBSET_KEYS(value, ["type", "path"], ["type", "path", "short_name", "shortName"]);
+    case "getEnv":
+    case "processRunning":
+      return EXACT_KEYS(value, ["type", "name"]);
+    case "expandEnv":
+      return EXACT_KEYS(value, ["type", "input"]);
+    case "regRead":
+      return SUBSET_KEYS(value, ["type", "root", "subkey", "name"], ["type", "root", "subkey", "name", "as_dword", "asDword"]);
+    case "iniRead":
+      return EXACT_KEYS(value, ["type", "file", "section", "key"]);
+    case "getWinVer":
+      return EXACT_KEYS(value, ["type", "field"]);
+    case "verifySignature":
+      return SUBSET_KEYS(
+        value,
+        ["type", "path"],
+        ["type", "path", "match_self", "matchSelf", "spki_sha256", "spkiSha256", "thumbprints", "require_timestamp", "requireTimestamp"],
+      );
+    case "uiGetControl":
+      return EXACT_KEYS(value, ["type", "id"]);
+    case "uiControlState":
+      return SUBSET_KEYS(value, ["type", "target", "action"], ["type", "target", "action", "args"]);
+    case "uiSendMessage":
+      return SUBSET_KEYS(value, ["type", "target", "msg"], ["type", "target", "msg", "w_param", "wParam", "l_param", "lParam"]);
+    default:
+      return false;
+  }
+}
 
 const KNOWN_EXPR_TYPES = new Set([
   "null",
@@ -97,7 +200,7 @@ export function toExpr(value) {
     return { type: "list", items: value.map(toExpr) };
   }
   if (typeof value === "object") {
-    if (typeof value.type === "string" && KNOWN_EXPR_TYPES.has(value.type)) {
+    if (isRawExprAst(value)) {
       return value;
     }
     const entries = {};
@@ -106,7 +209,7 @@ export function toExpr(value) {
         entries[k] = toExpr(v);
       }
     }
-    return { type: "map", entries };
+    return tagRawAst({ type: "map", entries });
   }
   throw new TypeError(`Unsupported value for RSIS Expr: ${typeof value}`);
 }
@@ -157,7 +260,7 @@ export class ExprNode {
   /** @param {Record<string, any>} node */
   constructor(node) {
     /** @private @readonly */
-    this._node = node;
+    this._node = tagRawAst(node);
     this[EXPR_BRAND] = true;
   }
 
@@ -182,6 +285,8 @@ export class ExprNode {
   strNe(rhs) { return binary("strNe", this, rhs); }
   strEqCi(rhs) { return binary("strEqCi", this, rhs); }
   strNeCi(rhs) { return binary("strNeCi", this, rhs); }
+  strictEq(rhs) { return binary("strictEq", this, rhs); }
+  strictNe(rhs) { return binary("strictNe", this, rhs); }
   and(rhs) { return binary("and", this, rhs); }
   or(rhs) { return binary("or", this, rhs); }
   not() { return unary("not", this); }
@@ -276,10 +381,10 @@ export const expr = {
       return new ExprNode({ type: "int", value: bigintToSafeInt(value) });
     }
     const num = Number(value);
-    if (!Number.isFinite(num)) {
-      throw new RangeError(`Cannot encode non-finite number as RSIS int Expr: ${value}`);
+    if (!Number.isFinite(num) || !Number.isInteger(num)) {
+      throw new RangeError(`RSIS int Expr requires a finite integer (got ${value}); use expr.str(...) or canvas float args for decimals`);
     }
-    return new ExprNode({ type: "int", value: Math.trunc(num) });
+    return new ExprNode({ type: "int", value: num });
   },
 
   /** Literal string. */
@@ -377,7 +482,7 @@ export const expr = {
     return new ExprNode({ type: "getFileSize", path: toPathExpr(path) });
   },
   fullPath(path, shortName = false) {
-    return new ExprNode({ type: "getFullPath", path: toPathExpr(path), short_name: Boolean(shortName) });
+    return new ExprNode({ type: "getFullPath", path: toPathExpr(path), shortName: Boolean(shortName) });
   },
   readTextFile(path) {
     return new ExprNode({ type: "readTextFile", path: toPathExpr(path) });
@@ -399,7 +504,7 @@ export const expr = {
       root: String(root),
       subkey: toExpr(subkey),
       name: toExpr(name),
-      as_dword: false,
+      asDword: false,
     });
   },
   regReadDword(root, subkey, name) {
@@ -408,7 +513,7 @@ export const expr = {
       root: String(root),
       subkey: toExpr(subkey),
       name: toExpr(name),
-      as_dword: true,
+      asDword: true,
     });
   },
   iniRead(file, section, key) {
@@ -456,8 +561,8 @@ export const expr = {
       type: "uiSendMessage",
       target: toExpr(target),
       msg: toExpr(msg),
-      w_param: toExpr(wParam),
-      l_param: toExpr(lParam),
+      wParam: toExpr(wParam),
+      lParam: toExpr(lParam),
     });
   },
 
@@ -465,21 +570,21 @@ export const expr = {
   verifySignature(path, options = {}) {
     return new ExprNode({
       type: "verifySignature",
-      path: toExpr(path),
-      match_self: Boolean(options.matchSelf ?? false),
-      spki_sha256: (options.spkiSha256 ?? []).map(toExpr),
+      path: toPathExpr(path),
+      matchSelf: Boolean(options.matchSelf ?? false),
+      spkiSha256: (options.spkiSha256 ?? []).map(toExpr),
       thumbprints: (options.thumbprints ?? []).map(toExpr),
-      require_timestamp: Boolean(options.requireTimestamp ?? false),
+      requireTimestamp: Boolean(options.requireTimestamp ?? false),
     });
   },
   signerSpki(path) {
-    return new ExprNode({ type: "getSignerPublicKeyHash", path: toExpr(path) });
+    return new ExprNode({ type: "getSignerPublicKeyHash", path: toPathExpr(path) });
   },
   signerThumbprint(path) {
-    return new ExprNode({ type: "getSignerThumbprint", path: toExpr(path) });
+    return new ExprNode({ type: "getSignerThumbprint", path: toPathExpr(path) });
   },
   installerIdentity(path) {
-    return new ExprNode({ type: "getInstallerIdentity", path: toExpr(path) });
+    return new ExprNode({ type: "getInstallerIdentity", path: toPathExpr(path) });
   },
 
   // ---- Shorthand Built-in Accessors ----

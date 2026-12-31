@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.concurrent.TimeUnit
 
 const val RSIS_SDK_PROTOCOL: String = "rsis-sdk/v1"
 const val RSIS_KOTLIN_SDK_VERSION: String = "0.1.0"
@@ -31,6 +32,8 @@ data class RsisBuildOptions(
     val dictSize: Int? = null,
     val reproducible: Boolean = false,
     val warningsAsErrors: Boolean = false,
+    val allowBatchShim: Boolean = false,
+    val timeoutMs: Long? = null,
     val sdkLanguage: String = "kotlin",
     val sdkVersion: String = RSIS_KOTLIN_SDK_VERSION
 ) {
@@ -62,7 +65,10 @@ data class SectionCompileStats(
     val functionCount: Int,
     val instructionCount: Int,
     val langCount: Int,
-    val manifestUncompressedBytes: Long
+    val manifestUncompressedBytes: Long,
+    val constCount: Int = 0,
+    val codeTargetCount: Int = 0,
+    val ctlColorsCount: Int = 0
 )
 
 data class BuildReport(
@@ -86,7 +92,8 @@ data class BuildReport(
     val uninstall: SectionCompileStats?,
     val warnings: List<String>,
     val echoes: List<String>,
-    val rawJson: String
+    val rawJson: String,
+    val protocol: String = RSIS_SDK_PROTOCOL
 )
 
 data class ValidationReport(
@@ -96,13 +103,30 @@ data class ValidationReport(
     val error: String? = null
 )
 
+data class DumpIrReport(
+    val protocol: String,
+    val frontend: String,
+    val target: String,
+    val codec: String,
+    val solid: Boolean,
+    val uniqueAssets: Int,
+    val deduplicatedAssets: Int,
+    val installManifest: Map<String, Any?>,
+    val uninstallManifest: Map<String, Any?>?,
+    val warnings: List<String>,
+    val echoes: List<String>,
+    val rawJson: String
+)
+
 data class DoctorReport(
     val ok: Boolean,
     val version: String,
     val protocol: String,
     val executable: String,
     val stubsDir: String?,
-    val availableStubs: List<String>
+    val availableStubs: List<String>,
+    val supportedProtocols: List<String> = listOf(RSIS_SDK_PROTOCOL),
+    val capabilities: Map<String, Boolean> = emptyMap()
 )
 
 class RsisSdkException(
@@ -146,11 +170,11 @@ object RsisCli {
         if (rsisPath != null) {
             return rsisPath
         }
-        val envBin = env["RSIS_BIN"]?.takeIf { it.isNotBlank() }
+        val envBin = env["RSIS_BIN"]?.trim()?.takeIf { it.isNotEmpty() }
         if (envBin != null) {
             return Paths.get(envBin)
         }
-        val envExec = env["RSIS_EXECUTABLE"]?.takeIf { it.isNotBlank() }
+        val envExec = env["RSIS_EXECUTABLE"]?.trim()?.takeIf { it.isNotEmpty() }
         if (envExec != null) {
             return Paths.get(envExec)
         }
@@ -159,8 +183,8 @@ object RsisCli {
         for (dir in pathVar.split(File.pathSeparatorChar)) {
             if (dir.isBlank()) continue
             for (name in candidates) {
-                val candidate = runCatching { Paths.get(dir, name) }.getOrNull() ?: continue
-                if (Files.isRegularFile(candidate)) {
+                val candidate = runCatching { Paths.get(dir.trim(), name) }.getOrNull() ?: continue
+                if (Files.isRegularFile(candidate) && (isWindows || Files.isExecutable(candidate))) {
                     return candidate
                 }
             }
@@ -190,6 +214,31 @@ object RsisCli {
         return JsonCodec.encode(envelope, pretty = pretty)
     }
 
+    /**
+     * Merges task/call-level [RsisBuildOptions] overrides into an existing serialized
+     * `rsis-sdk/v1` request JSON string's `options` object.
+     */
+    fun mergeOptionsIntoRequestJson(requestJson: String, options: RsisBuildOptions): String {
+        val root = LinkedHashMap(JsonCodec.parse(requestJson).asJsonObject())
+        val existingOpts = (root["options"] as? Map<*, *>)
+            ?.entries
+            ?.associateTo(LinkedHashMap<String, Any?>()) { (k, v) -> k.toString() to v }
+            ?: linkedMapOf()
+        options.out?.let { existingOpts["out"] = it.toString() }
+        options.baseDir?.let { existingOpts["baseDir"] = it.toString() }
+        options.stubDir?.let { existingOpts["stubDir"] = it.toString() }
+        options.stub?.let { existingOpts["stub"] = it.toString() }
+        options.arch?.let { existingOpts["arch"] = it.wireValue }
+        options.compressor?.let { existingOpts["compressor"] = it.wireValue }
+        options.solid?.let { existingOpts["solid"] = it }
+        options.level?.let { existingOpts["level"] = it }
+        options.dictSize?.let { existingOpts["dictSize"] = it }
+        if (options.reproducible) existingOpts["reproducible"] = true
+        if (options.warningsAsErrors) existingOpts["warningsAsErrors"] = true
+        root["options"] = existingOpts
+        return JsonCodec.encode(root, pretty = false)
+    }
+
     fun build(spec: InstallerSpec, options: RsisBuildOptions = RsisBuildOptions()): BuildReport =
         buildRequest(toSdkRequestJson(spec, options), options)
 
@@ -201,10 +250,20 @@ object RsisCli {
         options.stubDir?.let { args.addAll(listOf("--stub-dir", it.toString())) }
         options.stub?.let { args.addAll(listOf("--stub", it.toString())) }
         options.arch?.let { args.addAll(listOf("--arch", it.wireValue)) }
+        options.compressor?.let { args.addAll(listOf("--compressor", it.wireValue)) }
+        options.solid?.let { args.add(if (it) "--solid" else "--no-solid") }
+        options.level?.let { args.addAll(listOf("--level", it.toString())) }
+        options.dictSize?.let { args.addAll(listOf("--dict-size", it.toString())) }
         if (options.reproducible) args.add("--reproducible")
         if (options.warningsAsErrors) args.add("--warnings-as-errors")
 
-        val result = runProcess(args, requestJson, workingDir = null)
+        val result = runProcess(
+            args,
+            requestJson,
+            workingDir = null,
+            allowBatchShim = options.allowBatchShim,
+            timeoutMs = options.timeoutMs
+        )
         val parsed = tryParseObject(result.stdout)
 
         if (result.exitCode != 0 || parsed?.jsonBoolean("ok") == false) {
@@ -245,7 +304,8 @@ object RsisCli {
             uninstall = obj.jsonObject("uninstall")?.let(::parseSectionStats),
             warnings = obj.jsonStringList("warnings"),
             echoes = obj.jsonStringList("echoes"),
-            rawJson = result.stdout
+            rawJson = result.stdout,
+            protocol = obj.jsonString("protocol") ?: RSIS_SDK_PROTOCOL
         )
     }
 
@@ -257,7 +317,13 @@ object RsisCli {
         val args = mutableListOf(exe.toString(), "sdk", "validate", "--stdin")
         options.baseDir?.let { args.addAll(listOf("--base-dir", it.toString())) }
 
-        val result = runProcess(args, requestJson, workingDir = null)
+        val result = runProcess(
+            args,
+            requestJson,
+            workingDir = null,
+            allowBatchShim = options.allowBatchShim,
+            timeoutMs = options.timeoutMs
+        )
         if (result.exitCode != 0 && result.exitCode != 1) {
             val parsed = tryParseObject(result.stdout)
             val msg = parsed?.jsonString("error")
@@ -298,7 +364,13 @@ object RsisCli {
         options.baseDir?.let { args.addAll(listOf("--base-dir", it.toString())) }
         if (disasm) args.add("--disasm")
 
-        val result = runProcess(args, requestJson, workingDir = null)
+        val result = runProcess(
+            args,
+            requestJson,
+            workingDir = null,
+            allowBatchShim = options.allowBatchShim,
+            timeoutMs = options.timeoutMs
+        )
         if (result.exitCode != 0) {
             val parsed = tryParseObject(result.stdout)
             val msg = parsed?.jsonString("error")
@@ -311,6 +383,39 @@ object RsisCli {
             )
         }
         return result.stdout
+    }
+
+    /**
+     * Parses `rsis sdk dump-ir` JSON output into a typed [DumpIrReport].
+     */
+    fun dumpIrReport(
+        spec: InstallerSpec,
+        options: RsisBuildOptions = RsisBuildOptions()
+    ): DumpIrReport = dumpIrReportRequest(toSdkRequestJson(spec, options), options)
+
+    fun dumpIrReportRequest(
+        requestJson: String,
+        options: RsisBuildOptions = RsisBuildOptions()
+    ): DumpIrReport {
+        val raw = dumpIrRequest(requestJson, options, disasm = false)
+        val obj = tryParseObject(raw) ?: throw RsisSdkException(
+            message = "rsis sdk dump-ir returned invalid JSON",
+            rawOutput = raw
+        )
+        return DumpIrReport(
+            protocol = obj.jsonString("protocol") ?: RSIS_SDK_PROTOCOL,
+            frontend = obj.jsonString("frontend") ?: "",
+            target = obj.jsonString("target") ?: "",
+            codec = obj.jsonString("codec") ?: "",
+            solid = obj.jsonBoolean("solid") ?: false,
+            uniqueAssets = obj.jsonInt("unique_assets") ?: 0,
+            deduplicatedAssets = obj.jsonInt("deduplicated_assets") ?: 0,
+            installManifest = obj.jsonObject("install_manifest") ?: emptyMap(),
+            uninstallManifest = obj.jsonObject("uninstall_manifest"),
+            warnings = obj.jsonStringList("warnings"),
+            echoes = obj.jsonStringList("echoes"),
+            rawJson = raw
+        )
     }
 
     fun doctor(rsisPath: Path? = null, stubDir: Path? = null): DoctorReport {
@@ -331,13 +436,22 @@ object RsisCli {
             exitCode = result.exitCode,
             rawOutput = result.stdout
         )
+        val capsRaw = parsed.jsonObject("capabilities") ?: emptyMap()
+        val capabilities = LinkedHashMap<String, Boolean>().apply {
+            capsRaw.forEach { (k, v) -> if (v is Boolean) put(k, v) }
+        }
+        val supportedProtocols = parsed.jsonStringList("supportedProtocols").ifEmpty {
+            listOf(parsed.jsonString("protocol") ?: RSIS_SDK_PROTOCOL)
+        }
         return DoctorReport(
             ok = parsed.jsonBoolean("ok") ?: true,
             version = parsed.jsonString("version") ?: "",
             protocol = parsed.jsonString("protocol") ?: RSIS_SDK_PROTOCOL,
             executable = parsed.jsonString("executable") ?: exe.toString(),
             stubsDir = parsed.jsonString("stubsDir"),
-            availableStubs = parsed.jsonStringList("availableStubs")
+            availableStubs = parsed.jsonStringList("availableStubs"),
+            supportedProtocols = supportedProtocols,
+            capabilities = capabilities
         )
     }
 
@@ -373,7 +487,10 @@ object RsisCli {
         functionCount = obj.jsonInt("function_count") ?: 0,
         instructionCount = obj.jsonInt("instruction_count") ?: 0,
         langCount = obj.jsonInt("lang_count") ?: 0,
-        manifestUncompressedBytes = obj.jsonLong("manifest_uncompressed_bytes") ?: 0L
+        manifestUncompressedBytes = obj.jsonLong("manifest_uncompressed_bytes") ?: 0L,
+        constCount = obj.jsonInt("const_count") ?: 0,
+        codeTargetCount = obj.jsonInt("code_target_count") ?: 0,
+        ctlColorsCount = obj.jsonInt("ctl_colors_count") ?: 0
     )
 
     private fun tryParseObject(text: String): Map<String, Any?>? {
@@ -387,11 +504,34 @@ object RsisCli {
 
     private data class ProcessOutput(val exitCode: Int, val stdout: String, val stderr: String)
 
-    private fun runProcess(command: List<String>, stdinText: String?, workingDir: Path?): ProcessOutput {
-        val effectiveCommand = if (isWindowsHost() && command.isNotEmpty() &&
+    private fun runProcess(
+        command: List<String>,
+        stdinText: String?,
+        workingDir: Path?,
+        allowBatchShim: Boolean = false,
+        timeoutMs: Long? = null
+    ): ProcessOutput {
+        val isBatchShim = isWindowsHost() && command.isNotEmpty() &&
             (command[0].endsWith(".cmd", ignoreCase = true) || command[0].endsWith(".bat", ignoreCase = true))
-        ) {
-            listOf("cmd.exe", "/d", "/s", "/c") + command
+        val effectiveCommand = if (isBatchShim) {
+            if (!allowBatchShim) {
+                throw RsisSdkException(
+                    "Refusing to execute Windows batch shim '${command[0]}' via cmd.exe. " +
+                        "Provide a native rsis executable, or set allowBatchShim = true explicitly."
+                )
+            }
+            val forbidden = charArrayOf('\r', '\n', '\u0000', '&', '|', '<', '>', '^', '%', '!', '"')
+            for (arg in command) {
+                if (arg.indexOfAny(forbidden) >= 0) {
+                    throw RsisSdkException(
+                        "Refusing to pass unsafe cmd.exe metacharacter in batch shim argument: '$arg'"
+                    )
+                }
+            }
+            val quotedJoined = command.joinToString(" ") { arg ->
+                if (arg.isEmpty() || arg.any { it.isWhitespace() }) "\"$arg\"" else arg
+            }
+            listOf("cmd.exe", "/d", "/s", "/c", "\"$quotedJoined\"")
         } else {
             command
         }
@@ -429,9 +569,26 @@ object RsisCli {
             // Child process may exit early on CLI/protocol error before reading all stdin.
         }
 
-        val exitCode = proc.waitFor()
-        stdoutThread.join()
-        stderrThread.join()
+        val exitCode = try {
+            if (timeoutMs != null) {
+                if (!proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                    proc.waitFor(5, TimeUnit.SECONDS)
+                    throw RsisSdkException(
+                        "RSIS command timed out after ${timeoutMs}ms: ${command.firstOrNull()}"
+                    )
+                }
+                proc.exitValue()
+            } else {
+                proc.waitFor()
+            }
+        } catch (e: InterruptedException) {
+            proc.destroyForcibly()
+            Thread.currentThread().interrupt()
+            throw RsisSdkException("Interrupted while waiting for RSIS executable", cause = e)
+        }
+        stdoutThread.join(5_000)
+        stderrThread.join(5_000)
         return ProcessOutput(exitCode, stdoutBuf.toString(), stderrBuf.toString())
     }
 }

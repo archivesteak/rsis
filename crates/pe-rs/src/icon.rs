@@ -1,10 +1,12 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::{read_u32_at, write_u32_at, BinaryReader, BinaryWriter};
 use crate::error::{PeError, Result};
 use crate::pe::{calculate_pe_checksum, PeHeaders};
 use crate::resource::{
-    ResourceEditor, ANY_LANG_ID, DEFAULT_LANG_ID, MAIN_ICON_LAST_IMAGE, RT_GROUP_ICON, RT_ICON,
+    ResourceEditor, ALL_LANG_ID, ANY_LANG_ID, DEFAULT_LANG_ID, MAIN_ICON_LAST_IMAGE,
+    RT_GROUP_ICON, RT_ICON,
 };
 
 /// Hard ceiling for cumulative decoded image bytes across a single [`IconGroup`] (`128 MiB`).
@@ -17,7 +19,8 @@ pub const SIZEOF_FILE_ICON_GROUP_ENTRY: usize = 16;
 pub const SIZEOF_RSRC_ICON_GROUP_ENTRY: usize = 14;
 
 /// 12-byte icon image metadata shared by `.ico` `ICONDIRENTRY` and Win32 `GRPICONDIRENTRY`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct IconMeta {
     pub width: u8,
     pub height: u8,
@@ -313,9 +316,8 @@ impl IconGroup {
     }
 
     /// Serializes this `IconGroup` back to a standalone `.ico` file byte vector.
-    pub fn to_ico_bytes(&self) -> Vec<u8> {
+    pub fn to_ico_bytes(&self) -> Result<Vec<u8>> {
         self.try_to_ico_bytes()
-            .expect("IconGroup fits within .ico u16/u32 limits")
     }
 }
 
@@ -509,12 +511,15 @@ impl IconEditor {
             )));
         }
 
+        // Clear stale icon resources across ALL languages (including LANGID=0 / LANG_NEUTRAL)
+        // before writing the replacement icon under `lang_id`.
+        editor.delete_resource(RT_GROUP_ICON, main_icon_id, ALL_LANG_ID);
         let group1 = generate_icon_group(inst_icon, &order, true);
-        editor.update_resource(RT_GROUP_ICON, main_icon_id, lang_id, group1);
+        editor.try_update_resource(RT_GROUP_ICON, main_icon_id, lang_id, group1)?;
 
-        // Delete old main icon images 1..=MAIN_ICON_LAST_IMAGE (matches icon.cpp line 347)
+        // Delete old main icon images 1..=MAIN_ICON_LAST_IMAGE across all languages (matches icon.cpp line 347)
         for id in 1..=MAIN_ICON_LAST_IMAGE {
-            editor.delete_resource(RT_ICON, id, lang_id);
+            editor.delete_resource(RT_ICON, id, ALL_LANG_ID);
         }
 
         // Write new RT_ICON resources sized to max(inst_size, uninst_size)
@@ -525,7 +530,7 @@ impl IconEditor {
                 let copy_len = src.len().min(buf.len());
                 buf[..copy_len].copy_from_slice(&src[..copy_len]);
             }
-            editor.update_resource(RT_ICON, (pair.size_index + 1) as u16, lang_id, buf);
+            editor.try_update_resource(RT_ICON, (pair.size_index + 1) as u16, lang_id, buf)?;
         }
 
         Ok(())
@@ -822,10 +827,10 @@ impl IconEditor {
 
             entry.meta.write(&mut grp);
             grp.write_u16(free_id);
-            editor.update_resource(RT_ICON, free_id, lang_id, entry.data.clone());
+            editor.update_resource(RT_ICON, free_id, lang_id, entry.data.clone())?;
         }
 
-        editor.update_resource(RT_GROUP_ICON, group_id, lang_id, grp.into_vec());
+        editor.update_resource(RT_GROUP_ICON, group_id, lang_id, grp.into_vec())?;
         Ok(())
     }
 }

@@ -2,51 +2,93 @@ package rsis
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 )
 
 // InstallerBuilder fluently builds a complete RSIS InstallerSpec.
+// Construction errors (such as duplicate function names, duplicate RunScript calls,
+// or non-finite canvas floats) are accumulated as sticky errors instead of panicking;
+// inspect them with Err() / TryBuildSpec(), or let Build/Validate/DumpIR/ToSDKRequestJSON
+// return them automatically.
 type InstallerBuilder struct {
 	spec        InstallerSpec
 	synth       *funcSynthesizer
 	uninstSynth *funcSynthesizer
+	errs        *errSink
 }
 
 // NewInstaller creates a new InstallerBuilder with schemaVersion 1 and the given name.
 func NewInstaller(name string) *InstallerBuilder {
+	errs := &errSink{}
 	b := &InstallerBuilder{
 		spec: InstallerSpec{
 			SchemaVersion: 1,
 			Name:          name,
 		},
+		errs: errs,
 	}
-	b.synth = newFuncSynthesizer(&b.spec.Functions)
-	b.uninstSynth = newFuncSynthesizer(&b.spec.UninstallFunctions)
+	b.synth = newFuncSynthesizerWithErrs(&b.spec.Functions, errs)
+	b.uninstSynth = newFuncSynthesizerWithErrs(&b.spec.UninstallFunctions, errs)
 	return b
 }
 
-// BuildSpec returns the finalized InstallerSpec.
+// Err returns any sticky builder errors recorded while configuring this installer.
+func (b *InstallerBuilder) Err() error {
+	return b.errs.err()
+}
+
+// TryBuildSpec returns the finalized InstallerSpec along with any sticky builder error.
+func (b *InstallerBuilder) TryBuildSpec() (InstallerSpec, error) {
+	if err := b.Err(); err != nil {
+		return InstallerSpec{}, err
+	}
+	return b.spec, nil
+}
+
+// BuildSpec returns the finalized InstallerSpec. Call Err() or TryBuildSpec() to check
+// for sticky builder errors before compiling.
 func (b *InstallerBuilder) BuildSpec() InstallerSpec {
 	return b.spec
 }
 
 // Build compiles the installer via rsis sdk build.
 func (b *InstallerBuilder) Build(ctx context.Context, opts ...RunOptions) (*BuildReport, error) {
+	if err := b.Err(); err != nil {
+		return nil, err
+	}
 	return Build(ctx, b.spec, opts...)
 }
 
 // Validate validates the installer via rsis sdk validate.
 func (b *InstallerBuilder) Validate(ctx context.Context, opts ...RunOptions) (*ValidationReport, error) {
+	if err := b.Err(); err != nil {
+		return nil, err
+	}
 	return Validate(ctx, b.spec, opts...)
 }
 
 // DumpIR returns the compiled VM IR JSON report via rsis sdk dump-ir.
 func (b *InstallerBuilder) DumpIR(ctx context.Context, opts ...RunOptions) (*DumpIRReport, error) {
+	if err := b.Err(); err != nil {
+		return nil, err
+	}
 	return DumpIR(ctx, b.spec, opts...)
+}
+
+// DumpIRDisasm returns the human-readable VmModule disassembly via rsis sdk dump-ir --disasm.
+func (b *InstallerBuilder) DumpIRDisasm(ctx context.Context, opts ...RunOptions) (string, error) {
+	if err := b.Err(); err != nil {
+		return "", err
+	}
+	return DumpIRDisasm(ctx, b.spec, opts...)
 }
 
 // ToSDKRequestJSON serializes this installer inside an rsis-sdk/v1 wire envelope.
 func (b *InstallerBuilder) ToSDKRequestJSON(opts ...RunOptions) ([]byte, error) {
+	if err := b.Err(); err != nil {
+		return nil, err
+	}
 	return ToSDKRequestJSON(b.spec, opts...)
 }
 
@@ -257,15 +299,37 @@ func (b *InstallerBuilder) FileSpec(entry FileEntrySpec) *InstallerBuilder {
 	return b
 }
 
+// InlineText embeds UTF-8 text content directly into dest using (content, dest) order,
+// consistent with File(source, dest) and all other RSIS SDKs.
+func (b *InstallerBuilder) InlineText(content, dest string) *InstallerBuilder {
+	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineText: strPtr(content), Dest: dest})
+	return b
+}
+
+// InlineBytes embeds raw bytes directly into dest using (data, dest) order,
+// consistent with File(source, dest) and all other RSIS SDKs.
+func (b *InstallerBuilder) InlineBytes(data []byte, dest string) *InstallerBuilder {
+	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineBytes: ByteArrayPtr(data), Dest: dest})
+	return b
+}
+
+// InlineBase64 embeds base64-encoded bytes directly into dest using (base64Data, dest) order.
+func (b *InstallerBuilder) InlineBase64(base64Data, dest string) *InstallerBuilder {
+	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineBase64: strPtr(base64Data), Dest: dest})
+	return b
+}
+
+// Deprecated: FileText takes (dest, content), inverted relative to File(source, dest).
+// Prefer InlineText(content, dest) for unambiguous (source/content, dest) ordering.
 func (b *InstallerBuilder) FileText(dest, content string) *InstallerBuilder {
 	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineText: strPtr(content), Dest: dest})
 	return b
 }
 
+// Deprecated: FileBytes takes (dest, data), inverted relative to File(source, dest).
+// Prefer InlineBytes(data, dest) for unambiguous (source/data, dest) ordering.
 func (b *InstallerBuilder) FileBytes(dest string, data []byte) *InstallerBuilder {
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineBytes: ByteArray(cp), Dest: dest})
+	b.spec.Files = append(b.spec.Files, FileEntrySpec{InlineBytes: ByteArrayPtr(data), Dest: dest})
 	return b
 }
 
@@ -393,7 +457,8 @@ func (b *InstallerBuilder) StepsRaw(stmts ...Stmt) *InstallerBuilder {
 
 func (b *InstallerBuilder) RunScript(sb *ScriptBlock) *InstallerBuilder {
 	if b.spec.Run != nil {
-		panic("rsis: InstallerBuilder.RunScript called twice; only one $script block is allowed per run slot")
+		b.errs.add(fmt.Errorf("rsis: InstallerBuilder.RunScript called twice; only one $script block is allowed per run slot"))
+		return b
 	}
 	b.spec.Run = StepsFromScript(sb)
 	return b
@@ -409,7 +474,8 @@ func (b *InstallerBuilder) appendSteps(stmts []Stmt) {
 	}
 	if b.spec.Steps.Script != nil {
 		if b.spec.Run != nil {
-			panic("rsis: cannot append statement steps when both Steps($script) and Run are already set")
+			b.errs.add(fmt.Errorf("rsis: cannot append statement steps when both Steps($script) and Run are already set"))
+			return
 		}
 		// Preserve script block in Run and put native statements in Steps.
 		b.spec.Run = b.spec.Steps
@@ -532,37 +598,249 @@ func (b *InstallerBuilder) OnInstFailed(fn func(*ScriptBuilder)) *InstallerBuild
 	b.ensureCallbacks().OnInstFailed = b.callbackFromFn(fn)
 	return b
 }
+func (b *InstallerBuilder) OnInstFailedScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnInstFailed = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnInstFailedFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnInstFailed = CallFunc(name)
+	return b
+}
 func (b *InstallerBuilder) OnUserAbort(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnUserAbort = b.callbackFromFn(fn)
+	return b
+}
+func (b *InstallerBuilder) OnUserAbortScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnUserAbort = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnUserAbortFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnUserAbort = CallFunc(name)
 	return b
 }
 func (b *InstallerBuilder) OnGuiInit(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnGuiInit = b.callbackFromFn(fn)
 	return b
 }
+func (b *InstallerBuilder) OnGuiInitScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnGuiInit = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnGuiInitFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnGuiInit = CallFunc(name)
+	return b
+}
 func (b *InstallerBuilder) OnGuiEnd(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnGuiEnd = b.callbackFromFn(fn)
+	return b
+}
+func (b *InstallerBuilder) OnGuiEndScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnGuiEnd = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnGuiEndFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnGuiEnd = CallFunc(name)
 	return b
 }
 func (b *InstallerBuilder) OnMouseOverSection(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnMouseOverSection = b.callbackFromFn(fn)
 	return b
 }
+func (b *InstallerBuilder) OnMouseOverSectionScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnMouseOverSection = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnMouseOverSectionFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnMouseOverSection = CallFunc(name)
+	return b
+}
 func (b *InstallerBuilder) OnVerifyInstDir(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnVerifyInstDir = b.callbackFromFn(fn)
+	return b
+}
+func (b *InstallerBuilder) OnVerifyInstDirScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnVerifyInstDir = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnVerifyInstDirFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnVerifyInstDir = CallFunc(name)
 	return b
 }
 func (b *InstallerBuilder) OnSelChange(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnSelChange = b.callbackFromFn(fn)
 	return b
 }
+func (b *InstallerBuilder) OnSelChangeScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnSelChange = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnSelChangeFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnSelChange = CallFunc(name)
+	return b
+}
 func (b *InstallerBuilder) OnRebootFailed(fn func(*ScriptBuilder)) *InstallerBuilder {
 	b.ensureCallbacks().OnRebootFailed = b.callbackFromFn(fn)
 	return b
 }
-func (b *InstallerBuilder) UninstallCallbacks(fn func(*CallbacksSpec, *funcSynthesizer)) *InstallerBuilder {
+func (b *InstallerBuilder) OnRebootFailedScript(sb *ScriptBlock) *InstallerBuilder {
+	b.ensureCallbacks().OnRebootFailed = CallScript(sb)
+	return b
+}
+func (b *InstallerBuilder) OnRebootFailedFunc(name string) *InstallerBuilder {
+	b.ensureCallbacks().OnRebootFailed = CallFunc(name)
+	return b
+}
+
+// Callbacks fluently configures installer lifecycle callbacks via CallbacksBuilder.
+func (b *InstallerBuilder) Callbacks(fn func(*CallbacksBuilder)) *InstallerBuilder {
 	if fn != nil {
-		fn(b.ensureUninstCallbacks(), b.uninstSynth)
+		fn(&CallbacksBuilder{spec: b.ensureCallbacks(), synth: b.synth})
+	}
+	return b
+}
+// CallbacksBuilder fluently configures installer or uninstaller lifecycle callbacks.
+type CallbacksBuilder struct {
+	spec  *CallbacksSpec
+	synth *funcSynthesizer
+}
+
+func (c *CallbacksBuilder) Spec() *CallbacksSpec {
+	return c.spec
+}
+
+func (c *CallbacksBuilder) callbackFromFn(fn func(*ScriptBuilder)) *CallbackAction {
+	if fn == nil {
+		return nil
+	}
+	sub := newScriptWithSynth(c.synth)
+	fn(sub)
+	return CallStmts(sub.Build()...)
+}
+
+func (c *CallbacksBuilder) OnInit(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnInit = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnInitScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnInit = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnInitFunc(name string) *CallbacksBuilder {
+	c.spec.OnInit = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnInstSuccess(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnInstSuccess = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnInstSuccessScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnInstSuccess = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnInstSuccessFunc(name string) *CallbacksBuilder {
+	c.spec.OnInstSuccess = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnInstFailed(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnInstFailed = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnInstFailedScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnInstFailed = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnInstFailedFunc(name string) *CallbacksBuilder {
+	c.spec.OnInstFailed = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnUserAbort(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnUserAbort = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnUserAbortScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnUserAbort = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnUserAbortFunc(name string) *CallbacksBuilder {
+	c.spec.OnUserAbort = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiInit(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnGuiInit = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiInitScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnGuiInit = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiInitFunc(name string) *CallbacksBuilder {
+	c.spec.OnGuiInit = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiEnd(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnGuiEnd = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiEndScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnGuiEnd = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnGuiEndFunc(name string) *CallbacksBuilder {
+	c.spec.OnGuiEnd = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnMouseOverSection(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnMouseOverSection = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnMouseOverSectionScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnMouseOverSection = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnMouseOverSectionFunc(name string) *CallbacksBuilder {
+	c.spec.OnMouseOverSection = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnVerifyInstDir(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnVerifyInstDir = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnVerifyInstDirScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnVerifyInstDir = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnVerifyInstDirFunc(name string) *CallbacksBuilder {
+	c.spec.OnVerifyInstDir = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnSelChange(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnSelChange = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnSelChangeScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnSelChange = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnSelChangeFunc(name string) *CallbacksBuilder {
+	c.spec.OnSelChange = CallFunc(name)
+	return c
+}
+func (c *CallbacksBuilder) OnRebootFailed(fn func(*ScriptBuilder)) *CallbacksBuilder {
+	c.spec.OnRebootFailed = c.callbackFromFn(fn)
+	return c
+}
+func (c *CallbacksBuilder) OnRebootFailedScript(sb *ScriptBlock) *CallbacksBuilder {
+	c.spec.OnRebootFailed = CallScript(sb)
+	return c
+}
+func (c *CallbacksBuilder) OnRebootFailedFunc(name string) *CallbacksBuilder {
+	c.spec.OnRebootFailed = CallFunc(name)
+	return c
+}
+
+func (b *InstallerBuilder) UninstallCallbacks(fn func(*CallbacksBuilder)) *InstallerBuilder {
+	if fn != nil {
+		fn(&CallbacksBuilder{spec: b.ensureUninstCallbacks(), synth: b.uninstSynth})
 	}
 	return b
 }
@@ -573,16 +851,24 @@ func (b *InstallerBuilder) UninstallCallbacks(fn func(*CallbacksSpec, *funcSynth
 type SectionBuilder struct {
 	spec  SectionSpec
 	synth *funcSynthesizer
+	errs  *errSink
 }
 
 func NewSection(name string) *SectionBuilder {
-	return &SectionBuilder{spec: SectionSpec{Name: name}}
+	return &SectionBuilder{spec: SectionSpec{Name: name}, errs: &errSink{}}
 }
 
 func newSectionWithSynth(name string, synth *funcSynthesizer) *SectionBuilder {
-	return &SectionBuilder{spec: SectionSpec{Name: name}, synth: synth}
+	var errs *errSink
+	if synth != nil && synth.errs != nil {
+		errs = synth.errs
+	} else {
+		errs = &errSink{}
+	}
+	return &SectionBuilder{spec: SectionSpec{Name: name}, synth: synth, errs: errs}
 }
 
+func (s *SectionBuilder) Err() error         { return s.errs.err() }
 func (s *SectionBuilder) Build() SectionSpec { return s.spec }
 
 func (s *SectionBuilder) ID(id string) *SectionBuilder            { s.spec.ID = id; return s }
@@ -615,15 +901,37 @@ func (s *SectionBuilder) FileSpec(entry FileEntrySpec) *SectionBuilder {
 	return s
 }
 
+// InlineText embeds UTF-8 text content directly into dest using (content, dest) order,
+// consistent with File(source, dest) and all other RSIS SDKs.
+func (s *SectionBuilder) InlineText(content, dest string) *SectionBuilder {
+	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineText: strPtr(content), Dest: dest})
+	return s
+}
+
+// InlineBytes embeds raw bytes directly into dest using (data, dest) order,
+// consistent with File(source, dest) and all other RSIS SDKs.
+func (s *SectionBuilder) InlineBytes(data []byte, dest string) *SectionBuilder {
+	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineBytes: ByteArrayPtr(data), Dest: dest})
+	return s
+}
+
+// InlineBase64 embeds base64-encoded bytes directly into dest using (base64Data, dest) order.
+func (s *SectionBuilder) InlineBase64(base64Data, dest string) *SectionBuilder {
+	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineBase64: strPtr(base64Data), Dest: dest})
+	return s
+}
+
+// Deprecated: FileText takes (dest, content), inverted relative to File(source, dest).
+// Prefer InlineText(content, dest) for unambiguous (source/content, dest) ordering.
 func (s *SectionBuilder) FileText(dest, content string) *SectionBuilder {
 	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineText: strPtr(content), Dest: dest})
 	return s
 }
 
+// Deprecated: FileBytes takes (dest, data), inverted relative to File(source, dest).
+// Prefer InlineBytes(data, dest) for unambiguous (source/data, dest) ordering.
 func (s *SectionBuilder) FileBytes(dest string, data []byte) *SectionBuilder {
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineBytes: ByteArray(cp), Dest: dest})
+	s.spec.Files = append(s.spec.Files, FileEntrySpec{InlineBytes: ByteArrayPtr(data), Dest: dest})
 	return s
 }
 
@@ -712,6 +1020,10 @@ func (s *SectionBuilder) Steps(fn func(*ScriptBuilder)) *SectionBuilder {
 	if s.spec.Steps == nil {
 		s.spec.Steps = StepsFromStmts(stmts...)
 	} else if s.spec.Steps.Script != nil {
+		if s.spec.Run != nil {
+			s.errs.add(fmt.Errorf("rsis: cannot append statement steps when both Steps($script) and Run are already set on section"))
+			return s
+		}
 		s.spec.Run = s.spec.Steps
 		s.spec.Steps = StepsFromStmts(stmts...)
 	} else {
@@ -728,7 +1040,8 @@ func (s *SectionBuilder) StepsRaw(stmts ...Stmt) *SectionBuilder {
 		s.spec.Steps = StepsFromStmts(stmts...)
 	} else if s.spec.Steps.Script != nil {
 		if s.spec.Run != nil {
-			panic("rsis: cannot append statement steps when both Steps($script) and Run are already set on section")
+			s.errs.add(fmt.Errorf("rsis: cannot append statement steps when both Steps($script) and Run are already set on section"))
+			return s
 		}
 		s.spec.Run = s.spec.Steps
 		s.spec.Steps = StepsFromStmts(stmts...)
@@ -740,7 +1053,8 @@ func (s *SectionBuilder) StepsRaw(stmts ...Stmt) *SectionBuilder {
 
 func (s *SectionBuilder) RunScript(sb *ScriptBlock) *SectionBuilder {
 	if s.spec.Run != nil {
-		panic("rsis: SectionBuilder.RunScript called twice; only one $script block is allowed per run slot")
+		s.errs.add(fmt.Errorf("rsis: SectionBuilder.RunScript called twice; only one $script block is allowed per run slot"))
+		return s
 	}
 	s.spec.Run = StepsFromScript(sb)
 	return s
@@ -848,7 +1162,7 @@ func (a *ArpBuilder) HelpLink(s string) *ArpBuilder                   { a.spec.H
 func (a *ArpBuilder) URLUpdateInfo(s string) *ArpBuilder              { a.spec.URLUpdateInfo = s; return a }
 func (a *ArpBuilder) Contact(s string) *ArpBuilder                    { a.spec.Contact = s; return a }
 func (a *ArpBuilder) Comments(s string) *ArpBuilder                   { a.spec.Comments = s; return a }
-func (a *ArpBuilder) EstimatedSizeKb(kb uint32) *ArpBuilder           { a.spec.EstimatedSizeKb = u32Ptr(kb); return a }
+func (a *ArpBuilder) EstimatedSizeKb(kb uint64) *ArpBuilder           { a.spec.EstimatedSizeKb = u64Ptr(kb); return a }
 func (a *ArpBuilder) NoModify(v bool) *ArpBuilder                     { a.spec.NoModify = boolPtr(v); return a }
 func (a *ArpBuilder) NoRepair(v bool) *ArpBuilder                     { a.spec.NoRepair = boolPtr(v); return a }
 
@@ -857,15 +1171,23 @@ func (a *ArpBuilder) NoRepair(v bool) *ArpBuilder                     { a.spec.N
 type UninstallBuilder struct {
 	spec  UninstallSpec
 	synth *funcSynthesizer
+	errs  *errSink
 }
 
 func newUninstallBuilderWithSynth(spec *UninstallSpec, synth *funcSynthesizer) *UninstallBuilder {
-	if spec == nil {
-		return &UninstallBuilder{spec: UninstallSpec{}, synth: synth}
+	var errs *errSink
+	if synth != nil && synth.errs != nil {
+		errs = synth.errs
+	} else {
+		errs = &errSink{}
 	}
-	return &UninstallBuilder{spec: *spec, synth: synth}
+	if spec == nil {
+		return &UninstallBuilder{spec: UninstallSpec{}, synth: synth, errs: errs}
+	}
+	return &UninstallBuilder{spec: *spec, synth: synth, errs: errs}
 }
 
+func (u *UninstallBuilder) Err() error                                        { return u.errs.err() }
 func (u *UninstallBuilder) Build() UninstallSpec                              { return u.spec }
 func (u *UninstallBuilder) Enabled(v bool) *UninstallBuilder                  { u.spec.Enabled = boolPtr(v); return u }
 func (u *UninstallBuilder) AutoUninstall(v bool) *UninstallBuilder            { u.spec.AutoUninstall = boolPtr(v); return u }
@@ -884,7 +1206,8 @@ func (u *UninstallBuilder) Steps(fn func(*ScriptBuilder)) *UninstallBuilder {
 		u.spec.Steps = StepsFromStmts(stmts...)
 	} else if u.spec.Steps.Script != nil {
 		if u.spec.Run != nil {
-			panic("rsis: cannot append statement steps when both Steps($script) and Run are already set on uninstall")
+			u.errs.add(fmt.Errorf("rsis: cannot append statement steps when both Steps($script) and Run are already set on uninstall"))
+			return u
 		}
 		u.spec.Run = u.spec.Steps
 		u.spec.Steps = StepsFromStmts(stmts...)
@@ -896,7 +1219,8 @@ func (u *UninstallBuilder) Steps(fn func(*ScriptBuilder)) *UninstallBuilder {
 
 func (u *UninstallBuilder) RunScript(sb *ScriptBlock) *UninstallBuilder {
 	if u.spec.Run != nil {
-		panic("rsis: UninstallBuilder.RunScript called twice; only one $script block is allowed per run slot")
+		u.errs.add(fmt.Errorf("rsis: UninstallBuilder.RunScript called twice; only one $script block is allowed per run slot"))
+		return u
 	}
 	u.spec.Run = StepsFromScript(sb)
 	return u

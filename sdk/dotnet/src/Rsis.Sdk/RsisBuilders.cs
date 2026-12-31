@@ -264,7 +264,7 @@ public sealed class ScreenBuilder
     /// <summary>Sets the page kind.</summary>
     public ScreenBuilder Kind(PageKind kind) { _page.Kind = kind; return this; }
     /// <summary>Sets a custom dialog resource ID.</summary>
-    public ScreenBuilder DlgId(ushort dlgId) { _page.DlgId = dlgId; return this; }
+    public ScreenBuilder DlgId(int dlgId) { _page.DlgId = dlgId; return this; }
     /// <summary>Sets the page caption override.</summary>
     public ScreenBuilder Caption(string caption) { _page.Caption = caption; return this; }
     /// <summary>Sets the header title and optional subtitle.</summary>
@@ -304,14 +304,14 @@ public sealed class ScreenBuilder
         return this;
     }
 
-    /// <summary>Registers a page create handler via synthesized function.</summary>
+    /// <summary>Registers a page create handler via synthesized function (canonical <c>preFunc</c>).</summary>
     public ScreenBuilder OnCreate(Action<ScriptBuilder> handler)
     {
-        _page.OnCreate = CallbackAction.FromFunction(_registry.RegisterGenerated("page_onCreate", handler));
+        _page.PreFunc = _registry.RegisterGenerated("page_onCreate", handler);
         return this;
     }
-    /// <summary>Binds a named page create handler.</summary>
-    public ScreenBuilder OnCreate(string functionName) { _page.OnCreate = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Binds a named page create handler (canonical <c>preFunc</c>).</summary>
+    public ScreenBuilder OnCreate(string functionName) { _page.PreFunc = functionName; return this; }
     /// <summary>Binds a portable <c>$script</c> page create handler.</summary>
     public ScreenBuilder OnCreateScript(string code, IDictionary<string, object?>? bindings = null)
     {
@@ -319,14 +319,14 @@ public sealed class ScreenBuilder
         return this;
     }
 
-    /// <summary>Registers a page show handler via synthesized function.</summary>
+    /// <summary>Registers a page show handler via synthesized function (canonical <c>showFunc</c>).</summary>
     public ScreenBuilder OnShow(Action<ScriptBuilder> handler)
     {
-        _page.OnShow = CallbackAction.FromFunction(_registry.RegisterGenerated("page_onShow", handler));
+        _page.ShowFunc = _registry.RegisterGenerated("page_onShow", handler);
         return this;
     }
-    /// <summary>Binds a named page show handler.</summary>
-    public ScreenBuilder OnShow(string functionName) { _page.OnShow = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Binds a named page show handler (canonical <c>showFunc</c>).</summary>
+    public ScreenBuilder OnShow(string functionName) { _page.ShowFunc = functionName; return this; }
     /// <summary>Binds a portable <c>$script</c> page show handler.</summary>
     public ScreenBuilder OnShowScript(string code, IDictionary<string, object?>? bindings = null)
     {
@@ -334,14 +334,14 @@ public sealed class ScreenBuilder
         return this;
     }
 
-    /// <summary>Registers a page leave handler via synthesized function.</summary>
+    /// <summary>Registers a page leave handler via synthesized function (canonical <c>leaveFunc</c>).</summary>
     public ScreenBuilder OnLeave(Action<ScriptBuilder> handler)
     {
-        _page.OnLeave = CallbackAction.FromFunction(_registry.RegisterGenerated("page_onLeave", handler));
+        _page.LeaveFunc = _registry.RegisterGenerated("page_onLeave", handler);
         return this;
     }
-    /// <summary>Binds a named page leave handler.</summary>
-    public ScreenBuilder OnLeave(string functionName) { _page.OnLeave = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Binds a named page leave handler (canonical <c>leaveFunc</c>).</summary>
+    public ScreenBuilder OnLeave(string functionName) { _page.LeaveFunc = functionName; return this; }
     /// <summary>Binds a portable <c>$script</c> page leave handler.</summary>
     public ScreenBuilder OnLeaveScript(string code, IDictionary<string, object?>? bindings = null)
     {
@@ -782,6 +782,25 @@ public sealed class SectionBuilder
         return this;
     }
 
+    /// <summary>Adds a base64-encoded inline binary file (<c>inlineBase64</c>).</summary>
+    public SectionBuilder FileBase64(
+        string base64Data,
+        string dest,
+        OverwriteMode overwrite = OverwriteMode.On,
+        bool reserve = false,
+        bool noCompress = false)
+    {
+        _section.Files.Add(new FileEntrySpec
+        {
+            InlineBase64 = base64Data,
+            Dest = dest,
+            Overwrite = overwrite,
+            Reserve = reserve,
+            NoCompress = noCompress,
+        });
+        return this;
+    }
+
     /// <summary>Adds a recursive file glob.</summary>
     public SectionBuilder FilesGlob(
         string baseDir,
@@ -1005,7 +1024,7 @@ public sealed class ArpBuilder
     /// <summary>Sets comments text.</summary>
     public ArpBuilder Comments(string value) { _spec.Comments = value; return this; }
     /// <summary>Sets estimated size in KiB.</summary>
-    public ArpBuilder EstimatedSizeKb(uint kb) { _spec.EstimatedSizeKb = kb; return this; }
+    public ArpBuilder EstimatedSizeKb(ulong kb) { _spec.EstimatedSizeKb = kb; return this; }
     /// <summary>Sets <c>NoModify</c> flag.</summary>
     public ArpBuilder NoModify(bool value = true) { _spec.NoModify = value; return this; }
     /// <summary>Sets <c>NoRepair</c> flag.</summary>
@@ -1130,24 +1149,71 @@ public sealed class CallbacksBuilder
 
     /// <summary>Sets <c>onInit</c>.</summary>
     public CallbacksBuilder OnInit(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnInit = v, handler);
+    /// <summary>Sets <c>onInit</c> to a named function.</summary>
+    public CallbacksBuilder OnInit(string functionName) { _callbacks.OnInit = CallbackAction.FromFunction(functionName); return this; }
     /// <summary>Sets <c>onInit</c> to a portable <c>$script</c> block.</summary>
     public CallbacksBuilder OnInitScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnInit = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onInstSuccess</c>.</summary>
     public CallbacksBuilder OnInstSuccess(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnInstSuccess = v, handler);
+    /// <summary>Sets <c>onInstSuccess</c> to a named function.</summary>
+    public CallbacksBuilder OnInstSuccess(string functionName) { _callbacks.OnInstSuccess = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onInstSuccess</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnInstSuccessScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnInstSuccess = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onInstFailed</c>.</summary>
     public CallbacksBuilder OnInstFailed(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnInstFailed = v, handler);
+    /// <summary>Sets <c>onInstFailed</c> to a named function.</summary>
+    public CallbacksBuilder OnInstFailed(string functionName) { _callbacks.OnInstFailed = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onInstFailed</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnInstFailedScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnInstFailed = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onUserAbort</c>.</summary>
     public CallbacksBuilder OnUserAbort(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnUserAbort = v, handler);
+    /// <summary>Sets <c>onUserAbort</c> to a named function.</summary>
+    public CallbacksBuilder OnUserAbort(string functionName) { _callbacks.OnUserAbort = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onUserAbort</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnUserAbortScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnUserAbort = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onGuiInit</c>.</summary>
     public CallbacksBuilder OnGuiInit(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnGuiInit = v, handler);
+    /// <summary>Sets <c>onGuiInit</c> to a named function.</summary>
+    public CallbacksBuilder OnGuiInit(string functionName) { _callbacks.OnGuiInit = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onGuiInit</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnGuiInitScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnGuiInit = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onGuiEnd</c>.</summary>
     public CallbacksBuilder OnGuiEnd(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnGuiEnd = v, handler);
+    /// <summary>Sets <c>onGuiEnd</c> to a named function.</summary>
+    public CallbacksBuilder OnGuiEnd(string functionName) { _callbacks.OnGuiEnd = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onGuiEnd</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnGuiEndScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnGuiEnd = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onMouseOverSection</c>.</summary>
     public CallbacksBuilder OnMouseOverSection(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnMouseOverSection = v, handler);
+    /// <summary>Sets <c>onMouseOverSection</c> to a named function.</summary>
+    public CallbacksBuilder OnMouseOverSection(string functionName) { _callbacks.OnMouseOverSection = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onMouseOverSection</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnMouseOverSectionScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnMouseOverSection = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onVerifyInstDir</c>.</summary>
     public CallbacksBuilder OnVerifyInstDir(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnVerifyInstDir = v, handler);
+    /// <summary>Sets <c>onVerifyInstDir</c> to a named function.</summary>
+    public CallbacksBuilder OnVerifyInstDir(string functionName) { _callbacks.OnVerifyInstDir = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onVerifyInstDir</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnVerifyInstDirScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnVerifyInstDir = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onSelChange</c>.</summary>
     public CallbacksBuilder OnSelChange(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnSelChange = v, handler);
+    /// <summary>Sets <c>onSelChange</c> to a named function.</summary>
+    public CallbacksBuilder OnSelChange(string functionName) { _callbacks.OnSelChange = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onSelChange</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnSelChangeScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnSelChange = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
+
     /// <summary>Sets <c>onRebootFailed</c>.</summary>
     public CallbacksBuilder OnRebootFailed(Action<ScriptBuilder> handler) => Set(v => _callbacks.OnRebootFailed = v, handler);
+    /// <summary>Sets <c>onRebootFailed</c> to a named function.</summary>
+    public CallbacksBuilder OnRebootFailed(string functionName) { _callbacks.OnRebootFailed = CallbackAction.FromFunction(functionName); return this; }
+    /// <summary>Sets <c>onRebootFailed</c> to a portable <c>$script</c> block.</summary>
+    public CallbacksBuilder OnRebootFailedScript(string code, IDictionary<string, object?>? bindings = null) { _callbacks.OnRebootFailed = CallbackAction.FromScript(new ScriptBlock(code, bindings)); return this; }
 }

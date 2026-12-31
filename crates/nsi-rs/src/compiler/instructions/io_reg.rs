@@ -669,6 +669,14 @@ impl NsiCompiler {
                 "expected source and destination paths",
             ));
         }
+        if line.num_tokens() > idx + 3 {
+            return Err(NsiError::WrongArgCount {
+                span: span.clone(),
+                command: "CopyFiles".into(),
+                expected: "2..=3".into(),
+                actual: line.num_tokens().saturating_sub(idx),
+            });
+        }
         let source = StringExpr::new(line.get_str(idx));
         let dest = StringExpr::new(line.get_str(idx + 1));
         // C8: Store `size_kb` on `IrInstruction::CopyFiles` ONLY (do NOT double-count in `section.extra_size_kb`).
@@ -693,6 +701,10 @@ impl NsiCompiler {
 
     fn handle_get_file_time_local(&mut self, line: &LineParser, span: &SourceSpan) -> Result<()> {
         let path = resolve_path_ci_fallback(&self.pp.resolve_path(line.get_str(1)));
+        if self.pp.is_read_restricted() {
+            self.pp
+                .check_read_path_allowed(&path, span, "GetFileTimeLocal")?;
+        }
         // M1: Unrounded host `FILETIME` on `GetFileTimeLocal` (`fat_round = false`).
         let ts = file_timestamp_from_path(&path, false, self.ir.config.source_date_epoch)
             .ok_or_else(|| NsiError::FileNotFound {

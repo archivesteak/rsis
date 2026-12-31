@@ -159,6 +159,60 @@ fn compare_pe(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &m
             rp.subsystem.to_string(),
         );
     }
+    if left.pe_subsystem_version != right.pe_subsystem_version {
+        push_diff(
+            diffs,
+            "pe",
+            "subsystem_version",
+            format!("{}.{}", left.pe_subsystem_version.0, left.pe_subsystem_version.1),
+            format!("{}.{}", right.pe_subsystem_version.0, right.pe_subsystem_version.1),
+        );
+    }
+    if lp.entry_point_rva != rp.entry_point_rva {
+        push_diff(
+            diffs,
+            "pe",
+            "entry_point_rva",
+            format!("0x{:08X}", lp.entry_point_rva),
+            format!("0x{:08X}", rp.entry_point_rva),
+        );
+    }
+    if lp.image_base != rp.image_base {
+        push_diff(
+            diffs,
+            "pe",
+            "image_base",
+            format!("0x{:016X}", lp.image_base),
+            format!("0x{:016X}", rp.image_base),
+        );
+    }
+    if lp.size_of_image != rp.size_of_image {
+        push_diff(
+            diffs,
+            "pe",
+            "size_of_image",
+            format!("0x{:08X}", lp.size_of_image),
+            format!("0x{:08X}", rp.size_of_image),
+        );
+    }
+    if lp.full_checksum_valid != rp.full_checksum_valid {
+        push_diff(
+            diffs,
+            "pe",
+            "full_checksum_valid",
+            lp.full_checksum_valid.to_string(),
+            rp.full_checksum_valid.to_string(),
+        );
+    }
+    if lp.stub_checksum_valid != rp.stub_checksum_valid {
+        push_diff(
+            diffs,
+            "pe",
+            "stub_checksum_valid",
+            lp.stub_checksum_valid.to_string(),
+            rp.stub_checksum_valid.to_string(),
+        );
+    }
     if lp.dll_characteristics != rp.dll_characteristics {
         push_diff(
             diffs,
@@ -172,6 +226,48 @@ fn compare_pe(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &m
     let r_secs: Vec<&str> = rp.sections.iter().map(|s| s.name.as_str()).collect();
     if l_secs != r_secs {
         push_diff(diffs, "pe", "sections", l_secs.join(", "), r_secs.join(", "));
+    }
+
+    // Compare raw bytes (SHA-256) of every non-`.rsrc` PE section (`.text`, `.rdata`, `.data`, etc.).
+    let sec_keys: BTreeSet<&String> = left
+        .pe_section_digests
+        .keys()
+        .chain(right.pe_section_digests.keys())
+        .collect();
+    for key in sec_keys {
+        match (
+            left.pe_section_digests.get(key),
+            right.pe_section_digests.get(key),
+        ) {
+            (Some((ls, lh)), None) => {
+                push_diff(
+                    diffs,
+                    "pe",
+                    format!("section.{key}"),
+                    format!("{ls} B (sha256:{})", &lh[..12.min(lh.len())]),
+                    "<absent>",
+                );
+            }
+            (None, Some((rs, rh))) => {
+                push_diff(
+                    diffs,
+                    "pe",
+                    format!("section.{key}"),
+                    "<absent>",
+                    format!("{rs} B (sha256:{})", &rh[..12.min(rh.len())]),
+                );
+            }
+            (Some((ls, lh)), Some((rs, rh))) if ls != rs || lh != rh => {
+                push_diff(
+                    diffs,
+                    "pe",
+                    format!("section.{key}"),
+                    format!("{ls} B (sha256:{})", &lh[..12.min(lh.len())]),
+                    format!("{rs} B (sha256:{})", &rh[..12.min(rh.len())]),
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -394,13 +490,32 @@ fn compare_manifest(
         );
     }
     if lm.ctl_colors != rm.ctl_colors {
-        push_diff(
-            diffs,
-            "manifest",
-            "ctl_colors",
-            format!("{} record(s)", lm.ctl_colors.len()),
-            format!("{} record(s)", rm.ctl_colors.len()),
-        );
+        let first_diff = lm
+            .ctl_colors
+            .iter()
+            .zip(&rm.ctl_colors)
+            .position(|(a, b)| a != b);
+        let (l_desc, r_desc) = match first_diff {
+            Some(idx) => (
+                format!(
+                    "{} record(s), [{}]={:?}",
+                    lm.ctl_colors.len(),
+                    idx,
+                    lm.ctl_colors[idx]
+                ),
+                format!(
+                    "{} record(s), [{}]={:?}",
+                    rm.ctl_colors.len(),
+                    idx,
+                    rm.ctl_colors[idx]
+                ),
+            ),
+            None => (
+                format!("{} record(s)", lm.ctl_colors.len()),
+                format!("{} record(s)", rm.ctl_colors.len()),
+            ),
+        };
+        push_diff(diffs, "manifest", "ctl_colors", l_desc, r_desc);
     }
     if lm.num_globals != rm.num_globals {
         push_diff(
@@ -568,6 +683,51 @@ fn compare_pages(left: &DetailedInspectData, right: &DetailedInspectData, diffs:
                             format!("{:?}", rp.license_body),
                         );
                     }
+                    if lp.back_text != rp.back_text {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.back_text"),
+                            format!("{:?}", lp.back_text.as_ref().map(format_template)),
+                            format!("{:?}", rp.back_text.as_ref().map(format_template)),
+                        );
+                    }
+                    if lp.next_text != rp.next_text {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.next_text"),
+                            format!("{:?}", lp.next_text.as_ref().map(format_template)),
+                            format!("{:?}", rp.next_text.as_ref().map(format_template)),
+                        );
+                    }
+                    if lp.click_next_text != rp.click_next_text {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.click_next_text"),
+                            format!("{:?}", lp.click_next_text.as_ref().map(format_template)),
+                            format!("{:?}", rp.click_next_text.as_ref().map(format_template)),
+                        );
+                    }
+                    if lp.cancel_text != rp.cancel_text {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.cancel_text"),
+                            format!("{:?}", lp.cancel_text.as_ref().map(format_template)),
+                            format!("{:?}", rp.cancel_text.as_ref().map(format_template)),
+                        );
+                    }
+                    if lp.dir_var_global != rp.dir_var_global {
+                        push_diff(
+                            diffs,
+                            "pages",
+                            format!("page#{i}.dir_var_global"),
+                            lp.dir_var_global.to_string(),
+                            rp.dir_var_global.to_string(),
+                        );
+                    }
                 }
             }
             (Some(l), None) => {
@@ -686,6 +846,33 @@ fn compare_languages(
                 );
             }
             (Some(l), Some(r)) => {
+                if l.font_name != r.font_name {
+                    push_diff(
+                        diffs,
+                        "languages",
+                        format!("LANGID {id}.font_name"),
+                        format!("{:?}", l.font_name),
+                        format!("{:?}", r.font_name),
+                    );
+                }
+                if l.font_size != r.font_size {
+                    push_diff(
+                        diffs,
+                        "languages",
+                        format!("LANGID {id}.font_size"),
+                        format!("{:?}", l.font_size),
+                        format!("{:?}", r.font_size),
+                    );
+                }
+                if l.dlg_offset != r.dlg_offset {
+                    push_diff(
+                        diffs,
+                        "languages",
+                        format!("LANGID {id}.dlg_offset"),
+                        l.dlg_offset.to_string(),
+                        r.dlg_offset.to_string(),
+                    );
+                }
                 if l.rtl != r.rtl {
                     push_diff(
                         diffs,
@@ -706,17 +893,31 @@ fn compare_languages(
                 }
                 let common = l.strings.len().min(r.strings.len());
                 let mut emitted = 0usize;
+                let mut suppressed = 0usize;
                 for idx in 0..common {
-                    if l.strings[idx] != r.strings[idx] && emitted < MAX_DETAILED_ITEMS_PER_GROUP {
-                        push_diff(
-                            diffs,
-                            "languages",
-                            format!("LANGID {id}.str[{idx}]"),
-                            format!("{:?}", format_template(&l.strings[idx])),
-                            format!("{:?}", format_template(&r.strings[idx])),
-                        );
-                        emitted += 1;
+                    if l.strings[idx] != r.strings[idx] {
+                        if emitted < MAX_DETAILED_ITEMS_PER_GROUP {
+                            push_diff(
+                                diffs,
+                                "languages",
+                                format!("LANGID {id}.str[{idx}]"),
+                                format!("{:?}", format_template(&l.strings[idx])),
+                                format!("{:?}", format_template(&r.strings[idx])),
+                            );
+                            emitted += 1;
+                        } else {
+                            suppressed += 1;
+                        }
                     }
+                }
+                if suppressed > 0 {
+                    push_diff(
+                        diffs,
+                        "languages",
+                        format!("LANGID {id}.additional_string_diffs"),
+                        format!("{suppressed} more language string diff(s) omitted"),
+                        String::new(),
+                    );
                 }
             }
             (None, None) => {}
@@ -752,13 +953,32 @@ fn compare_vm(left: &DetailedInspectData, right: &DetailedInspectData, diffs: &m
         }
     }
     if lvm.code_targets != rvm.code_targets {
-        push_diff(
-            diffs,
-            "vm",
-            "code_targets",
-            format!("{} target(s)", lvm.code_targets.len()),
-            format!("{} target(s)", rvm.code_targets.len()),
-        );
+        let first_diff = lvm
+            .code_targets
+            .iter()
+            .zip(&rvm.code_targets)
+            .position(|(a, b)| a != b);
+        let (l_desc, r_desc) = match first_diff {
+            Some(idx) => (
+                format!(
+                    "{} target(s), [{}]={:?}",
+                    lvm.code_targets.len(),
+                    idx,
+                    lvm.code_targets[idx]
+                ),
+                format!(
+                    "{} target(s), [{}]={:?}",
+                    rvm.code_targets.len(),
+                    idx,
+                    rvm.code_targets[idx]
+                ),
+            ),
+            None => (
+                format!("{} target(s)", lvm.code_targets.len()),
+                format!("{} target(s)", rvm.code_targets.len()),
+            ),
+        };
+        push_diff(diffs, "vm", "code_targets", l_desc, r_desc);
     }
     if lvm.functions.len() != rvm.functions.len() {
         push_diff(

@@ -25,27 +25,32 @@ cargo build --release --bin rsis
 .\target\release\rsis.exe build-stubs --out-dir .\target\stubs --arches x64,x86 --universal
 ```
 
-Create a starter project (templates: `ts`, `rust`, `csharp`, `go`, `python`, `cmake`, `kotlin`, `gradle`, `toml`):
+Create a starter project (templates: `toml`, `ts`, `rust`, `nsi`, `cmake`, `csharp`, `go`, `python`, `kotlin`, `gradle`):
 
 ```powershell
-rsis init --template ts --name "MyApp" --dir .\my-ts-installer
-rsis init --template toml --name "MyApp" --dir .\my-installer
+rsis init .\my-ts-installer --template ts --name "MyApp"
+rsis init .\my-installer --template toml --name "MyApp"
 ```
 
-Build an installer (frontend is detected from the file extension):
+Build an installer (frontend is detected from the file extension; TOML and TS support native `inlineText`, and TS configs read `-D` defines via `RSIS_DEFINES` by default or opt into host env with `--allow-host-env`):
 
 ```powershell
-rsis build installer.ts -o Setup.exe --stub-dir .\target\stubs
+rsis build installer.ts -D APP_VERSION=1.0.0 -o Setup.exe --stub-dir .\target\stubs
 rsis build installer.toml -o Setup.exe --stub-dir .\target\stubs --reproducible --warnings-as-errors --stats
 rsis cpack package.json --staging-dir .\stage --merge overlay.toml -o Setup.exe --stub-dir .\target\stubs
 ```
 
-Inspect, disassemble, or compare compiled installers:
+Inspect, disassemble, compare, or manage TUF-signed update metadata:
 
 ```powershell
 rsis inspect Setup.exe --breakdown --disasm
 rsis dump-ir installer.ts --disasm
 rsis diff SetupA.exe SetupB.exe --json
+rsis update keygen -o root.key.json
+rsis update init-root --id com.example.myapp --root-key root.key.json --release-key release.key.json --spki <SHA256> -o root.json
+rsis update rotate-root --prev-root root.json --root-key root-v2.key.json --sign-key root.key.json --sign-key root-v2.key.json -o root.v2.json
+rsis update sign-release --id com.example.myapp --version 1.0.0 --artifact x64=Setup.exe=https://example.com/Setup.exe --sign-key release.key.json -o release.json
+rsis update verify --root root.json --release release.json --installer Setup.exe --current-version 0.9.0
 ```
 
 Useful helpers:
@@ -63,14 +68,37 @@ Every SDK targets the shared [`rsis-sdk/v1`](sdk/PROTOCOL.md) protocol (`rsis sd
 
 | Format / Language | Docs & entry point | Init template |
 | :--- | :--- | :--- |
-| Rust | [`src/spec/builder.rs`](src/spec/builder.rs), [`src/spec/script.rs`](src/spec/script.rs) | `rust` |
+| Rust | [`src/lib.rs`](src/lib.rs) (`rsis::prelude::*`, `CompileOptions::discover()`), [`src/spec/builder.rs`](src/spec/builder.rs) | `rust` |
 | TypeScript / JS | [`src/ts/`](src/ts/) (built-in `oxc`), [`sdk/ts/README.md`](sdk/ts/README.md) (Node/Bun) | `ts` |
 | C# / .NET | [`sdk/dotnet/README.md`](sdk/dotnet/README.md) | `csharp` |
 | Go | [`sdk/go/README.md`](sdk/go/README.md) | `go` |
 | Python | [`sdk/python/README.md`](sdk/python/README.md) | `python` |
 | C / C++ (CMake) | [`cmake/README.md`](cmake/README.md) (DSL + CPack External `1.0`) | `cmake` |
 | Kotlin / Gradle | [`sdk/kotlin/README.md`](sdk/kotlin/README.md) | `kotlin`, `gradle` |
-| TOML | `rsis.toml` + Draft 2020-12 JSON Schema (`rsis schema`) | `toml` |
+| TOML | `installer.toml` + Draft 2020-12 JSON Schema (`rsis schema`) | `toml` |
+| NSIS (legacy) | [`crates/nsi-rs`](crates/nsi-rs) (`.nsi` / `.nsh` / `.nlf`) | `nsi` |
+
+### Embedding RSIS as a Rust library
+
+Use `default-features = false, features = ["compiler"]` for a lean Pure-Rust installer builder (add `"updater"` to re-export `rsis::updater`):
+
+```toml
+[dependencies]
+rsis = { version = "0.1", default-features = false, features = ["compiler"] }
+```
+
+```rust,no_run
+use rsis::prelude::*;
+
+let report = Installer::new("MyApp")
+    .id("com.example.myapp")
+    .version("1.0.0")
+    .arch(Arch::X64)
+    .file_text("Hello from MyApp\n", "$INSTDIR\\README.txt")
+    .auto_uninstall(true)
+    .compile(&CompileOptions::discover())?;
+# Ok::<(), rsis::compiler::CompileError>(())
+```
 
 ## Workspace
 
@@ -80,9 +108,10 @@ Every SDK targets the shared [`rsis-sdk/v1`](sdk/PROTOCOL.md) protocol (`rsis sd
 | :--- | :--- | :--- |
 | [`crates/pe-rs`](crates/pe-rs) | `pe-rs` | PE32/PE32+ parser, resource/dialog editor, icons, bitmaps, version info, manifests |
 | [`crates/rsis-core`](crates/rsis-core) | `rsis-core` | `RSISPAK` v1 container format, Zstd/LZMA framing, stack VM ISA, shared UI constants |
+| [`crates/rsis-win32-sec`](crates/rsis-win32-sec) | `rsis-win32-sec` | Shared Windows Authenticode (`WinVerifyTrust`), SPKI extraction, and locked-handle security helpers |
 | [`crates/nsi-rs`](crates/nsi-rs) | `nsi-rs` | `.nsi`/`.nsh` lexer, preprocessor, parser, `.nlf` localization, `InstallerIr` |
 | [`crates/rsis-updater`](crates/rsis-updater) | `rsis-updater` | TUF-style signed auto-updater with Authenticode pinning and a C ABI |
-| [`src/lib.rs`](src/lib.rs) | `rsis` | TOML, TS (`oxc`), and CPack frontends, compiler, `rsis` CLI, library re-exports |
+| [`src/lib.rs`](src/lib.rs) | `rsis` | TOML, TS (`oxc`), and CPack frontends, compiler, `rsis::prelude`, `rsis` CLI, library re-exports |
 | [`crates/rsis-stub`](crates/rsis-stub) | `rsis-stub` | Zero-CRT Win32 installer/uninstaller stub and built-in plugins |
 
 ## Security

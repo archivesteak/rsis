@@ -19,9 +19,22 @@ SDKs MUST resolve the `rsis` executable in priority order:
 Stub directory discovery priority:
 
 1. Explicit SDK option (`stubDir`) or CLI `--stub-dir`
-2. `RSIS_STUBS_DIR` environment variable
+2. `RSIS_STUB_DIR` or `RSIS_STUBS_DIR` environment variable
 3. `<exe_dir>/stubs`
 4. `<workspace>/target/stubs` (walked up from `current_exe`, `current_dir`, `CARGO_MANIFEST_DIR`)
+
+### SDK-Specific Discovery Conveniences
+
+- **CMake (`cmake/RsisConfig.cmake`)**: additionally searches `RSIS_ROOT` and `CARGO_HOME/bin`.
+- **C# / .NET (`sdk/dotnet`)**: `RsisCli` additionally supports `RSIS_OUT`, `RSIS_ARCH`, and `RSIS_REPRODUCIBLE` as MSBuild-friendly build option defaults when not explicitly passed in `RsisBuildOptions`.
+
+---
+
+## 1.5 Exit Codes
+
+- `0`: Success (`build`, `validate` with `ok: true`, `dump-ir`, `doctor`, `schema`).
+- `1`: Runtime, preprocessing, script compilation, build, or validation failure (`ok: false`).
+- `2`: CLI argument / usage parsing error (`ok: false`, JSON envelope emitted for `rsis sdk build|validate|dump-ir|doctor`).
 
 ---
 
@@ -84,12 +97,15 @@ Input may be passed via `--request <path>` OR piped on stdin (`--stdin`, or omit
 
 ### `rsis sdk build`
 
-Flags: `[--request <path> | --stdin] [-o <path>] [--base-dir <dir>] [--stub-dir <dir>] [--stub <path>] [--arch <x86|x64|arm64>] [--reproducible] [-W | --warnings-as-errors]`
+Flags: `[REQUEST | --request <path> | --stdin] [-o <path>] [--base-dir <dir>] [--stub-dir <dir>] [--stub <path>] [--arch <x86|x64|arm64>] [--compressor <zstd|lzma|none>] [--solid | --no-solid] [--level <n>] [--dict-size <mb>] [--reproducible] [-W | --warnings-as-errors]`
+
+Overrides from `options` and CLI flags are applied **before** final semantic validation across `build`, `validate`, and `dump-ir`.
 
 - Exit code `0` — stdout JSON (`BuildJsonReport`):
   ```json
   {
     "ok": true,
+    "protocol": "rsis-sdk/v1",
     "frontend": "sdk:python",
     "out_path": "dist/myapp-setup.exe",
     "target": "amd64-unicode",
@@ -110,31 +126,36 @@ Flags: `[--request <path> | --stdin] [-o <path>] [--base-dir <dir>] [--stub-dir 
       "section_count": 1,
       "function_count": 1,
       "instruction_count": 12,
+      "const_count": 8,
+      "code_target_count": 2,
+      "ctl_colors_count": 0,
       "lang_count": 1,
       "manifest_uncompressed_bytes": 512
     },
     "uninstall": { "...": "..." },
-    "warnings": [],
-    "echoes": []
+    "warnings": []
   }
   ```
-- Exit code non-zero — stdout JSON:
+  - `uninstall` is omitted when no uninstaller is generated.
+  - `echoes` (`string[]`) is omitted when empty (`#[serde(skip_serializing_if = "Vec::is_empty")]`).
+- Exit code `1` (or `2` on CLI usage error) — stdout JSON:
   ```json
   {
     "ok": false,
+    "protocol": "rsis-sdk/v1",
     "error": "installer spec validation failed ...",
     "diagnostics": [
       { "path": "name", "message": "installer name must not be empty" }
     ]
   }
   ```
-  (`diagnostics` is included whenever semantic validation fails.)
+  (`diagnostics` is included whenever semantic validation fails; `warnings` is included when failing under `--warnings-as-errors`.)
 
 ### `rsis sdk validate`
 
-Flags: `[--request <path> | --stdin] [--base-dir <dir>]`
+Flags: `[REQUEST | --request <path> | --stdin] [--base-dir <dir>]`
 
-- Exit code `0` when valid, `1` when invalid.
+- Exit code `0` when valid, `1` when invalid, `2` on CLI usage error.
 - stdout JSON:
   ```json
   {
@@ -143,11 +164,11 @@ Flags: `[--request <path> | --stdin] [--base-dir <dir>]`
     "diagnostics": []
   }
   ```
-  On failure (`ok: false`), `diagnostics` contains `{ "path": string, "message": string }` entries (and `error` if request/script preprocessing failed).
+  On failure (`ok: false`), `diagnostics` contains structured `{ "path": string, "message": string }` entries (preserving exact field/script paths on preprocessing and `$script` failures as well as semantic validation diagnostics; `error` is also included if preprocessing failed).
 
 ### `rsis sdk dump-ir`
 
-Flags: `[--request <path> | --stdin] [--base-dir <dir>] [--disasm] [-o <path>]`
+Flags: `[REQUEST | --request <path> | --stdin] [--base-dir <dir>] [--disasm] [-o <path>]`
 
 - Without `--disasm`: stdout (or `-o`) JSON `{ "frontend", "protocol", "target", "codec", "solid", "out_file", "install_asset_count", "uninstall_asset_count", "install_manifest", "uninstall_manifest"? }`.
 - With `--disasm`: human-readable `VmModule` disassembly text.
@@ -162,6 +183,16 @@ Flags: `[--stub-dir <dir>]`
     "ok": true,
     "version": "0.1.0",
     "protocol": "rsis-sdk/v1",
+    "supportedProtocols": ["rsis-sdk/v1"],
+    "capabilities": {
+      "scriptBlocks": true,
+      "inlineText": true,
+      "inlineBase64": true,
+      "camelCaseAst": true,
+      "strictEq": true,
+      "zstd": true,
+      "lzma": true
+    },
     "executable": "C:\\path\\to\\rsis.exe",
     "stubsDir": "C:\\path\\to\\stubs",
     "availableStubs": ["lzma-x64.exe", "lzma-x86.exe", "stub-x64.exe", "stub-x86.exe", "zstd-x64.exe", "zstd-x86.exe"]
@@ -172,7 +203,7 @@ Flags: `[--stub-dir <dir>]`
 
 Flags: `[-o <path>]`
 
-- Emits combined Draft 2020-12 JSON Schema covering both `SdkRequest` and the nested `InstallerSpec`.
+- Emits combined Draft 2020-12 JSON Schema covering `SdkRequest`, the nested `InstallerSpec`, and all `rsis-sdk/v1` wire sugar (`SdkScriptBlock`, `SdkStmtBlock`, `SdkCallbackSlot`, `SdkFunctionsField`, `FileEntrySpec.inlineText`/`inlineBase64`, `run`, and optional inferred `SpecPage.kind`).
 
 ---
 
@@ -180,7 +211,7 @@ Flags: `[-o <path>]`
 
 All SDKs automatically share these normalizations inside `spec`:
 
-1. **`inlineText` on file entries**: Top-level `files[]`, recursive `sections[].files[]`, and `uninstall.sections[].files[]` accept `{ "inlineText": "UTF-8 string", "dest": "..." }` (alias `inline_text`), converted to `inlineBytes`.
+1. **`inlineText` & `inlineBase64` on file entries**: Top-level `files[]`, recursive `sections[].files[]`, and `uninstall.sections[].files[]` accept `{ "inlineText": "UTF-8 string", "dest": "..." }` (native on `FileEntrySpec`, alias `inline_text`) AND `{ "inlineBase64": "<RFC 4648 base64>", "dest": "..." }` (alias `inline_base64`, decoded directly to raw bytes without JSON number-array overhead), alongside `{ "inlineBytes": [u8, ...], "dest": "..." }` and `{ "source": "...", "dest": "..." }`. Exactly one payload field must be set per file entry.
 2. **Portable `$script` blocks**: Anywhere statements or callbacks are accepted (`steps`, `run`, `callbacks.*`, `uninstallCallbacks.*`, `uninstall.steps`, `uninstall.run`, `sections[].run`, `sections[].steps`, `page.onCreate`, `page.onLeave`, `page.onShow`, `control.onClick`, `control.onChange`, recursive `layout` controls, `functions`, `uninstallFunctions`):
    - **Mode A (Native typed AST)**: JSON array of `Stmt` objects (`[{ "type": "detailPrint", "text": ... }]`).
    - **Mode B (Portable `$script`)**:
@@ -278,7 +309,7 @@ All object keys use `camelCase` (snake_case aliases are also accepted on optiona
 - **`SpecLayoutContainer`** (untagged union with `SpecCustomControl` inside `SpecLayoutNode`): `{ type: "column"|"row"|"grid"|"stack"|"spacer"|"card", id?, gap: i16, padding?: i16 | [i16, i16] | [i16, i16, i16, i16], margin?: SpecEdges, align: "start"|"center"|"end"|"stretch" ("stretch"), justify: "start"|"center"|"end"|"spaceBetween"|"spaceAround" ("start"), columns: u8, flex: u16, width: i16, height: i16, minWidth: i16, minHeight: i16, maxWidth: i16, maxHeight: i16, colSpan: u8, bgColor?: u32, borderColor?: u32, borderRadius: u16, gradientTo?: u32, gradientAngle: u16, children: SpecLayoutNode[] }`
 - **`SpecCustomControl`**: `{ id, kind: "label"|"textInput"|"passwordInput"|"checkbox"|"radioButton"|"comboBox"|"dirPicker"|"filePicker"|"groupBox"|"button"|"link"|"progressBar"|"hLine"|"vLine"|"bitmap"|"icon"|"listBox"|"richText"|"card"|"accentButton"|"modernProgress"|"image"|"canvas"|"slider", x, y, width, height, text, bindVar?, options: string[], checked: bool, flags: u32, onChange?, onClick?, fontName?, fontSize: u16, bold: bool, color?: u32, bgColor?: u32, bgTransparent: bool, placeholder?, tooltip?, borderRadius: u16, borderColor?: u32, gradientTo?: u32, gradientAngle: u16, src?, fit: "contain"|"cover"|"stretch" ("contain"), value: i32, min: i32, max: i32, marquee: bool, disabled: bool, hidden: bool, flex: u16, minWidth: i16, minHeight: i16, maxWidth: i16, maxHeight: i16, colSpan: u8, margin?: SpecEdges }`
 - **`SpecSection`**: `{ id?, name, description?, selected: bool (true), readOnly: bool, bold: bool, hidden: bool, expanded: bool, group: bool, children: SpecSection[], installTypes: usize[], extraSizeKb: i64, files: FileEntrySpec[], filesGlob: FileGlobSpec[], dirs: string[], registry: RegEntrySpec[], ini: IniEntrySpec[], shortcuts: ShortcutSpec[], envVars: EnvVarSpec[], steps: Stmt[], run?: Stmt[]|$script }`
-- **`FileEntrySpec`**: `{ source?: string, inlineBytes?: u8[], inlineText?: string (SDK shorthand), dest: string, overwrite: "on"|"off"|"try"|"ifNewer"|"ifDiff" ("on"), reserve: bool, noCompress: bool, compressLevel?: u32, attributes?: u32 }`
+- **`FileEntrySpec`**: `{ source?: string, inlineBytes?: u8[], inlineBase64?: string (base64 SDK shorthand), inlineText?: string, dest: string, overwrite: "on"|"off"|"try"|"ifNewer"|"ifDiff" ("on"), reserve: bool, noCompress: bool, compressLevel?: u32, attributes?: u32 }`
 - **`FileGlobSpec`**: `{ baseDir: string, include: string[], exclude: string[], destDir: string ("$INSTDIR"), preserveStructure: bool (true), failIfEmpty: bool (true), overwrite, reserve: bool, noCompress: bool }`
 - **`RegEntrySpec`**: `{ root: RegRootSpec, subkey: string, name: string, kind: "sz"|"expandSz"|"dword"|"qword"|"binary"|"multiSz"|"none" ("sz"), value: string, removeOnUninstall: bool (true) }`
   - `RegRootSpec`: `"HKCR" | "HKCU" | "HKLM" | "HKU" | "HKPD" | "HKCC" | "HKDD" | "SHCTX" | "HKCR32" | "HKCR64" | "HKCRANY" | "HKCU32" | "HKCU64" | "HKCUANY" | "HKLM32" | "HKLM64" | "HKLMANY" | "SHCTX32" | "SHCTX64" | "SHCTXANY"` (also accepts `HKEY_*` and lowercase aliases).
@@ -298,11 +329,11 @@ All object keys use `camelCase` (snake_case aliases are also accepted on optiona
 
 ## 6. Typed VM AST Encoding (`Expr` & `Stmt`)
 
-Both `Expr` and `Stmt` are internally tagged with `"type"` (`camelCase` variant names). Multi-word fields canonically serialize as `snake_case`, and **BOTH `snake_case` and `camelCase` are accepted on deserialization** via `#[serde(alias = "...")]`.
+Both `Expr` and `Stmt` are internally tagged with `"type"` (`camelCase` variant names). Multi-word fields canonically serialize as **`camelCase`**, and **BOTH `camelCase` and `snake_case` are accepted on deserialization** via `#[serde(alias = "...")]`.
 
 ### `Expr` Variants (`"type"` tag)
 
-| `"type"` | Fields (canonical `snake_case` / accepted `camelCase`) |
+| `"type"` | Fields (canonical `camelCase` / accepted `snake_case`) |
 | :--- | :--- |
 | `"null"` | _(none)_ |
 | `"bool"` | `value: bool` |
@@ -316,7 +347,7 @@ Both `Expr` and `Stmt` are internally tagged with `"type"` (`camelCase` variant 
 | `"list"` | `items: Expr[]` |
 | `"map"` | `entries: Record<string, Expr>` |
 | `"unary"` | `op: "neg"\|"not"\|"bitNot"\|"toInt"\|"toStr"`, `expr: Expr` |
-| `"binary"` | `op: "add"\|"sub"\|"mul"\|"div"\|"mod"\|"bitAnd"\|"bitOr"\|"bitXor"\|"shl"\|"sar"\|"shr"\|"eq"\|"ne"\|"lt"\|"le"\|"gt"\|"ge"\|"strEq"\|"strNe"\|"strEqCi"\|"strNeCi"\|"and"\|"or"\|"concat"`, `lhs: Expr`, `rhs: Expr` |
+| `"binary"` | `op: "add"\|"sub"\|"mul"\|"div"\|"mod"\|"bitAnd"\|"bitOr"\|"bitXor"\|"shl"\|"sar"\|"shr"\|"eq"\|"ne"\|"lt"\|"le"\|"gt"\|"ge"\|"strEq"\|"strNe"\|"strEqCi"\|"strNeCi"\|"strictEq"\|"strictNe"\|"and"\|"or"\|"concat"`, `lhs: Expr`, `rhs: Expr` |
 | `"index"` | `target: Expr`, `index: Expr` |
 | `"call"` | `func: string`, `args: Expr[]` |
 | `"strOp"` | `op: "len"\|"slice"\|"lower"\|"upper"\|"trim"\|"contains"\|"startsWith"\|"endsWith"\|"replace"\|"split"\|"indexOf"`, `args: Expr[]` |

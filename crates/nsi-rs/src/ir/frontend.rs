@@ -79,6 +79,15 @@ pub struct FrontendOptions {
     /// When `safe_mode` is `true` and this is `None`, a default limit of 16 MiB is enforced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_read_file_bytes: Option<u64>,
+    /// Whether `$%ENVVAR%` preprocessing may read host environment variables.
+    /// When `None` (default), host environment expansion is disabled whenever `safe_mode` is `true`
+    /// and enabled otherwise for upstream NSIS parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_host_env: Option<bool>,
+    /// Extra script commands executed before the main script (e.g. `makensis /X`), processed with a
+    /// `<commandline>` span so user script line numbers are preserved verbatim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preamble_commands: Vec<String>,
 }
 
 impl FrontendOptions {
@@ -100,6 +109,12 @@ impl FrontendOptions {
         self.max_read_file_bytes = max_bytes;
         self
     }
+
+    /// Explicitly allow or disallow `$%ENVVAR%` host environment reads during preprocessing.
+    pub fn with_allow_host_env(mut self, allow: Option<bool>) -> Self {
+        self.allow_host_env = allow;
+        self
+    }
 }
 
 impl Default for FrontendOptions {
@@ -115,6 +130,8 @@ impl Default for FrontendOptions {
             safe_mode: false,
             allowed_read_roots: Vec::new(),
             max_read_file_bytes: None,
+            allow_host_env: None,
+            preamble_commands: Vec::new(),
         }
     }
 }

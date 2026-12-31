@@ -8,10 +8,16 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::common::{ContainerError, CursorReader, CursorWriter, RegRoot};
+use crate::common::{ContainerError, CursorReader, CursorWriter, RegRoot, TLV_FLAG_CRITICAL};
 
-/// Binary magic header for an encoded [`RsisInstallReceipt`] (`"RSISREC\x01"`).
-pub const RECEIPT_MAGIC: [u8; 8] = *b"RSISREC\x01";
+/// Legacy binary magic header for an encoded v1 [`RsisInstallReceipt`] (`"RSISREC\x01"`).
+pub const RECEIPT_MAGIC_V1: [u8; 8] = *b"RSISREC\x01";
+
+/// Binary magic header for a TLV-framed v2 [`RsisInstallReceipt`] (`"RSISREC\x02"`).
+pub const RECEIPT_MAGIC: [u8; 8] = *b"RSISREC\x02";
+
+/// TLV section tag carrying the optional untrusted `app_id` string inside v2 receipts.
+pub const RECEIPT_TLV_TAG_APP_ID: [u8; 4] = *b"APID";
 
 /// Trailing 8-byte footer magic appended at the EOF of `uninstall.exe` (`"RSISRFT1"`).
 pub const RECEIPT_FOOTER_MAGIC: [u8; 8] = *b"RSISRFT1";
@@ -101,75 +107,77 @@ pub struct RsisInstallReceipt {
 }
 
 impl RsisInstallReceipt {
-    /// Encode into the compact `RSISREC\x01` binary representation.
+    /// Encode into the compact TLV-framed `RSISREC\x02` binary representation.
     ///
     /// Paths located beneath `self.install_dir` are stored relative to `install_dir` to keep
     /// bundled trailers compact and fast to parse.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, ContainerError> {
         let mut w = CursorWriter::with_capacity(256);
         w.write_bytes(&RECEIPT_MAGIC);
         w.write_u32(self.flags);
-        w.write_str(&self.version);
-        w.write_str(&self.install_dir);
+        w.try_write_str(&self.version)?;
+        w.try_write_str(&self.install_dir)?;
 
         let base = trim_trailing_slash(&self.install_dir);
-        write_compact_path(&mut w, base, &self.uninstaller_path);
+        write_compact_path(&mut w, base, &self.uninstaller_path)?;
 
-        w.write_u32(self.files.len() as u32);
+        w.try_write_count(self.files.len(), "receipt.files")?;
         for f in &self.files {
-            write_compact_path(&mut w, base, f);
+            write_compact_path(&mut w, base, f)?;
         }
 
-        w.write_u32(self.shortcuts.len() as u32);
+        w.try_write_count(self.shortcuts.len(), "receipt.shortcuts")?;
         for s in &self.shortcuts {
-            write_compact_path(&mut w, base, s);
+            write_compact_path(&mut w, base, s)?;
         }
 
-        w.write_u32(self.dirs.len() as u32);
+        w.try_write_count(self.dirs.len(), "receipt.dirs")?;
         for d in &self.dirs {
-            write_compact_path(&mut w, base, d);
+            write_compact_path(&mut w, base, d)?;
         }
 
-        w.write_u32(self.ini_keys.len() as u32);
+        w.try_write_count(self.ini_keys.len(), "receipt.ini_keys")?;
         for (file, section, key) in &self.ini_keys {
-            write_compact_path(&mut w, base, file);
-            w.write_str(section);
-            w.write_str(key);
+            write_compact_path(&mut w, base, file)?;
+            w.try_write_str(section)?;
+            w.try_write_str(key)?;
         }
 
-        w.write_u32(self.reg_values.len() as u32);
+        w.try_write_count(self.reg_values.len(), "receipt.reg_values")?;
         for (root, subkey, name) in &self.reg_values {
             w.write_u8(root.to_u8());
-            w.write_str(subkey);
-            w.write_str(name);
+            w.try_write_str(subkey)?;
+            w.try_write_str(name)?;
         }
 
-        w.write_u32(self.reg_keys_if_empty.len() as u32);
+        w.try_write_count(self.reg_keys_if_empty.len(), "receipt.reg_keys_if_empty")?;
         for (root, subkey) in &self.reg_keys_if_empty {
             w.write_u8(root.to_u8());
-            w.write_str(subkey);
+            w.try_write_str(subkey)?;
         }
 
-        w.write_u32(self.env_removals.len() as u32);
+        w.try_write_count(self.env_removals.len(), "receipt.env_removals")?;
         for ev in &self.env_removals {
             w.write_u8(ev.scope);
-            w.write_str(&ev.name);
-            w.write_str(&ev.value);
+            w.try_write_str(&ev.name)?;
+            w.try_write_str(&ev.value)?;
             w.write_u8(ev.mode);
         }
 
         if !self.app_id.is_empty() {
-            w.write_str(&self.app_id);
+            let mut app_id_buf = CursorWriter::with_capacity(self.app_id.len() + 4);
+            app_id_buf.try_write_str(&self.app_id)?;
+            w.try_write_tlv(RECEIPT_TLV_TAG_APP_ID, 0, app_id_buf.as_slice())?;
         }
 
-        w.into_vec()
+        Ok(w.into_vec())
     }
 
-    /// Encode as a self-delimiting EOF trailer (`[RSISREC\x01 payload][16-byte footer]`)
+    /// Encode as a self-delimiting EOF trailer (`[RSISREC\x02 payload][16-byte footer]`)
     /// suitable for appending directly to `uninstall.exe`, returning an error if the payload
     /// exceeds [`MAX_RECEIPT_BYTES`] or `u32::MAX`.
     pub fn try_encode_trailer(&self) -> Result<Vec<u8>, ContainerError> {
-        let mut buf = self.encode();
+        let mut buf = self.encode()?;
         if buf.len() > MAX_RECEIPT_BYTES {
             return Err(ContainerError::LimitExceeded {
                 kind: "RsisInstallReceipt.bytes",
@@ -186,11 +194,10 @@ impl RsisInstallReceipt {
         Ok(buf)
     }
 
-    /// Encode as a self-delimiting EOF trailer (`[RSISREC\x01 payload][16-byte footer]`)
+    /// Encode as a self-delimiting EOF trailer (`[RSISREC\x02 payload][16-byte footer]`)
     /// suitable for appending directly to `uninstall.exe`.
-    pub fn encode_trailer(&self) -> Vec<u8> {
+    pub fn encode_trailer(&self) -> Result<Vec<u8>, ContainerError> {
         self.try_encode_trailer()
-            .expect("RsisInstallReceipt trailer fits within MAX_RECEIPT_BYTES and u32")
     }
 
     /// Decode an embedded [`RsisInstallReceipt`] trailer from the end of an executable image
@@ -222,9 +229,13 @@ impl RsisInstallReceipt {
         }
         let mut r = CursorReader::new(bytes);
         let magic = r.read_array::<8>()?;
-        if magic != RECEIPT_MAGIC {
+        let is_v2 = if magic == RECEIPT_MAGIC {
+            true
+        } else if magic == RECEIPT_MAGIC_V1 {
+            false
+        } else {
             return Err(ContainerError::InvalidMagic);
-        }
+        };
 
         let flags = r.read_u32()?;
         let version = r.read_str(MAX_RECEIPT_STR_LEN)?;
@@ -300,16 +311,44 @@ impl RsisInstallReceipt {
             });
         }
 
-        let app_id = if r.remaining() > 0 {
-            r.read_str(512)?
+        let app_id = if is_v2 {
+            let mut found_app_id: Option<String> = None;
+            while r.remaining() > 0 {
+                let (tag, flags, payload) = r.read_tlv(MAX_RECEIPT_BYTES)?;
+                if tag == RECEIPT_TLV_TAG_APP_ID {
+                    if found_app_id.is_some() {
+                        return Err(ContainerError::InvalidLayout(
+                            "duplicate APID TLV in RsisInstallReceipt",
+                        ));
+                    }
+                    let mut pr = CursorReader::new(payload);
+                    let id = pr.read_str(512)?;
+                    if pr.remaining() != 0 {
+                        return Err(ContainerError::InvalidLayout(
+                            "trailing bytes inside receipt APID TLV",
+                        ));
+                    }
+                    found_app_id = Some(id);
+                } else if (flags & TLV_FLAG_CRITICAL) != 0 {
+                    return Err(ContainerError::InvalidLayout(
+                        "unknown critical TLV in RsisInstallReceipt",
+                    ));
+                }
+            }
+            found_app_id.unwrap_or_default()
         } else {
-            String::new()
+            let id = if r.remaining() > 0 {
+                r.read_str(512)?
+            } else {
+                String::new()
+            };
+            if r.remaining() != 0 {
+                return Err(ContainerError::InvalidLayout(
+                    "trailing bytes after RsisInstallReceipt payload",
+                ));
+            }
+            id
         };
-        if r.remaining() != 0 {
-            return Err(ContainerError::InvalidLayout(
-                "trailing bytes after RsisInstallReceipt payload",
-            ));
-        }
 
         Ok(Self {
             flags,
@@ -378,17 +417,20 @@ fn trim_trailing_slash(s: &str) -> &str {
     &s[..end]
 }
 
-fn write_compact_path(w: &mut CursorWriter, base: &str, path: &str) {
+fn write_compact_path(
+    w: &mut CursorWriter,
+    base: &str,
+    path: &str,
+) -> Result<(), ContainerError> {
     if !base.is_empty() && path.len() > base.len() + 1 {
         let sep = path.as_bytes()[base.len()];
         if (sep == b'\\' || sep == b'/') && path[..base.len()].eq_ignore_ascii_case(base) {
             w.write_u8(1);
-            w.write_str(&path[base.len() + 1..]);
-            return;
+            return w.try_write_str(&path[base.len() + 1..]);
         }
     }
     w.write_u8(0);
-    w.write_str(path);
+    w.try_write_str(path)
 }
 
 fn read_compact_path(r: &mut CursorReader<'_>, base: &str) -> Result<String, ContainerError> {
@@ -453,17 +495,17 @@ mod tests {
             app_id: "com.example.MyApp".to_string(),
         };
 
-        let encoded = receipt.encode();
+        let encoded = receipt.encode().expect("encode receipt");
         assert!(encoded.starts_with(&RECEIPT_MAGIC));
         // Compact relative encoding avoids repeating the install_dir prefix for every file.
-        assert!(encoded.len() < 420, "expected compact receipt, got {} bytes", encoded.len());
+        assert!(encoded.len() < 440, "expected compact receipt, got {} bytes", encoded.len());
 
         let decoded = RsisInstallReceipt::decode(&encoded).expect("decode receipt");
         assert_eq!(decoded, receipt);
 
         // Trailer roundtrip simulates bundling inside `uninstall.exe`
         let mut fake_exe = vec![0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00];
-        fake_exe.extend_from_slice(&receipt.encode_trailer());
+        fake_exe.extend_from_slice(&receipt.encode_trailer().expect("encode trailer"));
         let from_exe = RsisInstallReceipt::decode_trailer_from_bytes(&fake_exe)
             .expect("decode trailer")
             .expect("receipt trailer present");
@@ -495,11 +537,11 @@ mod tests {
             app_id: "com.example.App".into(),
             ..Default::default()
         };
-        let mut bytes = receipt.encode();
+        let mut bytes = receipt.encode().expect("encode receipt");
         bytes.extend_from_slice(&[0xDE, 0xAD]);
         assert!(matches!(
             RsisInstallReceipt::decode(&bytes),
-            Err(ContainerError::InvalidLayout(_))
+            Err(ContainerError::BufferTooShort { .. } | ContainerError::InvalidLayout(_))
         ));
     }
 }

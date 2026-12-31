@@ -3,11 +3,13 @@
 use std::collections::{HashMap, HashSet};
 
 use oxc_ast::ast::BindingPattern;
+use serde::Deserialize;
 
 use super::super::{ClosureFn, EvalEngine, EvalValue, FnAst};
-use crate::spec::{CallbackAction, SpecFunction};
+use super::spanned_de::{SpannedNode, SpannedVal};
+use crate::spec::{SpecFunction, Stmt};
 use crate::ts::error::{TsError, TsSpan};
-use crate::ts::lower_vm::{
+use crate::ts::lower::{
     lower_arrow_body_with_synth_ids, lower_function_body_with_synth_ids, LowerContext,
     LoweredBodyWithSynth,
 };
@@ -56,13 +58,16 @@ impl<'a> EvalEngine<'a, '_> {
         val: &EvalValue<'a>,
         known_fns: &HashMap<String, String>,
         fn_takes_ctx: &HashSet<String>,
-        entry_file: &str,
+        fallback: &TsSpan,
     ) -> Result<Vec<SpecFunction>, TsError> {
         let mut out = Vec::new();
         match val {
             EvalValue::Undefined | EvalValue::Null => {}
-            EvalValue::Object(map) => {
-                for (name, fval) in map {
+            EvalValue::Object(obj_rc) => {
+                let b = obj_rc.borrow();
+                let obj_span = self.resolve_opt_span(b.span, fallback);
+                for (name, fval) in &b.entries {
+                    let vspan = self.resolve_opt_span(b.val_spans.get(name).copied(), &obj_span);
                     match fval {
                         EvalValue::Function(closure) => {
                             let (params, body, nested) = self.lower_closure_to_stmts_with_synth(
@@ -81,15 +86,21 @@ impl<'a> EvalEngine<'a, '_> {
                         }
                         _ => {
                             return Err(TsError::eval(
-                                TsSpan::file_start(entry_file),
+                                vspan,
                                 format!("`functions.{name}` must be a function"),
                             ));
                         }
                     }
                 }
             }
-            EvalValue::Array(items) => {
-                for item in items {
+            EvalValue::Array(arr_rc) => {
+                let b = arr_rc.borrow();
+                let arr_span = self.resolve_opt_span(b.span, fallback);
+                for (idx, item) in b.items.iter().enumerate() {
+                    let ispan = self.resolve_opt_span(
+                        b.item_spans.get(idx).copied().flatten(),
+                        &arr_span,
+                    );
                     match item {
                         EvalValue::Function(closure) => {
                             let name = match closure.ast {
@@ -121,18 +132,15 @@ impl<'a> EvalEngine<'a, '_> {
                             out.push(SpecFunction { name, params, body });
                         }
                         EvalValue::Object(_) => {
-                            let jv = self.eval_to_json(item, entry_file)?;
-                            let sf: SpecFunction = serde_json::from_value(jv).map_err(|e| {
-                                TsError::eval(
-                                    TsSpan::file_start(entry_file),
-                                    format!("invalid SpecFunction object: {e}"),
-                                )
+                            let node = self.eval_to_spanned(item, &ispan)?;
+                            let sf = SpecFunction::deserialize(&node).map_err(|e| {
+                                TsError::eval(ispan, format!("invalid SpecFunction object: {e}"))
                             })?;
                             out.push(sf);
                         }
                         _ => {
                             return Err(TsError::eval(
-                                TsSpan::file_start(entry_file),
+                                ispan,
                                 "entries in `functions` must be functions or SpecFunction objects",
                             ));
                         }
@@ -141,7 +149,7 @@ impl<'a> EvalEngine<'a, '_> {
             }
             _ => {
                 return Err(TsError::eval(
-                    TsSpan::file_start(entry_file),
+                    fallback.clone(),
                     "`functions` must be an object map or array",
                 ));
             }
@@ -155,13 +163,18 @@ impl<'a> EvalEngine<'a, '_> {
         known_fns: &HashMap<String, String>,
         fn_takes_ctx: &HashSet<String>,
         synth_fns: &mut Vec<SpecFunction>,
-        entry_file: &str,
-    ) -> Result<serde_json::Value, TsError> {
-        let EvalValue::Object(map) = val else {
-            return self.eval_to_json(val, entry_file);
+        out_callbacks: &mut Vec<(String, TsSpan, Vec<Stmt>)>,
+        fallback: &TsSpan,
+    ) -> Result<SpannedNode, TsError> {
+        let EvalValue::Object(obj_rc) = val else {
+            return self.eval_to_spanned(val, fallback);
         };
-        let mut out = serde_json::Map::new();
-        for (k, v) in map {
+        let b = obj_rc.borrow();
+        let obj_span = self.resolve_opt_span(b.span, fallback);
+        let mut out = Vec::new();
+        for (k, v) in &b.entries {
+            let kspan = self.resolve_opt_span(b.key_spans.get(k).copied(), &obj_span);
+            let vspan = self.resolve_opt_span(b.val_spans.get(k).copied(), &kspan);
             match v {
                 EvalValue::Undefined | EvalValue::Null => {}
                 EvalValue::Function(closure) => {
@@ -173,20 +186,14 @@ impl<'a> EvalEngine<'a, '_> {
                         fn_takes_ctx,
                     )?;
                     synth_fns.extend(nested);
-                    let action = CallbackAction::Statements(stmts);
-                    out.insert(
-                        k.clone(),
-                        serde_json::to_value(action).map_err(|e| {
-                            TsError::eval(TsSpan::file_start(entry_file), e.to_string())
-                        })?,
-                    );
+                    out_callbacks.push((k.clone(), kspan, stmts));
                 }
                 other => {
-                    out.insert(k.clone(), self.eval_to_json(other, entry_file)?);
+                    out.push((k.clone(), kspan, self.eval_to_spanned(other, &vspan)?));
                 }
             }
         }
-        Ok(serde_json::Value::Object(out))
+        Ok(SpannedNode::new(SpannedVal::Map(out), obj_span))
     }
 }
 
@@ -197,8 +204,8 @@ pub(super) fn collect_function_signatures<'a>(
 ) {
     let Some(val) = val else { return };
     match val {
-        EvalValue::Object(map) => {
-            for (name, fval) in map {
+        EvalValue::Object(obj_rc) => {
+            for (name, fval) in &obj_rc.borrow().entries {
                 known.insert(name.to_ascii_lowercase(), name.clone());
                 if let EvalValue::Function(closure) = fval {
                     if closure_first_param_is_ctx(closure) {
@@ -207,8 +214,8 @@ pub(super) fn collect_function_signatures<'a>(
                 }
             }
         }
-        EvalValue::Array(items) => {
-            for item in items {
+        EvalValue::Array(arr_rc) => {
+            for item in &arr_rc.borrow().items {
                 match item {
                     EvalValue::Function(closure) => {
                         if let FnAst::Function(f) = closure.ast {
@@ -221,8 +228,8 @@ pub(super) fn collect_function_signatures<'a>(
                             }
                         }
                     }
-                    EvalValue::Object(map) => {
-                        if let Some(EvalValue::String(name)) = map.get("name") {
+                    EvalValue::Object(map_rc) => {
+                        if let Some(EvalValue::String(name)) = map_rc.borrow().entries.get("name") {
                             known.insert(name.to_ascii_lowercase(), name.clone());
                         }
                     }

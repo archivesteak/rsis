@@ -96,9 +96,20 @@ pub enum CliError {
     /// Subprocess or stub build failure.
     #[error("{0}")]
     BuildStubs(String),
+
+    /// TUF update signing, rotation, or verification error (`rsis update`).
+    #[error("{0}")]
+    Update(#[from] rsis_updater::UpdaterError),
 }
 
 impl CliError {
+    /// Exit code following RSIS CLI convention (`2` for argument/usage errors, `1` for runtime/build/verification failures).
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => 2,
+            _ => 1,
+        }
+    }
     /// Wrap a `std::io::Error` with a descriptive context message.
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         Self::Io {
@@ -171,7 +182,7 @@ pub fn format_nsi_warning(warn: &NsiWarning) -> String {
     out
 }
 
-/// Format a [`CliError`] with rich `SourceSpan` snippet/callstack context when available.
+/// Format a [`CliError`] with rich `SourceSpan` snippet/callstack context or actionable hints.
 pub fn format_cli_error(err: &CliError) -> String {
     if let CliError::Nsi(nsi_err) = err {
         let base = nsi_err.to_string();
@@ -187,6 +198,15 @@ pub fn format_cli_error(err: &CliError) -> String {
                     }
                 }
             }
+        }
+        return base;
+    }
+    if let CliError::Compile(CompileError::StubNotFound { .. }) = err {
+        let base = err.to_string();
+        if !base.contains("rsis build-stubs") {
+            return format!(
+                "{base}\n  hint: build stubs with `rsis build-stubs --out-dir ./target/stubs --arches x64,x86`, pass `--stub-dir <DIR>`, or set `RSIS_STUBS_DIR` / `RSIS_STUB_DIR`."
+            );
         }
         return base;
     }

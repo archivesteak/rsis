@@ -406,6 +406,12 @@ export class SectionBuilder {
     return this;
   }
 
+  inlineBase64(base64, dest, options = {}) {
+    if (!Array.isArray(this._sec.files)) this._sec.files = [];
+    this._sec.files.push({ inlineBase64: String(base64), dest: String(dest), ...options });
+    return this;
+  }
+
   glob(config) {
     if (!Array.isArray(this._sec.filesGlob)) this._sec.filesGlob = [];
     this._sec.filesGlob.push(config);
@@ -505,6 +511,9 @@ export class Installer {
   showUninstDetails(mode) { this._spec.showUninstDetails = mode; return this; }
   allowRootDir(value = true) { this._spec.allowRootDir = Boolean(value); return this; }
   fileBufSizeMb(mb) { this._spec.fileBufSizeMb = mb; return this; }
+  customInstallTypeText(value) { this._spec.customInstallTypeText = String(value); return this; }
+  noCustomInstallType(value = true) { this._spec.noCustomInstallType = Boolean(value); return this; }
+  componentsOnlyOnCustom(value = true) { this._spec.componentsOnlyOnCustom = Boolean(value); return this; }
 
   compression(config) {
     this._spec.compression = { ...(this._spec.compression ?? {}), ...config };
@@ -533,6 +542,26 @@ export class Installer {
 
   uninstall(config) {
     this._spec.uninstall = { ...(this._spec.uninstall ?? {}), ...config };
+    return this;
+  }
+
+  uninstallSteps(handler) {
+    if (!this._spec.uninstall || typeof this._spec.uninstall !== "object") {
+      this._spec.uninstall = {};
+    }
+    appendSteps(this._spec.uninstall, "steps", handler);
+    return this;
+  }
+
+  uninstallRun(handler) {
+    return this.uninstallSteps(handler);
+  }
+
+  uninstallRunScript(fnOrCode, bindings = undefined) {
+    if (!this._spec.uninstall || typeof this._spec.uninstall !== "object") {
+      this._spec.uninstall = {};
+    }
+    setRunScript(this._spec.uninstall, fnOrCode, bindings);
     return this;
   }
 
@@ -565,6 +594,19 @@ export class Installer {
     return this;
   }
 
+  licenseLangString(key, langId, text) {
+    if (!this._spec.licenseLangStrings) this._spec.licenseLangStrings = {};
+    if (!this._spec.licenseLangStrings[key]) this._spec.licenseLangStrings[key] = {};
+    this._spec.licenseLangStrings[key][String(langId)] = String(text);
+    return this;
+  }
+
+  installType(displayName) {
+    if (!Array.isArray(this._spec.installTypes)) this._spec.installTypes = [];
+    this._spec.installTypes.push(String(displayName));
+    return this;
+  }
+
   file(source, dest, options = {}) {
     if (!Array.isArray(this._spec.files)) this._spec.files = [];
     this._spec.files.push({ source: String(source), dest: String(dest), ...options });
@@ -574,6 +616,18 @@ export class Installer {
   inlineText(text, dest, options = {}) {
     if (!Array.isArray(this._spec.files)) this._spec.files = [];
     this._spec.files.push({ inlineText: String(text), dest: String(dest), ...options });
+    return this;
+  }
+
+  inlineBytes(bytes, dest, options = {}) {
+    if (!Array.isArray(this._spec.files)) this._spec.files = [];
+    this._spec.files.push({ inlineBytes: Array.from(bytes), dest: String(dest), ...options });
+    return this;
+  }
+
+  inlineBase64(base64, dest, options = {}) {
+    if (!Array.isArray(this._spec.files)) this._spec.files = [];
+    this._spec.files.push({ inlineBase64: String(base64), dest: String(dest), ...options });
     return this;
   }
 
@@ -697,6 +751,48 @@ export class Installer {
     return this;
   }
 
+  uninstallFn(name, paramsOrHandler, handler = undefined) {
+    if (!this._spec.uninstallFunctions) this._spec.uninstallFunctions = [];
+    if (typeof paramsOrHandler === "function" || isScriptBuilder(paramsOrHandler)) {
+      this._spec.uninstallFunctions.push({
+        name: String(name),
+        params: [],
+        body: resolveScriptArg(paramsOrHandler),
+      });
+    } else if (Array.isArray(paramsOrHandler) && handler !== undefined) {
+      this._spec.uninstallFunctions.push({
+        name: String(name),
+        params: [...paramsOrHandler],
+        body: resolveScriptArg(handler),
+      });
+    } else if (paramsOrHandler && typeof paramsOrHandler === "object" && "$script" in paramsOrHandler) {
+      this._spec.uninstallFunctions.push({ name: String(name), ...paramsOrHandler });
+    } else if (Array.isArray(paramsOrHandler)) {
+      if (paramsOrHandler.some((item) => !item || typeof item !== "object" || typeof item.type !== "string")) {
+        throw new TypeError(
+          `Installer.uninstallFn('${name}'): when passing parameter names, a handler argument is required.`,
+        );
+      }
+      this._spec.uninstallFunctions.push({
+        name: String(name),
+        params: [],
+        body: paramsOrHandler,
+      });
+    } else {
+      throw new TypeError(
+        `Installer.uninstallFn('${name}'): expected a ScriptBuilder callback, Stmt[], or scriptBlock().`,
+      );
+    }
+    return this;
+  }
+
+  uninstallFnScript(name, fnOrCode, bindingsOrOptions = undefined) {
+    if (!this._spec.uninstallFunctions) this._spec.uninstallFunctions = [];
+    const blk = scriptBlock(fnOrCode, bindingsOrOptions);
+    this._spec.uninstallFunctions.push({ name: String(name), ...blk });
+    return this;
+  }
+
   /**
    * Register installer callbacks. Function values are invoked immediately as typed
    * `ScriptBuilder` callbacks (unlike `defineInstaller`, which serializes JS functions
@@ -727,6 +823,17 @@ export class Installer {
     for (const [k, v] of Object.entries(map)) {
       if (v !== undefined && v !== null) {
         this._spec.uninstallCallbacks[k] = typeof v === "function" ? resolveScriptArg(v) : v;
+      }
+    }
+    return this;
+  }
+
+  uninstallCallbacksScript(map) {
+    if (!this._spec.uninstallCallbacks) this._spec.uninstallCallbacks = {};
+    for (const [k, v] of Object.entries(map)) {
+      if (v !== undefined && v !== null) {
+        this._spec.uninstallCallbacks[k] =
+          typeof v === "function" || typeof v === "string" ? scriptBlock(v) : v;
       }
     }
     return this;

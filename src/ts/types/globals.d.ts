@@ -108,7 +108,14 @@ declare global {
     indexOf(searchString: string, position?: number): number;
     slice(start?: number, end?: number): string;
     substring(start: number, end?: number): string;
+    /** Compile-time config evaluation only. */
     repeat(count: number): string;
+    /** Compile-time config evaluation only. */
+    charAt(pos: number): string;
+    /** Compile-time config evaluation only. */
+    padStart(maxLength: number, fillString?: string): string;
+    /** Compile-time config evaluation only. */
+    padEnd(maxLength: number, fillString?: string): string;
   }
   interface StringConstructor {
     (value?: any): string;
@@ -120,28 +127,60 @@ declare global {
     toString(): string;
     push(...items: T[]): number;
     pop(): T | undefined;
+    /** Compile-time config evaluation only. */
+    shift(): T | undefined;
+    /** Compile-time config evaluation only. */
+    unshift(...items: T[]): number;
     join(separator?: string): string;
     includes(searchElement: T, fromIndex?: number): boolean;
+    /** Compile-time config evaluation only. */
+    indexOf(searchElement: T, fromIndex?: number): number;
+    /** Compile-time config evaluation only. */
     slice(start?: number, end?: number): T[];
+    /** Compile-time config evaluation only. */
     concat(...items: (T | ReadonlyArray<T>)[]): T[];
+    /** Compile-time config evaluation only. */
     reverse(): T[];
+    /** Compile-time config evaluation only. */
+    sort(compareFn?: (a: T, b: T) => number): this;
+    /** Compile-time config evaluation only. */
     flat<U>(this: readonly (readonly U[] | U)[]): U[];
+    /** Compile-time config evaluation only. */
     map<U>(callbackfn: (value: T, index: number, array: T[]) => U, thisArg?: any): U[];
+    /** Compile-time config evaluation only. */
     flatMap<U>(
       callback: (value: T, index: number, array: T[]) => U | ReadonlyArray<U>,
       thisArg?: any,
     ): U[];
+    /** Compile-time config evaluation only. */
     filter<S extends T>(
       predicate: (value: T, index: number, array: T[]) => value is S,
       thisArg?: any,
     ): S[];
     filter(predicate: (value: T, index: number, array: T[]) => unknown, thisArg?: any): T[];
+    /** Compile-time config evaluation only. */
     find<S extends T>(
       predicate: (value: T, index: number, obj: T[]) => value is S,
       thisArg?: any,
     ): S | undefined;
     find(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): T | undefined;
+    /** Compile-time config evaluation only. */
+    findIndex(predicate: (value: T, index: number, obj: T[]) => unknown, thisArg?: any): number;
+    /** Compile-time config evaluation only. */
+    reduce(
+      callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+    ): T;
+    reduce(
+      callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+      initialValue: T,
+    ): T;
+    reduce<U>(
+      callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+      initialValue: U,
+    ): U;
+    /** Compile-time config evaluation only. */
     some(predicate: (value: T, index: number, array: T[]) => unknown, thisArg?: any): boolean;
+    /** Compile-time config evaluation only. */
     every<S extends T>(
       predicate: (value: T, index: number, array: T[]) => value is S,
       thisArg?: any,
@@ -158,6 +197,7 @@ declare global {
     toString(): string;
     join(separator?: string): string;
     includes(searchElement: T, fromIndex?: number): boolean;
+    indexOf(searchElement: T, fromIndex?: number): number;
     slice(start?: number, end?: number): T[];
     concat(...items: (T | ReadonlyArray<T>)[]): T[];
     flat<U>(this: readonly (readonly U[] | U)[]): U[];
@@ -179,6 +219,33 @@ declare global {
       predicate: (value: T, index: number, obj: readonly T[]) => unknown,
       thisArg?: any,
     ): T | undefined;
+    findIndex(predicate: (value: T, index: number, obj: readonly T[]) => unknown, thisArg?: any): number;
+    reduce(
+      callbackfn: (
+        previousValue: T,
+        currentValue: T,
+        currentIndex: number,
+        array: readonly T[],
+      ) => T,
+    ): T;
+    reduce(
+      callbackfn: (
+        previousValue: T,
+        currentValue: T,
+        currentIndex: number,
+        array: readonly T[],
+      ) => T,
+      initialValue: T,
+    ): T;
+    reduce<U>(
+      callbackfn: (
+        previousValue: U,
+        currentValue: T,
+        currentIndex: number,
+        array: readonly T[],
+      ) => U,
+      initialValue: U,
+    ): U;
     some(
       predicate: (value: T, index: number, array: readonly T[]) => unknown,
       thisArg?: any,

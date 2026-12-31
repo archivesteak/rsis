@@ -1,3 +1,4 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PeError, Result};
@@ -27,7 +28,8 @@ pub const APPEND_PATHS: [&str; 6] = [
 ];
 
 /// UAC execution level (`RequestExecutionLevel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ExecutionLevel {
     None,
     User,
@@ -59,7 +61,8 @@ impl ExecutionLevel {
 }
 
 /// Legacy DPI awareness setting (`ManifestDPIAware`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum DpiAware {
     #[default]
     NotSet,
@@ -95,7 +98,8 @@ impl DpiAware {
 }
 
 /// Long path awareness setting (`ManifestLongPathAware`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum LongPathAware {
     #[default]
     NotSet,
@@ -125,7 +129,8 @@ impl LongPathAware {
 }
 
 /// Windows OS entry for `<compatibility><application><supportedOS Id="..."/>` (`ManifestSupportedOS`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum SupportedOs {
     WinVista,
     Win7,
@@ -199,7 +204,8 @@ fn push_xml_escaped(out: &mut String, s: &str) {
 }
 
 /// Safe Rust port of NSIS `manifest.cpp` application manifest generator (`RT_MANIFEST`, ID `1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ManifestBuilder {
     pub xp_style: bool,
     pub execution_level: ExecutionLevel,
@@ -211,9 +217,9 @@ pub struct ManifestBuilder {
     pub max_version_tested: Option<String>,
     pub gdi_scaling: bool,
     pub disable_window_filtering: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub segment_heap: bool,
-    #[serde(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub active_code_page: Option<String>,
     pub rsis_version: String,
     custom_appends: [Vec<String>; 6],
@@ -561,18 +567,18 @@ impl ManifestBuilder {
     }
 
     /// Generates and embeds the UTF-8 manifest into `editor` as `(RT_MANIFEST, 1, lang_id)`.
-    /// Returns `true` if a non-empty manifest was written.
-    pub fn apply_to_pe(&self, editor: &mut ResourceEditor, lang_id: u16) -> bool {
+    /// Returns `Ok(true)` if a non-empty manifest was written.
+    pub fn apply_to_pe(&self, editor: &mut ResourceEditor, lang_id: u16) -> Result<bool> {
         let xml = self.generate();
         if xml.is_empty() {
-            return false;
+            return Ok(false);
         }
-        editor.update_resource(RT_MANIFEST, RT_MANIFEST_ID, lang_id, xml.into_bytes());
-        true
+        editor.update_resource(RT_MANIFEST, RT_MANIFEST_ID, lang_id, xml.into_bytes())?;
+        Ok(true)
     }
 
     /// Convenience helper embedding the manifest under `DEFAULT_LANG_ID` (`1033`).
-    pub fn apply_to_pe_default_lang(&self, editor: &mut ResourceEditor) -> bool {
+    pub fn apply_to_pe_default_lang(&self, editor: &mut ResourceEditor) -> Result<bool> {
         self.apply_to_pe(editor, DEFAULT_LANG_ID)
     }
 }

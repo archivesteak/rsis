@@ -50,7 +50,7 @@ public sealed record SpecEdges
     public static implicit operator SpecEdges(short all) => new(all);
 
     /// <summary>Implicit conversion from an integer scalar (checked to <see cref="short"/>).</summary>
-    public static implicit operator SpecEdges(int all) => new((short)all);
+    public static implicit operator SpecEdges(int all) => new(checked((short)all));
 }
 
 internal sealed class SpecEdgesJsonConverter : JsonConverter<SpecEdges>
@@ -127,8 +127,32 @@ public sealed class SupportedOsList
 
 internal sealed class SupportedOsListJsonConverter : JsonConverter<SupportedOsList>
 {
-    public override SupportedOsList Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException("Deserialization of SupportedOsList is not required.");
+    public override SupportedOsList Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            return reader.GetString() switch
+            {
+                "default" => SupportedOsList.Default,
+                "none" => SupportedOsList.None,
+                "all" => SupportedOsList.All,
+                var other => throw new JsonException($"Unknown SupportedOsList value '{other}'."),
+            };
+        }
+        var obj = JsonNode.Parse(ref reader) as JsonObject
+            ?? throw new JsonException("Expected string or object for SupportedOsList.");
+        if (obj["explicit"] is JsonArray arr)
+        {
+            var items = new List<string>(arr.Count);
+            foreach (var n in arr)
+            {
+                if (n is not null) items.Add(n.GetValue<string>());
+            }
+            return SupportedOsList.Explicit([.. items]);
+        }
+        throw new JsonException("SupportedOsList object must contain an 'explicit' array.");
+    }
+
     public override void Write(Utf8JsonWriter writer, SupportedOsList value, JsonSerializerOptions options) =>
         value.WriteJson(writer);
 }
@@ -165,8 +189,37 @@ public sealed class LicenseForceSelection
 
 internal sealed class LicenseForceSelectionJsonConverter : JsonConverter<LicenseForceSelection>
 {
-    public override LicenseForceSelection Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override LicenseForceSelection Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected string or object for LicenseForceSelection.");
+        if (node is JsonValue val && val.TryGetValue<string>(out var s))
+        {
+            return s switch
+            {
+                "off" => LicenseForceSelection.Off,
+                "checkbox" => LicenseForceSelection.Checkbox(),
+                "radioButtons" => LicenseForceSelection.RadioButtons(),
+                _ => throw new JsonException($"Unknown LicenseForceSelection string '{s}'."),
+            };
+        }
+        if (node is JsonObject obj)
+        {
+            if (obj["checkbox"] is JsonObject cb)
+            {
+                return LicenseForceSelection.Checkbox(
+                    (cb["acceptText"] ?? cb["accept_text"])?.GetValue<string>());
+            }
+            if (obj["radioButtons"] is JsonObject rb)
+            {
+                return LicenseForceSelection.RadioButtons(
+                    (rb["acceptText"] ?? rb["accept_text"])?.GetValue<string>(),
+                    (rb["declineText"] ?? rb["decline_text"])?.GetValue<string>());
+            }
+        }
+        throw new JsonException("Invalid LicenseForceSelection JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, LicenseForceSelection value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -197,8 +250,26 @@ public sealed class InstallColors
 
 internal sealed class InstallColorsJsonConverter : JsonConverter<InstallColors>
 {
-    public override InstallColors Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override InstallColors Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected string or object for InstallColors.");
+        if (node is JsonValue val && val.TryGetValue<string>(out var s))
+        {
+            if (s == "windows") return InstallColors.Windows;
+            throw new JsonException($"Unknown InstallColors string '{s}'.");
+        }
+        if (node is JsonObject obj && obj["custom"] is JsonObject custom)
+        {
+            uint fg = (custom["foregroundRgb"] ?? custom["foreground_rgb"])?.GetValue<uint>()
+                ?? throw new JsonException("InstallColors.custom missing foregroundRgb.");
+            uint bg = (custom["backgroundRgb"] ?? custom["background_rgb"])?.GetValue<uint>()
+                ?? throw new JsonException("InstallColors.custom missing backgroundRgb.");
+            return InstallColors.Custom(fg, bg);
+        }
+        throw new JsonException("Invalid InstallColors JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, InstallColors value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -224,8 +295,26 @@ public sealed class LicenseBg
 
 internal sealed class LicenseBgJsonConverter : JsonConverter<LicenseBg>
 {
-    public override LicenseBg Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override LicenseBg Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected string or object for LicenseBg.");
+        if (node is JsonValue val && val.TryGetValue<string>(out var s))
+        {
+            return s switch
+            {
+                "gray" => LicenseBg.Gray,
+                "windows" => LicenseBg.Windows,
+                _ => throw new JsonException($"Unknown LicenseBg string '{s}'."),
+            };
+        }
+        if (node is JsonObject obj && obj["rgb"] is JsonNode rgb)
+        {
+            return LicenseBg.Rgb(rgb.GetValue<uint>());
+        }
+        throw new JsonException("Invalid LicenseBg JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, LicenseBg value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -254,8 +343,24 @@ public sealed class SpaceTexts
 
 internal sealed class SpaceTextsJsonConverter : JsonConverter<SpaceTexts>
 {
-    public override SpaceTexts Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override SpaceTexts Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected string or object for SpaceTexts.");
+        if (node is JsonValue val && val.TryGetValue<string>(out var s))
+        {
+            if (s == "disabled") return SpaceTexts.Disabled;
+            throw new JsonException($"Unknown SpaceTexts string '{s}'.");
+        }
+        if (node is JsonObject obj && obj["custom"] is JsonObject custom)
+        {
+            return SpaceTexts.Custom(
+                custom["required"]?.GetValue<string>(),
+                custom["available"]?.GetValue<string>());
+        }
+        throw new JsonException("Invalid SpaceTexts JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, SpaceTexts value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -268,8 +373,18 @@ public abstract class SpecLayoutNode
 
 internal sealed class SpecLayoutNodeJsonConverter : JsonConverter<SpecLayoutNode>
 {
-    public override SpecLayoutNode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override SpecLayoutNode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var obj = JsonNode.Parse(ref reader) as JsonObject
+            ?? throw new JsonException("Expected JSON object for SpecLayoutNode.");
+        if (obj.ContainsKey("type") && !obj.ContainsKey("kind"))
+        {
+            return obj.Deserialize<SpecLayoutContainer>(options)
+                ?? throw new JsonException("Failed to deserialize SpecLayoutContainer.");
+        }
+        return obj.Deserialize<SpecCustomControl>(options)
+            ?? throw new JsonException("Failed to deserialize SpecCustomControl.");
+    }
 
     public override void Write(Utf8JsonWriter writer, SpecLayoutNode value, JsonSerializerOptions options)
     {
@@ -330,8 +445,28 @@ public sealed class CallbackAction
 
 internal sealed class CallbackActionJsonConverter : JsonConverter<CallbackAction>
 {
-    public override CallbackAction Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override CallbackAction Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected string, array, or object for CallbackAction.");
+        if (node is JsonValue val && val.TryGetValue<string>(out var fn))
+        {
+            return CallbackAction.FromFunction(fn);
+        }
+        if (node is JsonArray arr)
+        {
+            var stmts = arr.Deserialize<List<RsisStmt>>(options) ?? [];
+            return CallbackAction.FromStatements(stmts);
+        }
+        if (node is JsonObject obj && obj.ContainsKey("$script"))
+        {
+            var script = obj.Deserialize<ScriptBlock>(options)
+                ?? throw new JsonException("Failed to deserialize ScriptBlock in CallbackAction.");
+            return CallbackAction.FromScript(script);
+        }
+        throw new JsonException("Invalid CallbackAction JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, CallbackAction value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -370,8 +505,24 @@ public sealed class ScriptOrStmts
 
 internal sealed class ScriptOrStmtsJsonConverter : JsonConverter<ScriptOrStmts>
 {
-    public override ScriptOrStmts Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        throw new NotSupportedException();
+    public override ScriptOrStmts Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var node = JsonNode.Parse(ref reader)
+            ?? throw new JsonException("Expected array or $script object for ScriptOrStmts.");
+        if (node is JsonArray arr)
+        {
+            var stmts = arr.Deserialize<List<RsisStmt>>(options) ?? [];
+            return ScriptOrStmts.FromStatements(stmts);
+        }
+        if (node is JsonObject obj && obj.ContainsKey("$script"))
+        {
+            var script = obj.Deserialize<ScriptBlock>(options)
+                ?? throw new JsonException("Failed to deserialize ScriptBlock in ScriptOrStmts.");
+            return ScriptOrStmts.FromScript(script);
+        }
+        throw new JsonException("Invalid ScriptOrStmts JSON representation.");
+    }
+
     public override void Write(Utf8JsonWriter writer, ScriptOrStmts value, JsonSerializerOptions options) =>
         value.WriteJson(writer, options);
 }
@@ -1124,7 +1275,9 @@ public sealed class FileEntrySpec
     /// <summary>Raw embedded byte content (serialized as a JSON array of 0..255 integers).</summary>
     [JsonConverter(typeof(ByteArrayAsIntArrayConverter))]
     public byte[]? InlineBytes { get; set; }
-    /// <summary>UTF-8 inline text content (normalized to <c>inlineBytes</c> by RSIS).</summary>
+    /// <summary>Base64-encoded inline binary content.</summary>
+    public string? InlineBase64 { get; set; }
+    /// <summary>UTF-8 inline text content.</summary>
     public string? InlineText { get; set; }
     /// <summary>Destination file path inside the target machine.</summary>
     public string Dest { get; set; } = string.Empty;
@@ -1271,7 +1424,7 @@ public sealed class ArpSpec
     /// <summary>Comments.</summary>
     public string? Comments { get; set; }
     /// <summary>Estimated size in KiB.</summary>
-    public uint? EstimatedSizeKb { get; set; }
+    public ulong? EstimatedSizeKb { get; set; }
     /// <summary>Set <c>NoModify=1</c>.</summary>
     public bool NoModify { get; set; } = true;
     /// <summary>Set <c>NoRepair=1</c>.</summary>

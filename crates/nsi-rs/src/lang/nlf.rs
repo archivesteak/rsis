@@ -165,10 +165,6 @@ impl<'a> ByteLineScanner<'a> {
         }
         None
     }
-
-    fn remainder(&self) -> &'a [u8] {
-        &self.bytes[self.pos..]
-    }
 }
 
 /// Parse an `.nlf` file (versions 2..=6) from raw bytes into a `LanguageSpec`.
@@ -178,11 +174,7 @@ impl<'a> ByteLineScanner<'a> {
 pub fn parse_nlf(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
     let (bom, payload) = detect_bom(bytes)?;
     match bom {
-        DetectedBom::Utf8 => {
-            let text = std::str::from_utf8(payload)
-                .map_err(|e| LangError::InvalidEncoding(format!("invalid UTF-8: {e}")))?;
-            parse_nlf_decoded(text, name)
-        }
+        DetectedBom::Utf8 => parse_nlf_utf8_bytes(payload, name),
         DetectedBom::Utf16Le => {
             let text = decode_utf16(payload, false)?;
             parse_nlf_decoded(&text, name)
@@ -193,6 +185,20 @@ pub fn parse_nlf(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, Lan
         }
         DetectedBom::None => parse_nlf_ansi(payload, name),
     }
+}
+
+/// Parse a UTF-8 BOM `.nlf` stream, skipping `#` / `;` comments and blank lines before strict
+/// UTF-8 validation of active lines so non-UTF-8 bytes inside comments do not abort parsing.
+fn parse_nlf_utf8_bytes(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, LangError> {
+    let mut raw = ByteLineScanner::new(bytes);
+    let mut active_lines = Vec::new();
+    while let Some(line_bytes) = raw.next_line() {
+        let s = std::str::from_utf8(line_bytes)
+            .map_err(|e| LangError::InvalidEncoding(format!("invalid UTF-8: {e}")))?;
+        active_lines.push(s);
+    }
+    let joined = active_lines.join("\n");
+    parse_nlf_decoded(&joined, name)
 }
 
 /// Compatibility alias for [`parse_nlf`] (accepts NLF versions `2..=6`).
@@ -220,10 +226,11 @@ fn parse_nlf_decoded(text: &str, name: Option<String>) -> Result<LanguageSpec, L
     let font_line = lines.next_line().ok_or_else(|| LangError::UnexpectedEof {
         expected: "font name".to_string(),
     })?;
-    let font_name = if font_line == "-" {
+    let font_trimmed = font_line.trim();
+    let font_name = if font_trimmed == "-" {
         None
     } else {
-        Some(font_line.to_string())
+        Some(font_trimmed.to_string())
     };
 
     // 4. Font size
@@ -300,26 +307,29 @@ fn parse_nlf_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, La
         })?;
     let codepage = parse_codepage(codepage_str)?;
 
-    // Decode font name and remaining body using the declared codepage.
+    // Decode font name and active (non-comment) body lines using the declared codepage so
+    // non-codepage bytes inside `#` / `;` comments do not abort parsing.
     let (font_name, body_text) = if codepage == UNICODE_CODEPAGE {
-        // Unicode-only file saved without BOM: accept valid UTF-8.
-        let font = if font_bytes == b"-" {
+        let font = if font_bytes.trim_ascii() == b"-" {
             None
         } else {
             let s = std::str::from_utf8(font_bytes).map_err(|e| {
                 LangError::InvalidEncoding(format!("invalid UTF-8 in font name: {e}"))
             })?;
-            Some(s.to_string())
+            Some(s.trim().to_string())
         };
-        let body = std::str::from_utf8(raw.remainder())
-            .map_err(|e| LangError::InvalidEncoding(format!("invalid UTF-8 body: {e}")))?
-            .to_string();
-        (font, body)
+        let mut active = Vec::new();
+        while let Some(line_bytes) = raw.next_line() {
+            let s = std::str::from_utf8(line_bytes)
+                .map_err(|e| LangError::InvalidEncoding(format!("invalid UTF-8 body: {e}")))?;
+            active.push(s.to_string());
+        }
+        (font, active.join("\n"))
     } else {
         let encoding =
             encoding_for_codepage(codepage).ok_or(LangError::UnsupportedCodepage(codepage))?;
 
-        let font = if font_bytes == b"-" {
+        let font = if font_bytes.trim_ascii() == b"-" {
             None
         } else {
             let decoded = encoding
@@ -329,16 +339,19 @@ fn parse_nlf_ansi(bytes: &[u8], name: Option<String>) -> Result<LanguageSpec, La
                         "invalid CP{codepage} bytes in font name"
                     ))
                 })?;
-            Some(decoded.into_owned())
+            Some(decoded.trim().to_string())
         };
 
-        let body = encoding
-            .decode_without_bom_handling_and_without_replacement(raw.remainder())
-            .ok_or_else(|| {
-                LangError::InvalidEncoding(format!("invalid CP{codepage} bytes in NLF body"))
-            })?
-            .into_owned();
-        (font, body)
+        let mut active = Vec::new();
+        while let Some(line_bytes) = raw.next_line() {
+            let decoded = encoding
+                .decode_without_bom_handling_and_without_replacement(line_bytes)
+                .ok_or_else(|| {
+                    LangError::InvalidEncoding(format!("invalid CP{codepage} bytes in NLF body"))
+                })?;
+            active.push(decoded.into_owned());
+        }
+        (font, active.join("\n"))
     };
 
     let mut body_lines = StrLineScanner::new(&body_text);
@@ -406,7 +419,7 @@ fn parse_rtl_and_strings(
     let rtl_line = lines.next_line().ok_or_else(|| LangError::UnexpectedEof {
         expected: "RTL setting".to_string(),
     })?;
-    let rtl = rtl_line == "RTL";
+    let rtl = rtl_line.trim() == "RTL";
 
     // 7. Read all non-virtual, non-special built-in strings in exact NLFStrings[] order,
     //    filling entries introduced after `nlf_version` with NSIS English defaults.
@@ -438,7 +451,8 @@ fn parse_rtl_and_strings(
 }
 
 fn parse_nlf_header(line: &str) -> Result<u32, LangError> {
-    let version_str = line
+    let trimmed = line.trim();
+    let version_str = trimmed
         .strip_prefix("NLF v")
         .ok_or_else(|| LangError::InvalidNlfHeader {
             found: line.to_string(),
@@ -458,7 +472,7 @@ fn parse_nlf_header(line: &str) -> Result<u32, LangError> {
 }
 
 fn parse_lang_id(line: &str) -> Result<u16, LangError> {
-    let lang_id: u16 = line.parse().map_err(|_| LangError::InvalidLangId {
+    let lang_id: u16 = line.trim().parse().map_err(|_| LangError::InvalidLangId {
         value: line.to_string(),
     })?;
     if lang_id == 0 {
@@ -470,20 +484,22 @@ fn parse_lang_id(line: &str) -> Result<u16, LangError> {
 }
 
 fn parse_font_size(line: &str) -> Result<Option<u32>, LangError> {
-    if line == "-" {
+    let trimmed = line.trim();
+    if trimmed == "-" {
         return Ok(None);
     }
-    let size: u32 = line.parse().map_err(|_| LangError::InvalidFontSize {
+    let size: u32 = trimmed.parse().map_err(|_| LangError::InvalidFontSize {
         value: line.to_string(),
     })?;
     Ok(Some(size))
 }
 
 fn parse_codepage(line: &str) -> Result<u32, LangError> {
-    if line == "-" {
+    let trimmed = line.trim();
+    if trimmed == "-" {
         return Ok(DEFAULT_ASCII_CODEPAGE);
     }
-    let cp: u32 = line.parse().map_err(|_| LangError::InvalidCodepage {
+    let cp: u32 = trimmed.parse().map_err(|_| LangError::InvalidCodepage {
         value: line.to_string(),
     })?;
     if is_unicode_codepage(cp) && cp != UNICODE_CODEPAGE {

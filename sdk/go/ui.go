@@ -230,8 +230,9 @@ func (s *ScreenBuilder) Layout(kind LayoutNodeKind, fn ...func(*LayoutBuilder)) 
 
 // LayoutBuilder fluently builds a LayoutContainer tree.
 type LayoutBuilder struct {
-	c     LayoutContainer
-	synth *funcSynthesizer
+	c        LayoutContainer
+	synth    *funcSynthesizer
+	localFns []SpecFunction
 }
 
 // NewLayout creates a standalone LayoutBuilder.
@@ -241,6 +242,20 @@ func NewLayout(kind LayoutNodeKind) *LayoutBuilder {
 
 func newLayoutWithSynth(kind LayoutNodeKind, synth *funcSynthesizer) *LayoutBuilder {
 	return &LayoutBuilder{c: LayoutContainer{Type: kind}, synth: synth}
+}
+
+func (l *LayoutBuilder) ensureSynth() *funcSynthesizer {
+	if l.synth == nil {
+		l.synth = newFuncSynthesizer(&l.localFns)
+	}
+	return l.synth
+}
+
+// SynthesizedFunctions returns callbacks synthesized when used standalone.
+func (l *LayoutBuilder) SynthesizedFunctions() []SpecFunction {
+	out := make([]SpecFunction, len(l.localFns))
+	copy(out, l.localFns)
+	return out
 }
 
 func (l *LayoutBuilder) Build() LayoutContainer {
@@ -277,7 +292,7 @@ func (l *LayoutBuilder) Gradient(toRGB uint32, angle uint16) *LayoutBuilder {
 }
 
 func (l *LayoutBuilder) addContainer(kind LayoutNodeKind, fn func(*LayoutBuilder)) *LayoutBuilder {
-	child := newLayoutWithSynth(kind, l.synth)
+	child := newLayoutWithSynth(kind, l.ensureSynth())
 	if fn != nil {
 		fn(child)
 	}
@@ -305,7 +320,7 @@ func (l *LayoutBuilder) Spacer(flex uint16) *LayoutBuilder {
 
 // Control appends a leaf CustomControl child node.
 func (l *LayoutBuilder) Control(id string, kind CustomControlKind, fn ...func(*ControlBuilder)) *LayoutBuilder {
-	cb := newControlWithSynth(id, kind, l.synth)
+	cb := newControlWithSynth(id, kind, l.ensureSynth())
 	if len(fn) > 0 && fn[0] != nil {
 		fn[0](cb)
 	}

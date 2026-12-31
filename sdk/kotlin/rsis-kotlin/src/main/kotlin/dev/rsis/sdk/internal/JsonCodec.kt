@@ -160,6 +160,11 @@ object JsonCodec {
 
     private class Parser(private val s: String) {
         private var pos = 0
+        private var depth = 0
+
+        companion object {
+            private const val MAX_DEPTH = 128
+        }
 
         fun isAtEnd(): Boolean = pos >= s.length
 
@@ -201,59 +206,71 @@ object JsonCodec {
         }
 
         private fun parseObject(): LinkedHashMap<String, Any?> {
-            pos++ // '{'
-            val map = LinkedHashMap<String, Any?>()
-            skipWhitespace()
-            if (!isAtEnd() && peek() == '}') {
-                pos++
-                return map
-            }
-            while (true) {
+            depth++
+            if (depth > MAX_DEPTH) throw error("Maximum JSON nesting depth ($MAX_DEPTH) exceeded")
+            try {
+                pos++ // '{'
+                val map = LinkedHashMap<String, Any?>()
                 skipWhitespace()
-                if (isAtEnd() || peek() != '"') {
-                    throw error("Expected string key in object")
+                if (!isAtEnd() && peek() == '}') {
+                    pos++
+                    return map
                 }
-                val key = parseString()
-                skipWhitespace()
-                if (isAtEnd() || peek() != ':') {
-                    throw error("Expected ':' after object key '$key'")
-                }
-                pos++ // ':'
-                val value = parseValue()
-                map[key] = value
-                skipWhitespace()
-                if (isAtEnd()) throw error("Unterminated object")
-                when (val ch = peek()) {
-                    ',' -> pos++
-                    '}' -> {
-                        pos++
-                        return map
+                while (true) {
+                    skipWhitespace()
+                    if (isAtEnd() || peek() != '"') {
+                        throw error("Expected string key in object")
                     }
-                    else -> throw error("Expected ',' or '}' in object, found '$ch'")
+                    val key = parseString()
+                    skipWhitespace()
+                    if (isAtEnd() || peek() != ':') {
+                        throw error("Expected ':' after object key '$key'")
+                    }
+                    pos++ // ':'
+                    val value = parseValue()
+                    map[key] = value
+                    skipWhitespace()
+                    if (isAtEnd()) throw error("Unterminated object")
+                    when (val ch = peek()) {
+                        ',' -> pos++
+                        '}' -> {
+                            pos++
+                            return map
+                        }
+                        else -> throw error("Expected ',' or '}' in object, found '$ch'")
+                    }
                 }
+            } finally {
+                depth--
             }
         }
 
         private fun parseArray(): ArrayList<Any?> {
-            pos++ // '['
-            val list = ArrayList<Any?>()
-            skipWhitespace()
-            if (!isAtEnd() && peek() == ']') {
-                pos++
-                return list
-            }
-            while (true) {
-                list.add(parseValue())
+            depth++
+            if (depth > MAX_DEPTH) throw error("Maximum JSON nesting depth ($MAX_DEPTH) exceeded")
+            try {
+                pos++ // '['
+                val list = ArrayList<Any?>()
                 skipWhitespace()
-                if (isAtEnd()) throw error("Unterminated array")
-                when (val ch = peek()) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        return list
-                    }
-                    else -> throw error("Expected ',' or ']' in array, found '$ch'")
+                if (!isAtEnd() && peek() == ']') {
+                    pos++
+                    return list
                 }
+                while (true) {
+                    list.add(parseValue())
+                    skipWhitespace()
+                    if (isAtEnd()) throw error("Unterminated array")
+                    when (val ch = peek()) {
+                        ',' -> pos++
+                        ']' -> {
+                            pos++
+                            return list
+                        }
+                        else -> throw error("Expected ',' or ']' in array, found '$ch'")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 
@@ -329,7 +346,11 @@ object JsonCodec {
             }
             val token = s.substring(start, pos)
             return if (isFloat) {
-                token.toDouble()
+                val d = token.toDouble()
+                if (!d.isFinite()) {
+                    throw error("JSON number out of finite floating-point range: '$token'")
+                }
+                d
             } else {
                 token.toLongOrNull() ?: BigInteger(token)
             }

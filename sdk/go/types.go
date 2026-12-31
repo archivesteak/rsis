@@ -10,6 +10,15 @@ import (
 // matching Rust serde's representation of Vec<u8> for FileEntrySpec.inlineBytes.
 type ByteArray []byte
 
+// ByteArrayPtr returns a non-nil pointer to a copy of b as a ByteArray so even
+// an empty slice serializes as "inlineBytes": [] rather than being omitted.
+func ByteArrayPtr(b []byte) *ByteArray {
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	ba := ByteArray(cp)
+	return &ba
+}
+
 func (b ByteArray) MarshalJSON() ([]byte, error) {
 	if b == nil {
 		return []byte("null"), nil
@@ -1053,10 +1062,11 @@ type SectionSpec struct {
 	Run          *StepList       `json:"run,omitempty"`
 }
 
-// FileEntrySpec specifies a file packed from disk, raw bytes, or inline UTF-8 text.
+// FileEntrySpec specifies a file packed from disk, raw bytes, base64, or inline UTF-8 text.
 type FileEntrySpec struct {
 	Source        string        `json:"source,omitempty"`
-	InlineBytes   ByteArray     `json:"inlineBytes,omitempty"`
+	InlineBytes   *ByteArray    `json:"inlineBytes,omitempty"`
+	InlineBase64  *string       `json:"inlineBase64,omitempty"`
 	InlineText    *string       `json:"inlineText,omitempty"`
 	Dest          string        `json:"dest"`
 	Overwrite     OverwriteMode `json:"overwrite,omitempty"`
@@ -1139,7 +1149,7 @@ type ArpSpec struct {
 	URLUpdateInfo        string  `json:"urlUpdateInfo,omitempty"`
 	Contact              string  `json:"contact,omitempty"`
 	Comments             string  `json:"comments,omitempty"`
-	EstimatedSizeKb      *uint32 `json:"estimatedSizeKb,omitempty"`
+	EstimatedSizeKb      *uint64 `json:"estimatedSizeKb,omitempty"`
 	NoModify             *bool   `json:"noModify,omitempty"`
 	NoRepair             *bool   `json:"noRepair,omitempty"`
 }
@@ -1206,9 +1216,13 @@ type CallbacksSpec struct {
 	OnRebootFailed     *CallbackAction `json:"onRebootFailed,omitempty"`
 }
 
-func boolPtr(v bool) *bool       { return &v }
-func strPtr(v string) *string    { return &v }
-func u16Ptr(v uint16) *uint16    { return &v }
-func u32Ptr(v uint32) *uint32    { return &v }
-func i32Ptr(v int32) *int32      { return &v }
-func i64Ptr(v int64) *int64      { return &v }
+// Ptr returns a pointer to a copy of v (useful for optional struct fields and RunOptions).
+func Ptr[T any](v T) *T { return &v }
+
+func boolPtr(v bool) *bool    { return &v }
+func strPtr(v string) *string { return &v }
+func u16Ptr(v uint16) *uint16 { return &v }
+func u32Ptr(v uint32) *uint32 { return &v }
+func u64Ptr(v uint64) *uint64 { return &v }
+func i32Ptr(v int32) *int32   { return &v }
+func i64Ptr(v int64) *int64   { return &v }

@@ -313,7 +313,7 @@ pub struct InstallerConfig {
     /// File compression policy (`SetCompress`).
     #[serde(default)]
     pub compress_mode: CompressMode,
-    /// Compression level `0..=9` (`SetCompressionLevel`, default `9`).
+    /// Compression level (`1..=22` for Zstd, `0..=9` for LZMA; `SetCompressionLevel`).
     #[serde(default = "default_compress_level")]
     pub compress_level: u32,
     /// LZMA dictionary size in MiB (`SetCompressorDictSize`, default `8`).

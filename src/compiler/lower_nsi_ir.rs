@@ -11,10 +11,9 @@ use std::path::Path;
 
 use rsis_core::common::{
     CallbackKind, IntWidth, PageKind, RegValueKind, RegView, ShowWindowCmd, COLOR_BTNFACE,
-    PF_BACK_ENABLE, PF_BACK_SHOW, PF_CANCEL_ENABLE, PF_DIR_NO_BTN_DISABLE,
-    PF_LICENSE_FORCE_SELECTION, PF_LICENSE_NO_FORCE_SELECTION, PF_LICENSE_SELECTED,
-    PF_LICENSE_STREAM, PF_NEXT_ENABLE, REGROOTVIEW32, REGROOTVIEW64, SF_RO, SF_SECGRPEND,
-    SF_SELECTED,
+    IDC_BRANDIMAGE, IDD_LICENSE, PF_BACK_ENABLE, PF_BACK_SHOW, PF_CANCEL_ENABLE,
+    PF_DIR_NO_BTN_DISABLE, PF_LICENSE_FORCE_SELECTION, PF_LICENSE_NO_FORCE_SELECTION,
+    PF_LICENSE_SELECTED, PF_LICENSE_STREAM, PF_NEXT_ENABLE,
 };
 use nsi_rs::ir::variable::{
     BuiltinVar, INST_BASE_VARS_NUM, INST_CLICK, INST_CMDLINE, INST_EXEDIR, INST_EXEFILE,
@@ -22,9 +21,9 @@ use nsi_rs::ir::variable::{
     INST_PLUGINSDIR, INST_TEMP,
 };
 use nsi_rs::ir::{
-    BuiltinPluginCall, CallTarget, CompressMode, DatablockAsset, DatablockRef, DatablockSource,
-    DelRegAction, DirVerifyMode, DllCallMode, FileOpenMode, FlagValue, GetOsInfoOp, ImageControlTarget,
-    ImageId, IniWriteAction, InstTypeSetMode, InstallColorsSpec, InstallerIr, IntFmtMode, IntOpKind,
+    BuiltinPluginCall, CallTarget, CompressMode, DatablockRef, DelRegAction, DirVerifyMode,
+    DllCallMode, FileOpenMode, FlagValue, GetOsInfoOp, ImageControlTarget, ImageId,
+    IniWriteAction, InstTypeSetMode, InstallColorsSpec, InstallerIr, IntFmtMode, IntOpKind,
     IrInstruction, IrStmt, JumpTarget, LicenseData, LicenseForceSelection, PageIr, ProgramIr,
     PushPopOp, RegBinaryData, RegWriteValue, SectionRef, SectionSetMode, SendMessageParam,
     ShowWindowState, SilentInstallMode, SilentUninstallMode, SpaceTexts, StringExpr, VarRef,
@@ -33,23 +32,24 @@ use nsi_rs::ir::{
 use nsi_rs::lang::{
     BuiltinStringId, LangWarning, LanguageCatalog, PlannedManifestLanguages, TableMode,
 };
-use pe_rs::{
-    IDC_BRANDIMAGE, IDD_DIR, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB, IDD_LICENSE_FSRB,
-    IDD_SELCOM, IDD_UNINST,
-};
-use crate::spec::{
-    BuildUnit, PlannedLanguageInfo, UninstallerPayloadMode, UsedDialogs, IDD_NATIVE_CUSTOM,
-    IDD_NATIVE_FINISH, IDD_NATIVE_WELCOME,
-};
 use rsis_core::vm::{
-    BuiltinId, CodeTarget, ConstValue, HostOp, KnownFolderId, LicenseBody, ManifestBgGradient,
-    ManifestInstallColors, ManifestInstallDirReg, ManifestLanguage, ManifestPage, ManifestSection,
-    RsisManifest, StringTemplate, SystemIntrinsicOp, TemplatePart, VmFunction, VmInstr, VmModule,
+    BuiltinId, CodeTarget, ConstValue, HostOp, InstTypePropAction, KnownFolderId, LicenseBody,
+    ManifestBgGradient, ManifestInstallColors, ManifestInstallDirReg, ManifestLanguage,
+    ManifestPage, ManifestSection, RsisManifest, SectionPropAction, StringTemplate,
+    SystemIntrinsicOp, TemplatePart, VmInstr, WinVerField as VmWinVerField,
     BIT_AND, BIT_NOT, BIT_OR, BIT_SAR, BIT_SHL, BIT_SHR, BIT_XOR, CMP_EQ, CMP_LE, CMP_LT,
     CMP_STREQ, CMP_STREQ_CI, CMP_ULT, STR_FMT32, STR_FMT64, STR_LEN, STR_SLICE,
 };
 
+use crate::compiler::build_unit::{
+    BuildConfig, BuildUnit, DatablockAsset, DatablockSource, PeResourcePlan, PlannedLanguageInfo,
+    UninstallerPayloadMode, UsedDialogs,
+};
 use crate::compiler::error::CompileError;
+use crate::compiler::lower_common::{
+    decode_license_bytes_bom_aware, derive_install_dir_auto_append, mark_used_dialog,
+    normalize_section_inst_types, patch_local_jump, InstTypeNormalizeMode, VmModuleBuilder,
+};
 
 /// Lower a validated [`InstallerIr`] directly into a [`BuildUnit`] targeting `RSISPAK` v1 +
 /// `RsisManifest` + `VmModule`.
@@ -57,8 +57,7 @@ pub fn lower_nsi_ir(ir: &InstallerIr) -> Result<BuildUnit, CompileError> {
     ir.validate()?;
 
     let mut warnings = Vec::new();
-    let config = ir.config.clone();
-    if config.solid && config.compress_mode == CompressMode::Off {
+    if ir.config.solid && ir.config.compress_mode == CompressMode::Off {
         warnings.push(
             "'SetCompress off' encountered, and in solid compression mode. Effectively ignored."
                 .to_string(),
@@ -114,9 +113,12 @@ pub fn lower_nsi_ir(ir: &InstallerIr) -> Result<BuildUnit, CompileError> {
             (None, Vec::new(), Vec::new())
         };
 
+    let config = BuildConfig::from(&ir.config);
+    let resources = PeResourcePlan::try_from(&ir.resources)?;
+
     Ok(BuildUnit {
         config,
-        resources: ir.resources.clone(),
+        resources,
         mui2_preset: None,
         install_manifest: install_lowered.manifest,
         uninstall_manifest,
@@ -127,7 +129,7 @@ pub fn lower_nsi_ir(ir: &InstallerIr) -> Result<BuildUnit, CompileError> {
         planned_languages,
         branding_image_const_slots: install_lowered.branding_image_const_slots,
         uninstall_branding_image_const_slots: uninstall_branding_slots,
-        lang_warnings,
+        lang_warnings: lang_warnings.into_iter().map(|w| w.to_string()).collect(),
         warnings,
     })
 }
@@ -352,12 +354,8 @@ struct ProgramLoweringCtx<'a> {
     assets: Vec<DatablockAsset>,
     orig_asset_map: HashMap<usize, u32>,
 
-    // VM module accumulators
-    const_pool: Vec<ConstValue>,
-    const_index: HashMap<ConstValue, u32>,
-    code_targets: Vec<CodeTarget>,
-    code_target_index: HashMap<CodeTarget, u32>,
-    functions: Vec<VmFunction>,
+    // VM module accumulator (shared with `crate::spec::lower`)
+    vm: VmModuleBuilder,
 
     // Symbol maps
     func_ids: HashMap<String, u32>,
@@ -383,11 +381,7 @@ impl<'a> ProgramLoweringCtx<'a> {
             is_uninstall,
             assets: Vec::new(),
             orig_asset_map: HashMap::new(),
-            const_pool: Vec::new(),
-            const_index: HashMap::new(),
-            code_targets: Vec::new(),
-            code_target_index: HashMap::new(),
-            functions: Vec::new(),
+            vm: VmModuleBuilder::new(),
             func_ids: HashMap::new(),
             global_labels: HashMap::new(),
             func_states: Vec::new(),
@@ -410,7 +404,7 @@ impl<'a> ProgramLoweringCtx<'a> {
         if let Some(&id) = self.orig_asset_map.get(&orig) {
             return Some(id);
         }
-        let asset = self.ir.datablock.get(orig)?.clone();
+        let asset = DatablockAsset::from(self.ir.datablock.get(orig)?);
         let id = self.assets.len() as u32;
         self.assets.push(asset);
         self.orig_asset_map.insert(orig, id);
@@ -425,44 +419,22 @@ impl<'a> ProgramLoweringCtx<'a> {
     }
 
     fn intern_const(&mut self, val: ConstValue) -> u32 {
-        if let Some(&idx) = self.const_index.get(&val) {
-            return idx;
-        }
-        let idx = self.const_pool.len() as u32;
-        self.const_pool.push(val.clone());
-        self.const_index.insert(val, idx);
-        idx
+        self.vm.intern_const(val)
     }
 
     /// Allocate a dedicated (non-deduplicated) constant pool entry that will be backpatched later
     /// (used for `GetLabelAddr`, `Call :label`, and `DefaultBrandingImage`).
     fn alloc_patchable_const(&mut self, placeholder: ConstValue) -> u32 {
-        let idx = self.const_pool.len() as u32;
-        self.const_pool.push(placeholder);
-        idx
+        self.vm.alloc_patchable_const(placeholder)
     }
 
     /// Register a `CodeTarget` and return its 1-based runtime ID (`1..=N`).
     fn intern_code_target(&mut self, target: CodeTarget) -> u32 {
-        if let Some(&id) = self.code_target_index.get(&target) {
-            return id;
-        }
-        let id = (self.code_targets.len() + 1) as u32;
-        self.code_targets.push(target);
-        self.code_target_index.insert(target, id);
-        id
+        self.vm.intern_code_target(target)
     }
 
     fn reserve_function(&mut self, name: &str) -> u32 {
-        let fid = self.functions.len() as u32;
-        self.functions.push(VmFunction {
-            name: name.to_string(),
-            param_count: 0,
-            local_count: SCRATCH_LOCAL_COUNT,
-            flags: 0,
-            code: Vec::new(),
-        });
-        fid
+        self.vm.reserve_function(name, 0, SCRATCH_LOCAL_COUNT)
     }
 
     fn lookup_function(&self, name: &str) -> Option<u32> {
@@ -540,7 +512,7 @@ impl<'a> ProgramLoweringCtx<'a> {
         code.push(VmInstr::PushNull);
         code.push(VmInstr::Return);
 
-        self.functions[func_id as usize].code = code;
+        self.vm.functions[func_id as usize].code = code;
         self.func_states.push(FunctionLowerState {
             func_id,
             return_pc,
@@ -595,6 +567,10 @@ impl<'a> ProgramLoweringCtx<'a> {
         }
         let mut count = 0u16;
         for part in tpl.0 {
+            if count == u16::MAX {
+                code.push(VmInstr::StrConcat(count));
+                count = 1;
+            }
             match part {
                 TemplatePart::Literal(s) => self.emit_const_str(code, &s),
                 TemplatePart::Global(slot) => {
@@ -609,7 +585,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                     code.push(VmInstr::HostCall(HostOp::ResolveLangStr, 1));
                 }
             }
-            count = count.saturating_add(1);
+            count += 1;
         }
         if count > 1 {
             code.push(VmInstr::StrConcat(count));
@@ -888,8 +864,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                 restrict_acl,
             } => {
                 self.emit_string_expr(code, path);
-                code.push(VmInstr::PushBool(u8::from(*set_out_path)));
-                code.push(VmInstr::PushBool(u8::from(*restrict_acl)));
+                code.push(VmInstr::PushBool(*set_out_path));
+                code.push(VmInstr::PushBool(*restrict_acl));
                 code.push(VmInstr::HostCall(HostOp::CreateDir, 3));
                 code.push(VmInstr::Pop);
             }
@@ -920,15 +896,15 @@ impl<'a> ProgramLoweringCtx<'a> {
                         }
                         RegView::Default => {
                             self.emit_const_int(code, 0);
-                            self.emit_const_int(code, 0);
+                            self.emit_const_int(code, i64::from(RegView::Default.to_u8()));
                         }
                         RegView::View32 => {
                             self.emit_const_int(code, 0);
-                            self.emit_const_int(code, i64::from(REGROOTVIEW32));
+                            self.emit_const_int(code, i64::from(RegView::View32.to_u8()));
                         }
                         RegView::View64 => {
                             self.emit_const_int(code, 0);
-                            self.emit_const_int(code, i64::from(REGROOTVIEW64));
+                            self.emit_const_int(code, i64::from(RegView::View64.to_u8()));
                         }
                     },
                     FlagValue::SetWithHackSave(expr) => {
@@ -967,7 +943,7 @@ impl<'a> ProgramLoweringCtx<'a> {
             } => {
                 self.emit_string_expr(code, source);
                 self.emit_string_expr(code, dest);
-                code.push(VmInstr::PushBool(u8::from(*reboot_ok)));
+                code.push(VmInstr::PushBool(*reboot_ok));
                 code.push(VmInstr::HostCall(HostOp::Rename, 3));
                 code.push(VmInstr::Pop);
             }
@@ -978,7 +954,7 @@ impl<'a> ProgramLoweringCtx<'a> {
             } => {
                 let slot = self.resolve_var(output, context)?;
                 self.emit_string_expr(code, input);
-                code.push(VmInstr::PushBool(u8::from(*short_name)));
+                code.push(VmInstr::PushBool(*short_name));
                 code.push(VmInstr::HostCall(HostOp::GetFullPathName, 2));
                 Self::emit_store_slot(code, slot);
             }
@@ -1012,13 +988,15 @@ impl<'a> ProgramLoweringCtx<'a> {
                     let sz = asset_byte_size(&self.assets[asset_id as usize]);
                     *section_bytes_acc = section_bytes_acc.saturating_add(sz);
                 }
-                let eff_ts = timestamp.or(self.assets[asset_id as usize].timestamp);
+                let eff_ts = timestamp.or_else(|| {
+                    self.ir.datablock.get(asset.0).and_then(|a| a.timestamp)
+                });
                 let (ft_low, ft_high) =
                     eff_ts.map_or((0i64, 0i64), |t| (i64::from(t.low), i64::from(t.high)));
                 self.emit_const_int(code, i64::from(asset_id));
                 self.emit_string_expr(code, output_name);
                 self.emit_const_int(code, i64::from(overwrite.to_u8()));
-                code.push(VmInstr::PushBool(u8::from(*allow_skip_files)));
+                code.push(VmInstr::PushBool(*allow_skip_files));
                 self.emit_const_int(code, ft_low);
                 self.emit_const_int(code, ft_high);
                 code.push(VmInstr::HostCall(HostOp::ExtractAsset, 6));
@@ -1026,7 +1004,7 @@ impl<'a> ProgramLoweringCtx<'a> {
             }
             IrInstruction::DeleteFile { path, reboot_ok } => {
                 self.emit_string_expr(code, path);
-                code.push(VmInstr::PushBool(u8::from(*reboot_ok)));
+                code.push(VmInstr::PushBool(*reboot_ok));
                 code.push(VmInstr::HostCall(HostOp::DeleteFile, 2));
                 code.push(VmInstr::Pop);
             }
@@ -1083,8 +1061,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                 reboot_ok,
             } => {
                 self.emit_string_expr(code, path);
-                code.push(VmInstr::PushBool(u8::from(*recursive)));
-                code.push(VmInstr::PushBool(u8::from(*reboot_ok)));
+                code.push(VmInstr::PushBool(*recursive));
+                code.push(VmInstr::PushBool(*reboot_ok));
                 code.push(VmInstr::HostCall(HostOp::RmDir, 3));
                 code.push(VmInstr::Pop);
             }
@@ -1104,19 +1082,20 @@ impl<'a> ProgramLoweringCtx<'a> {
                 let slot = self.resolve_var(target, context)?;
                 self.emit_string_expr(code, value);
                 if max_len.is_some() || start_offset.is_some() {
-                    match start_offset {
-                        Some(off) => {
-                            self.emit_string_expr(code, off);
-                            code.push(VmInstr::ToInt(IntWidth::Bits32));
-                        }
-                        None => self.emit_const_int(code, 0),
-                    }
+                    // Canonical `STR_SLICE` stack order: `[src, max_len, start_offset]`.
                     match max_len {
                         Some(len) => {
                             self.emit_string_expr(code, len);
                             code.push(VmInstr::ToInt(IntWidth::Bits32));
                         }
                         None => code.push(VmInstr::PushNull),
+                    }
+                    match start_offset {
+                        Some(off) => {
+                            self.emit_string_expr(code, off);
+                            code.push(VmInstr::ToInt(IntWidth::Bits32));
+                        }
+                        None => self.emit_const_int(code, 0),
                     }
                     code.push(VmInstr::StrOp(STR_SLICE));
                 }
@@ -1346,21 +1325,21 @@ impl<'a> ProgramLoweringCtx<'a> {
                 self.emit_string_expr(code, msg);
                 match wparam {
                     SendMessageParam::Int(e) => {
-                        code.push(VmInstr::PushBool(0));
+                        code.push(VmInstr::PushBool(false));
                         self.emit_string_expr(code, e);
                     }
                     SendMessageParam::Str(e) => {
-                        code.push(VmInstr::PushBool(1));
+                        code.push(VmInstr::PushBool(true));
                         self.emit_string_expr(code, e);
                     }
                 }
                 match lparam {
                     SendMessageParam::Int(e) => {
-                        code.push(VmInstr::PushBool(0));
+                        code.push(VmInstr::PushBool(false));
                         self.emit_string_expr(code, e);
                     }
                     SendMessageParam::Str(e) => {
-                        code.push(VmInstr::PushBool(1));
+                        code.push(VmInstr::PushBool(true));
                         self.emit_string_expr(code, e);
                     }
                 }
@@ -1411,15 +1390,15 @@ impl<'a> ProgramLoweringCtx<'a> {
             } => {
                 match control {
                     ImageControlTarget::Hwnd(expr) => {
-                        code.push(VmInstr::PushBool(1));
+                        code.push(VmInstr::PushBool(true));
                         self.emit_string_expr(code, expr);
                     }
                     ImageControlTarget::DlgItemId(id) => {
-                        code.push(VmInstr::PushBool(0));
+                        code.push(VmInstr::PushBool(false));
                         self.emit_const_int(code, i64::from(*id));
                     }
                     ImageControlTarget::DefaultBrandingImage => {
-                        code.push(VmInstr::PushBool(0));
+                        code.push(VmInstr::PushBool(false));
                         let const_slot =
                             self.alloc_patchable_const(ConstValue::Int(i64::from(IDC_BRANDIMAGE)));
                         self.branding_image_const_slots.push(const_slot);
@@ -1430,17 +1409,17 @@ impl<'a> ProgramLoweringCtx<'a> {
                 self.emit_const_int(code, i64::from(*lr_flags));
                 match image_id {
                     ImageId::String(expr) => {
-                        code.push(VmInstr::PushBool(1));
+                        code.push(VmInstr::PushBool(true));
                         self.emit_string_expr(code, expr);
                     }
                     ImageId::ResourceId(id) => {
-                        code.push(VmInstr::PushBool(0));
+                        code.push(VmInstr::PushBool(false));
                         self.emit_const_int(code, i64::from(*id));
                     }
                 }
-                code.push(VmInstr::PushBool(u8::from(*exe_resource)));
-                code.push(VmInstr::PushBool(u8::from(*fit_width)));
-                code.push(VmInstr::PushBool(u8::from(*fit_height)));
+                code.push(VmInstr::PushBool(*exe_resource));
+                code.push(VmInstr::PushBool(*fit_width));
+                code.push(VmInstr::PushBool(*fit_height));
                 code.push(VmInstr::HostCall(HostOp::LoadAndSetImage, 9));
                 if let Some(ref out_var) = output {
                     let slot = self.resolve_var(out_var, context)?;
@@ -1474,16 +1453,16 @@ impl<'a> ProgramLoweringCtx<'a> {
                     }
                     None => self.emit_const_int(code, 0),
                 }
-                code.push(VmInstr::PushBool(u8::from(*italic)));
-                code.push(VmInstr::PushBool(u8::from(*underline)));
-                code.push(VmInstr::PushBool(u8::from(*strike_out)));
+                code.push(VmInstr::PushBool(*italic));
+                code.push(VmInstr::PushBool(*underline));
+                code.push(VmInstr::PushBool(*strike_out));
                 code.push(VmInstr::HostCall(HostOp::CreateFont, 6));
                 Self::emit_store_slot(code, slot);
             }
             IrInstruction::ShowWindow {
                 hwnd,
                 state,
-                is_hide_window,
+                is_hide_window: _,
                 enable_window,
             } => {
                 self.emit_string_expr(code, hwnd);
@@ -1497,8 +1476,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 if *enable_window {
                     code.push(VmInstr::HostCall(HostOp::EnableControl, 2));
                 } else {
-                    code.push(VmInstr::PushBool(u8::from(*is_hide_window)));
-                    code.push(VmInstr::HostCall(HostOp::ShowWindow, 3));
+                    code.push(VmInstr::HostCall(HostOp::ShowWindow, 2));
                 }
                 code.push(VmInstr::Pop);
             }
@@ -1518,9 +1496,9 @@ impl<'a> ProgramLoweringCtx<'a> {
                     None => self.emit_const_str(code, ""),
                 }
                 self.emit_const_int(code, i64::from(show_cmd.to_i32()));
-                code.push(VmInstr::PushBool(u8::from(*wait)));
+                code.push(VmInstr::PushBool(*wait));
                 self.emit_const_int(code, i64::from(*see_mask_flags));
-                code.push(VmInstr::PushBool(u8::from(*allow_error_ui)));
+                code.push(VmInstr::PushBool(*allow_error_ui));
                 code.push(VmInstr::HostCall(HostOp::ShellExec, 7));
                 code.push(VmInstr::Pop);
             }
@@ -1530,7 +1508,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 exit_code_output,
             } => {
                 self.emit_string_expr(code, command_line);
-                code.push(VmInstr::PushBool(u8::from(*wait)));
+                code.push(VmInstr::PushBool(*wait));
                 code.push(VmInstr::HostCall(HostOp::Exec, 2));
                 if let Some(ref var) = exit_code_output {
                     let slot = self.resolve_var(var, context)?;
@@ -1565,7 +1543,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 let hi_slot = self.resolve_var(high_output, context)?;
                 let lo_slot = self.resolve_var(low_output, context)?;
                 self.emit_string_expr(code, file);
-                code.push(VmInstr::PushBool(u8::from(*product_version)));
+                code.push(VmInstr::PushBool(*product_version));
                 code.push(VmInstr::HostCall(HostOp::GetDllVersion, 2));
                 code.push(VmInstr::Dup);
                 self.emit_const_int(code, 0);
@@ -1590,8 +1568,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                 self.emit_string_expr(code, dll_path);
                 self.emit_string_expr(code, function);
                 self.emit_const_int(code, mode_id);
-                code.push(VmInstr::PushBool(u8::from(*no_unload)));
-                code.push(VmInstr::PushBool(u8::from(*use_loaded_module)));
+                code.push(VmInstr::PushBool(*no_unload));
+                code.push(VmInstr::PushBool(*use_loaded_module));
                 code.push(VmInstr::HostCall(HostOp::DllRegister, 5));
                 code.push(VmInstr::Pop);
             }
@@ -1626,7 +1604,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                     Some(d) => self.emit_string_expr(code, d),
                     None => self.emit_const_str(code, ""),
                 }
-                code.push(VmInstr::PushBool(u8::from(*no_working_dir)));
+                code.push(VmInstr::PushBool(*no_working_dir));
                 code.push(VmInstr::HostCall(HostOp::CreateShortcut, 9));
                 code.push(VmInstr::Pop);
             }
@@ -1643,8 +1621,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                 }
                 self.emit_string_expr(code, source);
                 self.emit_string_expr(code, dest);
-                code.push(VmInstr::PushBool(u8::from(*silent)));
-                code.push(VmInstr::PushBool(u8::from(*files_only)));
+                code.push(VmInstr::PushBool(*silent));
+                code.push(VmInstr::PushBool(*files_only));
                 code.push(VmInstr::HostCall(HostOp::CopyFiles, 4));
                 code.push(VmInstr::Pop);
             }
@@ -1774,7 +1752,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 self.emit_const_int(code, i64::from(root.to_u8()));
                 self.emit_string_expr(code, subkey);
                 self.emit_string_expr(code, value_name);
-                code.push(VmInstr::PushBool(u8::from(*as_dword)));
+                code.push(VmInstr::PushBool(*as_dword));
                 code.push(VmInstr::HostCall(HostOp::RegRead, 4));
                 Self::emit_store_slot(code, slot);
             }
@@ -1790,7 +1768,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 self.emit_string_expr(code, subkey);
                 self.emit_string_expr(code, index);
                 code.push(VmInstr::ToInt(IntWidth::Bits32));
-                code.push(VmInstr::PushBool(u8::from(*enumerate_keys)));
+                code.push(VmInstr::PushBool(*enumerate_keys));
                 code.push(VmInstr::HostCall(HostOp::RegEnum, 4));
                 Self::emit_store_slot(code, slot);
             }
@@ -1824,9 +1802,9 @@ impl<'a> ProgramLoweringCtx<'a> {
                 let hslot = self.resolve_var(handle, context)?;
                 Self::emit_load_slot(code, hslot);
                 self.emit_string_expr(code, data);
-                code.push(VmInstr::PushBool(u8::from(*write_byte)));
-                code.push(VmInstr::PushBool(0)); // utf16 = false
-                code.push(VmInstr::PushBool(0)); // write_bom = false
+                code.push(VmInstr::PushBool(*write_byte));
+                code.push(VmInstr::PushBool(false)); // utf16 = false
+                code.push(VmInstr::PushBool(false)); // write_bom = false
                 code.push(VmInstr::HostCall(HostOp::FileWrite, 5));
                 code.push(VmInstr::Pop);
             }
@@ -1846,8 +1824,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                     }
                     None => code.push(VmInstr::PushNull),
                 }
-                code.push(VmInstr::PushBool(u8::from(*read_byte)));
-                code.push(VmInstr::PushBool(0)); // utf16 = false
+                code.push(VmInstr::PushBool(*read_byte));
+                code.push(VmInstr::PushBool(false)); // utf16 = false
                 code.push(VmInstr::HostCall(HostOp::FileRead, 4));
                 Self::emit_store_slot(code, oslot);
             }
@@ -1879,9 +1857,9 @@ impl<'a> ProgramLoweringCtx<'a> {
                 let hslot = self.resolve_var(handle, context)?;
                 Self::emit_load_slot(code, hslot);
                 self.emit_string_expr(code, data);
-                code.push(VmInstr::PushBool(u8::from(*write_word)));
-                code.push(VmInstr::PushBool(1)); // utf16 = true
-                code.push(VmInstr::PushBool(u8::from(*write_bom)));
+                code.push(VmInstr::PushBool(*write_word));
+                code.push(VmInstr::PushBool(true)); // utf16 = true
+                code.push(VmInstr::PushBool(*write_bom));
                 code.push(VmInstr::HostCall(HostOp::FileWrite, 5));
                 code.push(VmInstr::Pop);
             }
@@ -1901,8 +1879,8 @@ impl<'a> ProgramLoweringCtx<'a> {
                     }
                     None => code.push(VmInstr::PushNull),
                 }
-                code.push(VmInstr::PushBool(u8::from(*read_word)));
-                code.push(VmInstr::PushBool(1)); // utf16 = true
+                code.push(VmInstr::PushBool(*read_word));
+                code.push(VmInstr::PushBool(true)); // utf16 = true
                 code.push(VmInstr::HostCall(HostOp::FileRead, 4));
                 Self::emit_store_slot(code, oslot);
             }
@@ -1946,17 +1924,17 @@ impl<'a> ProgramLoweringCtx<'a> {
                 code.push(VmInstr::Pop);
             }
             IrInstruction::SectionSet { section, mode } => {
-                let op_code: i64 = match mode {
-                    SectionSetMode::SetText(_) => 0,
-                    SectionSetMode::GetText(_) => 1,
-                    SectionSetMode::SetFlags(_) => 2,
-                    SectionSetMode::GetFlags(_) => 3,
-                    SectionSetMode::SetInstTypes(_) => 4,
-                    SectionSetMode::GetInstTypes(_) => 5,
-                    SectionSetMode::SetSize(_) => 6,
-                    SectionSetMode::GetSize(_) => 7,
+                let action = match mode {
+                    SectionSetMode::SetText(_) => SectionPropAction::SetText,
+                    SectionSetMode::GetText(_) => SectionPropAction::GetText,
+                    SectionSetMode::SetFlags(_) => SectionPropAction::SetFlags,
+                    SectionSetMode::GetFlags(_) => SectionPropAction::GetFlags,
+                    SectionSetMode::SetInstTypes(_) => SectionPropAction::SetInstTypes,
+                    SectionSetMode::GetInstTypes(_) => SectionPropAction::GetInstTypes,
+                    SectionSetMode::SetSize(_) => SectionPropAction::SetSize,
+                    SectionSetMode::GetSize(_) => SectionPropAction::GetSize,
                 };
-                self.emit_const_int(code, op_code);
+                self.emit_const_int(code, i64::from(action.to_u8()));
                 match section {
                     SectionRef::Index(i) => self.emit_const_int(code, *i as i64),
                     SectionRef::Named(id) => {
@@ -2001,7 +1979,7 @@ impl<'a> ProgramLoweringCtx<'a> {
             }
             IrInstruction::InstTypeSet { mode } => match mode {
                 InstTypeSetMode::SetText { index, text } => {
-                    self.emit_const_int(code, 0);
+                    self.emit_const_int(code, i64::from(InstTypePropAction::SetText.to_u8()));
                     self.emit_string_expr(code, index);
                     code.push(VmInstr::ToInt(IntWidth::Bits32));
                     self.emit_string_expr(code, text);
@@ -2010,7 +1988,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 }
                 InstTypeSetMode::GetText { index, output } => {
                     let oslot = self.resolve_var(output, context)?;
-                    self.emit_const_int(code, 1);
+                    self.emit_const_int(code, i64::from(InstTypePropAction::GetText.to_u8()));
                     self.emit_string_expr(code, index);
                     code.push(VmInstr::ToInt(IntWidth::Bits32));
                     code.push(VmInstr::PushNull);
@@ -2018,7 +1996,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                     Self::emit_store_slot(code, oslot);
                 }
                 InstTypeSetMode::SetCurrent { index } => {
-                    self.emit_const_int(code, 2);
+                    self.emit_const_int(code, i64::from(InstTypePropAction::SetCurrent.to_u8()));
                     self.emit_string_expr(code, index);
                     code.push(VmInstr::ToInt(IntWidth::Bits32));
                     code.push(VmInstr::PushNull);
@@ -2027,7 +2005,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 }
                 InstTypeSetMode::GetCurrent { output } => {
                     let oslot = self.resolve_var(output, context)?;
-                    self.emit_const_int(code, 3);
+                    self.emit_const_int(code, i64::from(InstTypePropAction::GetCurrent.to_u8()));
                     self.emit_const_int(code, 0);
                     code.push(VmInstr::PushNull);
                     code.push(VmInstr::HostCall(HostOp::InstTypeProp, 3));
@@ -2043,15 +2021,15 @@ impl<'a> ProgramLoweringCtx<'a> {
                         Self::emit_store_slot(code, oslot);
                     }
                     GetOsInfoOp::WinVer(field) => {
-                        let fid: i64 = match field {
-                            WinVerField::Major => 0,
-                            WinVerField::Minor => 1,
-                            WinVerField::Build => 2,
-                            WinVerField::ServicePack => 3,
-                            WinVerField::Product => 4,
-                            WinVerField::NtddiMajMin => 5,
+                        let vm_field = match field {
+                            WinVerField::Major => VmWinVerField::Major,
+                            WinVerField::Minor => VmWinVerField::Minor,
+                            WinVerField::Build => VmWinVerField::Build,
+                            WinVerField::ServicePack => VmWinVerField::ServicePack,
+                            WinVerField::Product => VmWinVerField::Product,
+                            WinVerField::NtddiMajMin => VmWinVerField::NtddiMajMin,
                         };
-                        self.emit_const_int(code, fid);
+                        self.emit_const_int(code, i64::from(vm_field.to_u8()));
                         code.push(VmInstr::HostCall(HostOp::GetWinVer, 1));
                         Self::emit_store_slot(code, oslot);
                     }
@@ -2072,7 +2050,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                 }
             }
             IrInstruction::LockWindow { locked } => {
-                code.push(VmInstr::PushBool(u8::from(*locked)));
+                code.push(VmInstr::PushBool(*locked));
                 code.push(VmInstr::HostCall(HostOp::LockWindow, 1));
                 code.push(VmInstr::Pop);
             }
@@ -2179,7 +2157,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                             self.resolve_jump_target(&state, target, *exec_idx, context)?;
                         if target_fid == fid {
                             patch_local_jump(
-                                &mut self.functions[fid as usize].code,
+                                &mut self.vm.functions[fid as usize].code,
                                 *instr_pc,
                                 target_pc,
                             );
@@ -2192,7 +2170,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                             });
                             let const_idx =
                                 self.intern_const(ConstValue::Int(i64::from(code_target_id)));
-                            let func_code = &mut self.functions[fid as usize].code;
+                            let func_code = &mut self.vm.functions[fid as usize].code;
                             let tramp_pc = func_code.len() as u32;
                             func_code.push(VmInstr::PushConst(const_idx));
                             func_code.push(VmInstr::JumpDynamic);
@@ -2211,7 +2189,7 @@ impl<'a> ProgramLoweringCtx<'a> {
                             func_id: target_fid,
                             pc: target_pc,
                         });
-                        self.const_pool[*const_slot as usize] =
+                        self.vm.const_pool[*const_slot as usize] =
                             ConstValue::Int(i64::from(code_target_id));
                     }
                 }
@@ -2331,7 +2309,11 @@ fn lower_program(
     }
 
     // Normalize section InstType masks & initial selection matching NSIS `PrepareInstTypes`.
-    normalize_section_inst_types(&mut manifest_sections, !prog.inst_types.is_empty());
+    normalize_section_inst_types(
+        &mut manifest_sections,
+        !prog.inst_types.is_empty(),
+        InstTypeNormalizeMode::NsiCompat,
+    );
 
     // 4. Resolve all label/relative/cross-function jump patches (Pass 2).
     ctx.resolve_all_patches()?;
@@ -2444,13 +2426,10 @@ fn lower_program(
         languages,
         num_globals,
         uninstaller: None,
-        vm: VmModule {
-            const_pool: ctx.const_pool,
-            code_targets: ctx.code_targets,
-            functions: ctx.functions,
-        },
+        vm: ctx.vm.into_module(),
         identity: None,
         mui2_meta: None,
+        upgrade_plans: Vec::new(),
     };
 
     Ok(LoweredProgram {
@@ -2686,114 +2665,10 @@ fn resolve_page_func(
     Ok(Some(fid))
 }
 
-fn mark_used_dialog(used: &mut UsedDialogs, kind: PageKind, dlg_id: i32) {
-    match kind {
-        PageKind::License => match dlg_id {
-            x if x == IDD_LICENSE_FSRB as i32 => used.license_fsrb = true,
-            x if x == IDD_LICENSE_FSCB as i32 => used.license_fscb = true,
-            _ => used.license_normal = true,
-        },
-        PageKind::Components => used.selcom = true,
-        PageKind::Directory => used.dir = true,
-        PageKind::UninstConfirm => used.uninstconfirm = true,
-        PageKind::InstFiles => used.instlog = true,
-        PageKind::Welcome => used.welcome = true,
-        PageKind::Finish => used.finish = true,
-        PageKind::NativeCustom => used.native_custom = true,
-        PageKind::Completed | PageKind::Custom => {}
-    }
-    match dlg_id {
-        x if x == IDD_LICENSE as i32 => used.license_normal = true,
-        x if x == IDD_LICENSE_FSRB as i32 => used.license_fsrb = true,
-        x if x == IDD_LICENSE_FSCB as i32 => used.license_fscb = true,
-        x if x == IDD_SELCOM as i32 => used.selcom = true,
-        x if x == IDD_DIR as i32 => used.dir = true,
-        x if x == IDD_UNINST as i32 => used.uninstconfirm = true,
-        x if x == IDD_INSTFILES as i32 => used.instlog = true,
-        x if x == IDD_NATIVE_WELCOME => used.welcome = true,
-        x if x == IDD_NATIVE_FINISH => used.finish = true,
-        x if x == IDD_NATIVE_CUSTOM => used.native_custom = true,
-        _ => {}
-    }
-}
-
 /// BOM-aware license file reader supporting UTF-8, UTF-16LE, UTF-16BE, Windows-1252, and RTF.
 fn load_license_file_bom_aware(path: &Path) -> Result<LicenseBody, CompileError> {
     let raw = CompileError::read_file_bytes("license file", path)?;
-    if raw.starts_with(b"{\\rtf") {
-        return Ok(LicenseBody::Rtf(raw));
-    }
-    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let s = String::from_utf8_lossy(&raw[3..]).into_owned();
-        return if s.starts_with("{\\rtf") {
-            Ok(LicenseBody::Rtf(s.into_bytes()))
-        } else {
-            Ok(LicenseBody::Text(s))
-        };
-    }
-    if raw.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&raw[2..]);
-        let s = cow.into_owned();
-        return if s.starts_with("{\\rtf") {
-            Ok(LicenseBody::Rtf(s.into_bytes()))
-        } else {
-            Ok(LicenseBody::Text(s))
-        };
-    }
-    if raw.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(&raw[2..]);
-        let s = cow.into_owned();
-        return if s.starts_with("{\\rtf") {
-            Ok(LicenseBody::Rtf(s.into_bytes()))
-        } else {
-            Ok(LicenseBody::Text(s))
-        };
-    }
-    let text = match std::str::from_utf8(&raw) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(&raw);
-            cow.into_owned()
-        }
-    };
-    if text.starts_with("{\\rtf") {
-        Ok(LicenseBody::Rtf(text.into_bytes()))
-    } else {
-        Ok(LicenseBody::Text(text))
-    }
-}
-
-fn normalize_section_inst_types(sections: &mut [ManifestSection], has_inst_types: bool) {
-    for sec in sections.iter_mut() {
-        if (sec.flags & SF_SECGRPEND) == 0
-            && (sec.name.is_empty() || (sec.flags & SF_RO) != 0)
-            && sec.inst_types_mask == 0
-        {
-            sec.inst_types_mask = u32::MAX;
-        }
-    }
-    if has_inst_types
-        && sections
-            .iter()
-            .all(|s| (s.flags & SF_SECGRPEND) != 0 || (s.flags & SF_SELECTED) != 0)
-    {
-        for sec in sections.iter_mut() {
-            if (sec.inst_types_mask & 1) == 0 {
-                sec.flags &= !SF_SELECTED;
-            }
-        }
-    }
-}
-
-fn derive_install_dir_auto_append(install_dir: &str) -> Option<String> {
-    let trimmed = install_dir.trim_end_matches(['\\', '/']);
-    let idx = trimmed.rfind(['\\', '/'])?;
-    let tail = &trimmed[idx + 1..];
-    if tail.is_empty() || tail.starts_with('$') {
-        None
-    } else {
-        Some(tail.to_string())
-    }
+    Ok(decode_license_bytes_bom_aware(&raw))
 }
 
 fn asset_byte_size(asset: &DatablockAsset) -> u64 {
@@ -2803,15 +2678,6 @@ fn asset_byte_size(asset: &DatablockAsset) -> u64 {
     match &asset.source {
         DatablockSource::Bytes(b) => b.len() as u64,
         DatablockSource::FilePath(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-    }
-}
-
-fn patch_local_jump(code: &mut [VmInstr], pc: usize, target_pc: u32) {
-    match &mut code[pc] {
-        VmInstr::Jump(dest) | VmInstr::JumpIfTrue(dest) | VmInstr::JumpIfFalse(dest) => {
-            *dest = target_pc;
-        }
-        _ => unreachable!("attempted to patch non-jump instruction at pc {pc}"),
     }
 }
 

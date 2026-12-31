@@ -50,10 +50,15 @@ export interface ManifestAppendConfig {
 export interface PeConfig {
   requestExecutionLevel?: ExecutionLevel;
   xpStyle?: boolean;
-  dpiAware?: DpiAwareMode;
+  dpiAware?: DpiAwareMode | boolean;
   dpiAwareness?: string;
-  longPathAware?: LongPathAwareMode;
-  supportedOs?: "default" | "none" | "all" | { readonly explicit: readonly string[] };
+  longPathAware?: LongPathAwareMode | boolean;
+  supportedOs?:
+    | "default"
+    | "none"
+    | "all"
+    | readonly string[]
+    | { readonly explicit: readonly string[] };
   maxVersionTested?: string;
   gdiScaling?: boolean;
   disableWindowFiltering?: boolean;
@@ -78,9 +83,9 @@ export interface FontConfig {
 }
 
 export interface BgGradientConfig {
-  topRgb: number;
-  bottomRgb: number;
-  textRgb?: number;
+  topRgb: ColorValue;
+  bottomRgb: ColorValue;
+  textRgb?: ColorValue;
 }
 
 export interface BgFontConfig {
@@ -94,9 +99,11 @@ export interface BgFontConfig {
 
 export type InstallColorsConfig =
   | "windows"
-  | { readonly custom: { readonly foregroundRgb: number; readonly backgroundRgb: number } };
+  | { readonly foregroundRgb: ColorValue; readonly backgroundRgb: ColorValue }
+  | { readonly foreground: ColorValue; readonly background: ColorValue }
+  | { readonly custom: { readonly foregroundRgb: ColorValue; readonly backgroundRgb: ColorValue } };
 
-export type LicenseBgConfig = "gray" | "windows" | { readonly rgb: number };
+export type LicenseBgConfig = "gray" | "windows" | ColorValue | { readonly rgb: ColorValue };
 
 export interface ButtonTextsConfig {
   back?: string;
@@ -110,6 +117,8 @@ export interface ButtonTextsConfig {
 
 export type SpaceTextsConfig =
   | "disabled"
+  | false
+  | { readonly required?: string; readonly available?: string }
   | { readonly custom: { readonly required?: string; readonly available?: string } };
 
 export interface FileErrorTextConfig {
@@ -119,6 +128,14 @@ export interface FileErrorTextConfig {
 
 export type LicenseForceSelectionConfig =
   | "off"
+  | false
+  | "checkbox"
+  | "radioButtons"
+  | {
+      readonly mode: "off" | "checkbox" | "radioButtons";
+      readonly acceptText?: string;
+      readonly declineText?: string;
+    }
   | { readonly checkbox: { readonly acceptText?: string } }
   | { readonly radioButtons: { readonly acceptText?: string; readonly declineText?: string } };
 
@@ -128,23 +145,23 @@ export interface WelcomePageConfig {
   nextButtonText?: string;
 }
 
-export interface LicensePageConfig {
+export interface LicensePageConfig<TLangKey extends string = string> {
   file?: string;
   text?: string;
   rtf?: string;
-  langString?: string;
+  langString?: NoInfer<TLangKey>;
   forceSelection?: LicenseForceSelectionConfig;
   headerText?: string;
   buttonText?: string;
 }
 
-export interface StartMenuConfig {
+export interface StartMenuConfig<TVars extends RsisStringMap = RsisStringMap> {
   defaultFolder?: string;
   registryRoot?: RegRoot;
   registryKey?: string;
   registryValue?: string;
   disableCheckbox?: boolean;
-  varName?: string;
+  varName?: NoInfer<StringKeyOf<TVars>>;
 }
 
 export interface FinishPageConfig {
@@ -179,8 +196,10 @@ export interface CustomControlConfig<
   y?: number;
   width?: number;
   height?: number;
+  /** Control text (note: single `&` creates a Win32 accelerator mnemonic; escape literal ampersands as `&&`). */
   text?: string;
-  bindVar?: string;
+  /** Variable in `config.variables` bound two-way to this control's value. */
+  bindVar?: NoInfer<StringKeyOf<TVars>>;
   options?: readonly string[];
   /** Initial checked state for `checkbox` / `radioButton` controls. */
   checked?: boolean;
@@ -191,10 +210,10 @@ export interface CustomControlConfig<
   fontName?: string;
   fontSize?: number;
   bold?: boolean;
-  /** Foreground RGB color (`0xRRGGBB`). */
-  color?: number;
-  /** Background fill RGB color (`0xRRGGBB`). */
-  bgColor?: number;
+  /** Foreground RGB color (`0xRRGGBB` or `"#RRGGBB"`). */
+  color?: ColorValue;
+  /** Background fill RGB color (`0xRRGGBB` or `"#RRGGBB"`). */
+  bgColor?: ColorValue;
   bgTransparent?: boolean;
   /** Cue banner placeholder text for `textInput` / `passwordInput` / pickers. */
   placeholder?: string;
@@ -202,10 +221,10 @@ export interface CustomControlConfig<
   tooltip?: string;
   /** Corner radius in pixels for `card`, `accentButton`, `modernProgress`, `image`. */
   borderRadius?: number;
-  /** Optional stroke border RGB color (`0xRRGGBB`). */
-  borderColor?: number;
-  /** Optional linear gradient end RGB color (`0xRRGGBB`) for `card` / `accentButton`. */
-  gradientTo?: number;
+  /** Optional stroke border RGB color (`0xRRGGBB` or `"#RRGGBB"`). */
+  borderColor?: ColorValue;
+  /** Optional linear gradient end RGB color (`0xRRGGBB` or `"#RRGGBB"`) for `card` / `accentButton`. */
+  gradientTo?: ColorValue;
   /** Linear gradient angle in degrees (`0` = horizontal, `90` = vertical). */
   gradientAngle?: number;
   /** Image file path (`.png`, `.jpg`, `.bmp`) bundled automatically for `image` / `bitmap`. */
@@ -249,14 +268,14 @@ export interface LayoutContainerConfig<
   maxWidth?: number;
   maxHeight?: number;
   colSpan?: number;
-  /** Card background RGB (`0xRRGGBB`) when `type === "card"`. */
-  bgColor?: number;
-  /** Card border RGB (`0xRRGGBB`) when `type === "card"`. */
-  borderColor?: number;
+  /** Card background RGB (`0xRRGGBB` or `"#RRGGBB"`) when `type === "card"`. */
+  bgColor?: ColorValue;
+  /** Card border RGB (`0xRRGGBB` or `"#RRGGBB"`) when `type === "card"`. */
+  borderColor?: ColorValue;
   /** Card corner radius in pixels when `type === "card"`. */
   borderRadius?: number;
-  /** Card gradient end RGB (`0xRRGGBB`) when `type === "card"`. */
-  gradientTo?: number;
+  /** Card gradient end RGB (`0xRRGGBB` or `"#RRGGBB"`) when `type === "card"`. */
+  gradientTo?: ColorValue;
   gradientAngle?: number;
   children?: readonly LayoutNodeConfig<TLangKey, TVars>[];
 }
@@ -299,8 +318,8 @@ export interface UiPageBaseConfig<
   nextText?: string;
   clickNextText?: string;
   cancelText?: string;
-  dirVar?: string;
-  license?: LicensePageConfig;
+  dirVar?: NoInfer<StringKeyOf<TVars>>;
+  license?: LicensePageConfig<TLangKey>;
   flags?: number;
   parms?: readonly string[];
   controls?: readonly CustomControlConfig<TLangKey, TVars>[];
@@ -316,7 +335,7 @@ export interface UiPageConfig<
   kind: PageKind;
 }
 
-/** Ergonomic programmable screen configuration for `defineScreen(...)` (`kind` defaults to `"nativeCustom"` if `controls` is set, else `"custom"`). */
+/** Ergonomic programmable screen configuration for `defineScreen(...)` (`kind` defaults to `"nativeCustom"` if `controls` or `layout` is set, else `"custom"`). */
 export interface ScreenConfig<
   TLangKey extends string = string,
   TVars extends RsisStringMap = RsisStringMap,
@@ -336,10 +355,10 @@ export interface UiConfig<
   headerBitmapRight?: boolean;
   welcomeBitmap?: string;
   unwelcomeBitmap?: string;
-  /** MUI2 background color RGB (`0xRRGGBB`, defaults to pure white `0xFFFFFF`). */
-  bgColor?: number;
-  /** MUI2 foreground text color RGB (`0xRRGGBB`, defaults to black `0x000000`). */
-  textColor?: number;
+  /** MUI2 background color RGB (`0xRRGGBB` or `"#RRGGBB"`, defaults to pure white `0xFFFFFF`). */
+  bgColor?: ColorValue;
+  /** MUI2 foreground text color RGB (`0xRRGGBB` or `"#RRGGBB"`, defaults to black `0x000000`). */
+  textColor?: ColorValue;
   /** Paint MUI2 header title/subtitle transparently over a full-bleed `headerBitmap`. */
   headerTransparentText?: boolean;
   /** Optional custom outer wizard size in DLUs (classic MUI2 default is `331x222`). */
@@ -352,8 +371,8 @@ export interface UiConfig<
   backdrop?: UiBackdrop;
   /** Opt-in Windows 11 DWM corner preference (`"default"`, `"round"`, `"roundSmall"`, `"square"`). */
   cornerPreference?: UiCornerPreference;
-  /** Optional accent RGB color (`0xRRGGBB`, defaults to Windows system accent color). */
-  accentColor?: number;
+  /** Optional accent RGB color (`0xRRGGBB` or `"#RRGGBB"`, defaults to Windows system accent color). */
+  accentColor?: ColorValue;
   font?: FontConfig;
   bgGradient?: BgGradientConfig;
   bgFont?: BgFontConfig;
@@ -368,8 +387,8 @@ export interface UiConfig<
   spaceTexts?: SpaceTextsConfig;
   fileErrorText?: FileErrorTextConfig;
   welcome?: WelcomePageConfig;
-  license?: LicensePageConfig;
-  startMenu?: StartMenuConfig;
+  license?: LicensePageConfig<TLangKey>;
+  startMenu?: StartMenuConfig<TVars>;
   finish?: FinishPageConfig;
   pages?: readonly UiPageConfig<TLangKey, TVars>[];
   enableLastPageCancel?: boolean;
@@ -624,6 +643,8 @@ export interface UninstallConfig<
 > {
   enabled?: boolean;
   autoUninstall?: boolean;
+  /** Alias for `autoUninstall`. */
+  autoCleanup?: boolean;
   filename?: string;
   payload?: UninstallerPayloadMode;
   deleteInstallDir?: boolean;
@@ -702,7 +723,7 @@ export interface InstallerConfig<
 
   arp?: ArpConfig;
   upgrade?: UpgradeConfig;
-  uninstall?: UninstallConfig<NoInfer<StringKeyOf<TLangStrings>>, NoInfer<TGlobalVars>>;
+  uninstall?: boolean | UninstallConfig<NoInfer<StringKeyOf<TLangStrings>>, NoInfer<TGlobalVars>>;
   autoUninstall?: boolean;
 
   variables?: TGlobalVars;

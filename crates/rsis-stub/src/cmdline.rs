@@ -46,7 +46,13 @@ pub fn parse_command_line(raw_cmdline: &str) -> ParsedCmdLine {
     let mut truncate_byte: Option<usize> = None;
 
     let is_ws = |idx: usize| -> bool { b[idx] == b' ' || b[idx] == b'\t' };
-    let end_of_arg = |idx: usize| -> bool { idx >= len || is_ws(idx) };
+    let end_of_arg = |idx: usize, delim: u8| -> bool {
+        if delim == b'"' {
+            idx < len && b[idx] == b'"' && (idx + 1 >= len || is_ws(idx + 1))
+        } else {
+            idx >= len || is_ws(idx)
+        }
+    };
 
     while i < len {
         while i < len && is_ws(i) {
@@ -71,10 +77,10 @@ pub fn parse_command_line(raw_cmdline: &str) -> ParsedCmdLine {
             let slash_idx = i;
             i += 1;
 
-            if i < len && b[i] == b'S' && end_of_arg(i + 1) {
+            if i < len && b[i] == b'S' && end_of_arg(i + 1, seek) {
                 silent = true;
             }
-            if i + 4 <= len && &b[i..i + 4] == b"NCRC" && end_of_arg(i + 4) {
+            if i + 4 <= len && &b[i..i + 4] == b"NCRC" && end_of_arg(i + 4, seek) {
                 cl_flags |= FLAG_NO_INTEGRITY;
             }
             // " /D=" or "\t/D=" (/D= must always be last)

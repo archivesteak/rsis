@@ -36,6 +36,7 @@ mod tests;
 
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 
 use rsis_core::common::CallbackKind;
 use rsis_core::pak::FLAG_SILENT;
@@ -57,7 +58,8 @@ use windows_sys::Win32::System::Shutdown::{
 };
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    ExitProcess, GetCurrentProcess, OpenProcessToken,
+    CreateProcessW, ExitProcess, GetCurrentProcess, OpenProcessToken, CREATE_DEFAULT_ERROR_MODE,
+    CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONSTOP, MB_OK};
@@ -67,16 +69,17 @@ use crate::container::load_container_from_exe;
 use crate::resource_ids::{MSG_ERROR_WRITING_TEMP, MSG_UNINST_INIT_ERROR};
 use crate::state::{ActiveStateGuard, StubState};
 use crate::tchar::{
-    add_trailing_slash, from_wide, from_wide_ptr, push_u64_hex_upper_fixed, to_wide,
-    trim_slash_to_end, validate_filename_str, validpathspec, WIN32_PATH_BUF_LEN,
+    add_trailing_slash, from_wide, from_wide_ptr, push_u64_hex_upper_fixed, str_eq_ignore_case,
+    to_wide, trim_slash_to_end, validate_filename_str, validpathspec, WIN32_PATH_BUF_LEN,
 };
 use crate::ui::ui_doinstall;
 use crate::vm::execute_callback_function;
 use crate::win32_util::{
     create_normal_directory, create_restricted_directory, file_exists, get_system_proc,
-    get_temp_path_secure, harden_dll_search_order, init_os_info, is_valid_instpath,
-    move_file_on_reboot, my_create_process_with_app, my_get_temp_file_name, my_message_box,
-    preload_security_dlls, quote_cmdline_arg, random_u64, user_is_admin_grp_member,
+    get_temp_path_secure, harden_dll_search_order, has_reparse_point_in_ancestors, init_os_info,
+    is_valid_instpath, move_file_on_reboot, my_create_process_with_app, my_get_temp_file_name,
+    my_message_box, preload_security_dlls, quote_cmdline_arg, random_u64, system32_dir_path,
+    trusted_comspec_path, user_is_admin_grp_member,
 };
 
 /// Validates, creates if needed, and probes a candidate temp directory (deleting the probe file).
@@ -219,8 +222,8 @@ fn handle_uninstaller_bootstrap(state: &StubState) -> Result<bool, &'static str>
                 }
                 if admin {
                     // Queue child EXE deletion BEFORE parent directory removal so reboot cleanup succeeds.
-                    move_file_on_reboot(&unexe, None, state);
-                    move_file_on_reboot(&sub_temp, None, state);
+                    let _ = move_file_on_reboot(&unexe, None, state);
+                    let _ = move_file_on_reboot(&sub_temp, None, state);
                 }
                 unsafe {
                     CloseHandle(h_proc);
@@ -247,6 +250,68 @@ fn handle_uninstaller_bootstrap(state: &StubState) -> Result<bool, &'static str>
     }
 
     Err(MSG_UNINST_INIT_ERROR)
+}
+
+/// For non-admin uninstallers running from a self-copied `%TEMP%\~nsu<16HEX>.tmp\Un.exe`,
+/// spawns a short-lived hidden `System32\cmd.exe` right before process exit to delete `Un.exe`
+/// and its empty `~nsu*.tmp` directory cleanly without requiring reboot-delete privileges.
+fn schedule_non_admin_uninst_temp_cleanup(state: &StubState) {
+    if !state.is_uninstaller || user_is_admin_grp_member() {
+        return;
+    }
+    let exe_path = state.exe_path();
+    let (parent_dir, file_name) = trim_slash_to_end(&exe_path);
+    if !str_eq_ignore_case(file_name, "Un.exe") || parent_dir.is_empty() {
+        return;
+    }
+    let (_, dir_leaf) = trim_slash_to_end(parent_dir);
+    let bytes = dir_leaf.as_bytes();
+    // Require exact `~nsu<16-HEX>.tmp` format (24 ASCII chars).
+    if bytes.len() != 24
+        || !bytes[0..4].eq_ignore_ascii_case(b"~nsu")
+        || !bytes[20..24].eq_ignore_ascii_case(b".tmp")
+        || !bytes[4..20].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        return;
+    }
+    // Reject any shell metacharacters or reparse points along the path.
+    if exe_path
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'|' | b'<' | b'>' | b'^' | b'%' | b'"' | b'!' | b';' | b'\r' | b'\n'))
+        || has_reparse_point_in_ancestors(&exe_path)
+    {
+        return;
+    }
+
+    let comspec = trusted_comspec_path();
+    let sys32 = system32_dir_path();
+    let cmd = format!(
+        "\"{comspec}\" /D /C ping -n 2 127.0.0.1 >NUL & del /F /Q \"{exe_path}\" >NUL 2>&1 & rd \"{parent_dir}\" >NUL 2>&1"
+    );
+    let app_w = to_wide(&comspec);
+    let mut cmd_w = to_wide(&cmd);
+    let dir_w = to_wide(&sys32);
+    unsafe {
+        let mut si: STARTUPINFOW = zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = zeroed();
+        if CreateProcessW(
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_DEFAULT_ERROR_MODE | CREATE_NO_WINDOW,
+            null(),
+            dir_w.as_ptr(),
+            &si,
+            &mut pi,
+        ) != 0
+        {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
 }
 
 /// Triggers system reboot when `HostOp::Reboot` was invoked.
@@ -406,9 +471,10 @@ fn run_stub() -> u32 {
         }
     }
 
-    // From this point on, `state` is strictly shared (`&StubState`); no `&mut StubState` exists.
-    let state = state;
-    let _guard = ActiveStateGuard::install(&state);
+    // From this point on, `state` lives in a reference-counted `Arc<StubState>` so background
+    // worker threads can hold strong ownership even if shutdown times out (zero stack UAF).
+    let state = Arc::new(state);
+    let _guard = ActiveStateGuard::install_arc(&state);
 
     let mut ole_initialized = false;
     if fatal_err.is_none() {
@@ -450,6 +516,7 @@ fn run_stub() -> u32 {
     }
 
     perform_reboot_if_requested(&state);
+    schedule_non_admin_uninst_temp_cleanup(&state);
 
     let errlvl = state.exec_flags_snapshot().errlvl;
     if errlvl != -1 {

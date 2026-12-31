@@ -8,6 +8,8 @@ export type NoInfer<T> = [T][T extends any ? 0 : never];
 export type RsisStringMap = { readonly [key: string]: string };
 export type RsisLangTable = { readonly [langId: number]: string };
 export type RsisLangStringsMap = { readonly [name: string]: RsisLangTable };
+/** 24-bit RGB color accepted as integer `0xRRGGBB` or hex string `"#RRGGBB"` / `"#RGB"`. */
+export type ColorValue = number | `#${string}`;
 
 type StringKeyOf<T> = keyof T extends infer K ? (K extends string ? K : never) : never;
 

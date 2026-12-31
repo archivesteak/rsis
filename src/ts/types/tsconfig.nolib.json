@@ -7,6 +7,7 @@
     "allowJs": true,
     "resolveJsonModule": true,
     "strict": true,
+    "verbatimModuleSyntax": true,
     "noLib": true,
     "types": [],
     "noEmit": true,

@@ -139,6 +139,153 @@ fn generated_dts_and_tsconfig_match_authoring_contract() {
     assert_eq!(opts["allowImportingTsExtensions"], Value::Bool(true));
     assert_eq!(opts["allowJs"], Value::Bool(true));
     assert_eq!(opts["resolveJsonModule"], Value::Bool(true));
+    assert_eq!(opts["verbatimModuleSyntax"], Value::Bool(true));
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn spec_json_schema_and_generated_dts_stay_in_sync() {
+    let dts = generate_dts();
+    let schema = serde_json::to_value(rsis::spec::spec_json_schema()).expect("schema JSON");
+
+    // Fields that are intentionally declarative-AST-only (TS uses `run(ctx)` / inline callbacks
+    // or host CLI options instead of raw AST JSON arrays).
+    const SPEC_ONLY_ROOT_FIELDS: &[&str] = &["steps", "allowedReadRoots"];
+    const SPEC_ONLY_SUB_FIELDS: &[(&str, &str)] = &[
+        ("SpecSection", "steps"),
+        ("SpecPage", "preSteps"),
+        ("SpecPage", "showSteps"),
+        ("SpecPage", "leaveSteps"),
+        ("SpecPage", "onCreate"),
+        ("SpecPage", "onShow"),
+        ("SpecPage", "onLeave"),
+        ("SpecCustomControl", "onChangeSteps"),
+        ("SpecCustomControl", "onClickSteps"),
+        ("UninstallSpec", "steps"),
+    ];
+
+    let has_dts_prop = |prop: &str| {
+        dts.contains(&format!("  {prop}?:"))
+            || dts.contains(&format!("  {prop}:"))
+            || dts.contains(&format!("readonly {prop}?:"))
+            || dts.contains(&format!("readonly {prop}:"))
+    };
+
+    // 1. Every top-level `InstallerSpec` property must exist in `rsis.d.ts` (unless explicitly AST-only).
+    let root_props = schema["properties"]
+        .as_object()
+        .expect("root schema properties");
+    let mut missing = Vec::new();
+    for prop in root_props.keys() {
+        if SPEC_ONLY_ROOT_FIELDS.contains(&prop.as_str()) {
+            continue;
+        }
+        if !has_dts_prop(prop) {
+            missing.push(format!("InstallerSpec.{prop}"));
+        }
+    }
+
+    // 2. Every sub-struct property and string enum variant in `$defs` must exist in `rsis.d.ts`.
+    let defs = schema["$defs"].as_object().expect("$defs object");
+    let checked_structs = [
+        "CompressionSpec",
+        "PeSpec",
+        "UiSpec",
+        "ArpSpec",
+        "UpgradeSpec",
+        "UninstallSpec",
+        "FileEntrySpec",
+        "FileGlobSpec",
+        "RegEntrySpec",
+        "IniEntrySpec",
+        "ShortcutSpec",
+        "EnvVarSpec",
+        "SpecSection",
+        "SpecPage",
+        "SpecCustomControl",
+        "SpecLayoutContainer",
+        "SpecLanguage",
+        "SpecVersionInfo",
+        "SpecBranding",
+        "SpecFont",
+        "SpecBgGradient",
+        "SpecBgFont",
+        "WelcomePageSpec",
+        "LicensePageSpec",
+        "StartMenuSpec",
+        "FinishPageSpec",
+        "UiWindowSizeSpec",
+    ];
+    for def_name in checked_structs {
+        let Some(def) = defs.get(def_name) else {
+            missing.push(format!("missing $defs.{def_name} in schema"));
+            continue;
+        };
+        if let Some(props) = def.get("properties").and_then(Value::as_object) {
+            for prop in props.keys() {
+                if SPEC_ONLY_SUB_FIELDS.contains(&(def_name, prop.as_str())) {
+                    continue;
+                }
+                if !has_dts_prop(prop) {
+                    missing.push(format!("{def_name}.{prop}"));
+                }
+            }
+        }
+    }
+
+    let checked_enums = [
+        "TargetArchSpec",
+        "CompressionCodecSpec",
+        "CompressModeSpec",
+        "ExecutionLevelSpec",
+        "CrcCheckSpec",
+        "UiTheme",
+        "UiColorSchemeSpec",
+        "UiBackdropSpec",
+        "UiCornerPreferenceSpec",
+        "PageKindSpec",
+        "CustomControlKindSpec",
+        "LayoutNodeKindSpec",
+        "LayoutAlignSpec",
+        "LayoutJustifySpec",
+        "ImageFitSpec",
+        "OverwriteModeSpec",
+        "RegRootSpec",
+        "RegValueKindSpec",
+        "ShowWindowCmdSpec",
+        "EnvScopeSpec",
+        "UpgradeModeSpec",
+        "UpgradeFailurePolicySpec",
+        "LegacyMigrationPolicySpec",
+        "UninstallerPayloadMode",
+        "BrandingPositionSpec",
+        "BrandingTrimSpec",
+        "SilentInstallSpec",
+        "SilentUninstallSpec",
+        "ShowDetailsSpec",
+    ];
+    for enum_name in checked_enums {
+        let Some(def) = defs.get(enum_name) else {
+            missing.push(format!("missing $defs.{enum_name} in schema"));
+            continue;
+        };
+        if let Some(variants) = def.get("enum").and_then(Value::as_array) {
+            for v in variants {
+                if let Some(s) = v.as_str() {
+                    let quoted = format!("\"{s}\"");
+                    if !dts.contains(&quoted) {
+                        missing.push(format!("{enum_name}::{s}"));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "Schema <-> rsis.d.ts drift detected! Missing declarations:\n  - {}",
+        missing.join("\n  - ")
+    );
 }
 
 #[test]
@@ -502,6 +649,23 @@ fn tsc_rejects_unannotated_type_errors_in_both_modes() {
   files: [{ source: "a.bin", inlineText: "x", dest: "a.bin" }],
 });"#,
             "inlineText",
+        ),
+        (
+            "misspelled_bind_var",
+            r#"export default defineInstaller({
+  name: "BadBindVar",
+  variables: { SERVER_URL: "" },
+  ui: {
+    pages: [
+      {
+        kind: "nativeCustom",
+        controls: [{ id: "u", kind: "textInput", bindVar: "SRVER_URL" }],
+      },
+      { kind: "instFiles" },
+    ],
+  },
+});"#,
+            "SRVER_URL",
         ),
         (
             "unused_ts_expect_error",

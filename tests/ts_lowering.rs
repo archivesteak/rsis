@@ -22,8 +22,9 @@ use rsis::ts::{parse_ts_str, TsError};
 use rsis_core::common::CallbackKind;
 use rsis_core::vm::{
     BuiltinId, ConstValue, HostOp, VmInstr, VmModule, CMP_EQ, CMP_GE, CMP_GT, CMP_LE, CMP_LT,
-    CMP_NE, CMP_STREQ, CMP_STREQ_CI, CMP_STRNE, CMP_STRNE_CI, LIST_CONTAINS, LIST_JOIN, LIST_LEN,
-    LIST_PUSH, STR_CONTAINS, STR_INDEX_OF, STR_LEN, STR_LOWER, STR_REPLACE, STR_SLICE,
+    CMP_NE, CMP_STREQ, CMP_STREQ_CI, CMP_STRICT_EQ, CMP_STRICT_NE, CMP_STRNE, CMP_STRNE_CI,
+    LIST_CONTAINS, LIST_JOIN, LIST_LEN, LIST_PUSH, STR_CONTAINS, STR_INDEX_OF, STR_LEN, STR_LOWER,
+    STR_REPLACE, STR_SLICE,
 };
 
 // ============================================================================
@@ -92,6 +93,18 @@ fn test_value_eq(a: &TestVal, b: &TestVal) -> bool {
         (TestVal::Bool(x), TestVal::Int(y)) | (TestVal::Int(y), TestVal::Bool(x)) => {
             i64::from(*x) == *y
         }
+        _ => false,
+    }
+}
+
+fn test_value_strict_eq(a: &TestVal, b: &TestVal) -> bool {
+    match (a, b) {
+        (TestVal::Null, TestVal::Null) => true,
+        (TestVal::Bool(x), TestVal::Bool(y)) => x == y,
+        (TestVal::Int(x), TestVal::Int(y)) => x == y,
+        (TestVal::Str(x), TestVal::Str(y)) => x == y,
+        (TestVal::List(x), TestVal::List(y)) => Rc::ptr_eq(x, y),
+        (TestVal::Map(x), TestVal::Map(y)) => x == y,
         _ => false,
     }
 }
@@ -167,7 +180,7 @@ fn run_vm_func(vm: &VmModule, func_id: u32, args: Vec<TestVal>, host: &mut MockH
         match instr {
             VmInstr::Nop => {}
             VmInstr::PushNull => stack.push(TestVal::Null),
-            VmInstr::PushBool(b) => stack.push(TestVal::Bool(b != 0)),
+            VmInstr::PushBool(b) => stack.push(TestVal::Bool(b)),
             VmInstr::PushConst(idx) => {
                 let v = match &vm.const_pool[idx as usize] {
                     ConstValue::Int(i) => TestVal::Int(*i),
@@ -266,6 +279,8 @@ fn run_vm_func(vm: &VmModule, func_id: u32, args: Vec<TestVal>, host: &mut MockH
                 let res = match op {
                     CMP_EQ => test_value_eq(&l, &r),
                     CMP_NE => !test_value_eq(&l, &r),
+                    CMP_STRICT_EQ => test_value_strict_eq(&l, &r),
+                    CMP_STRICT_NE => !test_value_strict_eq(&l, &r),
                     CMP_LT => l.to_i64() < r.to_i64(),
                     CMP_LE => l.to_i64() <= r.to_i64(),
                     CMP_GT => l.to_i64() > r.to_i64(),
@@ -274,7 +289,7 @@ fn run_vm_func(vm: &VmModule, func_id: u32, args: Vec<TestVal>, host: &mut MockH
                     CMP_STRNE => l.to_string_val() != r.to_string_val(),
                     CMP_STREQ_CI => l.to_string_val().eq_ignore_ascii_case(&r.to_string_val()),
                     CMP_STRNE_CI => !l.to_string_val().eq_ignore_ascii_case(&r.to_string_val()),
-                    other => panic!("unsupported Cmp({other}) in test VM"),
+                    other => panic!("unsupported Cmp({other:?}) in test VM"),
                 };
                 stack.push(TestVal::Bool(res));
             }
@@ -361,7 +376,7 @@ fn run_vm_func(vm: &VmModule, func_id: u32, args: Vec<TestVal>, host: &mut MockH
                     let s = stack.pop().unwrap().to_string_val();
                     stack.push(TestVal::Str(s.replace(&from, &to)));
                 }
-                other => panic!("unsupported StrOp({other}) in test VM"),
+                other => panic!("unsupported StrOp({other:?}) in test VM"),
             },
             VmInstr::NewList(n) => {
                 let start = stack.len() - n as usize;
@@ -444,11 +459,12 @@ fn run_vm_func(vm: &VmModule, func_id: u32, args: Vec<TestVal>, host: &mut MockH
                         TestVal::List(items) => {
                             items.borrow().iter().any(|x| test_value_eq(x, &needle))
                         }
+                        TestVal::Str(s) => s.contains(&needle.to_string_val()),
                         _ => false,
                     };
                     stack.push(TestVal::Bool(found));
                 }
-                other => panic!("unsupported ListOp({other}) in test VM"),
+                other => panic!("unsupported ListOp({other:?}) in test VM"),
             },
             VmInstr::Jump(pc) => frame.pc = pc as usize,
             VmInstr::JumpIfFalse(pc) => {
@@ -1651,5 +1667,203 @@ export default defineInstaller({
             }
         )),
         "expected accentColor: undefined to emit -2 (unchanged), got: {init_body:?}"
+    );
+}
+
+#[test]
+fn review3_ts_lowering_optional_chain_capture_polymorphic_includes_and_validation() {
+    // TS-003 (optional chaining short-circuit), TS-006 (polymorphic includes on Unknown str & list),
+    // and TS-009 (left-to-right arg eval order)
+    let src = r#"
+export default defineInstaller({
+  name: "Review3Lowering",
+  functions: {
+    bump(ctx, tag: string) {
+      ctx.log(`eval:${tag}`);
+      return tag;
+    },
+    checkOpt(ctx, obj: any) {
+      const a = obj?.nested.label;
+      const b = obj?.nested[bump(ctx, "idx")];
+      const c = obj?.nested.label.toLowerCase();
+      return `${a === null ? "null" : a}|${b === null ? "null" : b}|${c === null ? "null" : c}`;
+    },
+    polyIncludes(ctx, target: any, needle: string) {
+      return target.includes(needle);
+    },
+  },
+  callbacks: {
+    onInit(ctx) {
+      ctx.log("null:" + checkOpt(ctx, null));
+      ctx.log("some:" + checkOpt(ctx, { nested: { label: "HI", idx: "VAL" } }));
+      const inStr = polyIncludes(ctx, "hello-world", "world");
+      const notInStr = polyIncludes(ctx, "hello-world", "xyz");
+      const inList = polyIncludes(ctx, ["alpha", "beta"], "beta");
+      const notInList = polyIncludes(ctx, ["alpha", "beta"], "ha,be");
+      ctx.log(`poly:${inStr},${notInStr},${inList},${notInList}`);
+    },
+  },
+});
+"#;
+    let (vm, fid) = compile_on_init(src, "review3_lower.ts");
+    let mut host = MockHost::default();
+    run_vm_func(&vm, fid, vec![], &mut host);
+    assert_eq!(
+        host.logs,
+        vec![
+            "null:null|null|null",
+            "eval:idx",
+            "some:HI|VAL|hi",
+            "poly:1,0,1,0",
+        ]
+    );
+
+    // TS-005: nested inline callback must NOT capture unrelated module-level const shadowed by enclosing runtime local
+    let capture_src = r#"
+const SECRET = "module-const-should-not-leak";
+export default defineInstaller({
+  name: "Review3Capture",
+  ui: {
+    pages: [
+      {
+        kind: "custom",
+        onCreate(ctx) {
+          const SECRET = "runtime-local";
+          const btn = ctx.nsDialogs.createButton(0, 0, 10, 10, "Go");
+          ctx.nsDialogs.onClick(btn, (c) => {
+            c.log(SECRET);
+          });
+        },
+      },
+      { kind: "instFiles" },
+    ],
+  },
+});
+"#;
+    assert!(
+        parse_ts_str(capture_src, "ts005_capture.ts", None).is_err(),
+        "TS-005: nested callback referencing enclosing runtime local must fail instead of silently capturing module const"
+    );
+
+    // TS-011: reject writes to read-only built-ins & unknown options keys
+    let ro_builtin = r#"
+export default defineInstaller({
+  name: "RoBuiltin",
+  callbacks: {
+    onInit(ctx) {
+      ctx.vars.EXEDIR = "C:\\evil";
+    },
+  },
+});
+"#;
+    assert!(
+        parse_ts_str(ro_builtin, "ts011_ro.ts", None).is_err(),
+        "TS-011: writing to read-only builtin EXEDIR must fail"
+    );
+}
+
+#[test]
+fn pass2_strict_eq_var_opts_canvas_draw_switch_and_nsis_var_diagnostic() {
+    // 1. Strict equality `===` / `!==` via Pass 1's `CmpOp::StrictEq` / `StrictNe`
+    //    AND runtime `switch` statement!
+    let strict_src = r#"
+export default defineInstaller({
+  name: "StrictEqAndSwitch",
+  functions: {
+    se(ctx, a: any, b: any) { return a === b; },
+    sn(ctx, a: any, b: any) { return a !== b; },
+    classify(ctx, v: string) {
+      switch (v) {
+        case "a":
+          return "alpha";
+        case "b":
+        case "c":
+          return "bc";
+        default:
+          return "other";
+      }
+    },
+  },
+  callbacks: {
+    onInit(ctx) {
+      const f0 = ctx.call("se", false, 0);
+      const t1 = ctx.call("se", true, 1);
+      const zEmpty = ctx.call("se", 0, "");
+      const neF0 = ctx.call("sn", false, 0);
+      const eqT = ctx.call("se", true, true);
+      const eqN = ctx.call("se", 7, 7);
+      const eqNull = ctx.call("se", null, null);
+      ctx.log(`eq:${f0},${t1},${zEmpty},${neF0},${eqT},${eqN},${eqNull}`);
+      ctx.log(`sw:${ctx.call("classify", "a")},${ctx.call("classify", "b")},${ctx.call("classify", "c")},${ctx.call("classify", "z")}`);
+    },
+  },
+});
+"#;
+    let (vm, fid) = compile_on_init(strict_src, "strict_eq_switch.ts");
+    let mut host = MockHost::default();
+    run_vm_func(&vm, fid, vec![], &mut host);
+    assert_eq!(
+        host.logs,
+        vec![
+            "eq:0,0,0,1,1,1,1",
+            "sw:alpha,bc,bc,other",
+        ]
+    );
+
+    // 2. `ctx.ui.setTheme(optsVar)`, `ctx.ui.canvas.drawText(..., optsVar)`, `canvas.draw(...)`,
+    //    negative float `-0.5`, dynamic `ctx.createShortcut(...)`, and runtime `verifySignature` pins!
+    let ui_src = r#"
+const DEFAULT_ALPHA = 0.5;
+const CONST_THEME = { colorScheme: "dark", backdrop: "mica" } as const;
+export default defineInstaller({
+  name: "UiVarOptsAndCanvas",
+  callbacks: {
+    onInit(ctx) {
+      ctx.ui.setTheme(CONST_THEME);
+      const dynTheme: UiThemeUpdateOptions = { colorScheme: "light", accentColor: 0x3b82f6 };
+      ctx.ui.setTheme(dynTheme);
+
+      const dynStyle: CanvasTextOptions = { fontSize: 16, bold: true, align: "center" };
+      ctx.ui.canvas.draw("hero", (c) => {
+        c.clear(0x111827, DEFAULT_ALPHA);
+        c.strokeRect(1, 1, -0.5, -0.5, 0x60a5fa, 1.5, 6, 0.8);
+        c.drawText("Hello", 0, 0, 200, 30, 0xffffff, dynStyle);
+        c.flush();
+      });
+
+      const appName = "Demo";
+      ctx.createShortcut(`${ctx.folders.desktop}\\${appName}.lnk`, `${ctx.instDir}\\${appName}.exe`, {
+        description: `Launch ${appName}`,
+      });
+
+      const pins = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"];
+      const ok = ctx.os.verifySignature(`${ctx.instDir}\\app.exe`, { spkiSha256: pins });
+      ctx.log(String(ok));
+    },
+  },
+});
+"#;
+    let spec = parse_ts_str(ui_src, "ui_var_opts.ts", None).expect("var opts + canvas.draw + dynamic shortcut lower");
+    spec.validate().expect("spec validates");
+    let _unit = rsis::spec::lower_spec_with_base_dir(&spec, None)
+        .expect("lowers to BuildUnit cleanly");
+
+    // 3. Literal `"$INSTDIR\\..."` in runtime `ctx.fs.*` must emit actionable diagnostic suggesting `${ctx.instDir}`
+    let unexpanded_src = r#"
+export default defineInstaller({
+  name: "UnexpandedNsisVar",
+  callbacks: {
+    onInit(ctx) {
+      ctx.fs.deleteFile("$INSTDIR\\old.txt");
+    },
+  },
+});
+"#;
+    let err = parse_ts_str(unexpanded_src, "unexpanded.ts", None)
+        .expect_err("literal $INSTDIR in runtime ctx.fs must be diagnosed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ctx.instDir"),
+        "expected diagnostic suggesting ctx.instDir, got: {msg}"
     );
 }

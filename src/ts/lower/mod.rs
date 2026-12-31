@@ -22,6 +22,9 @@ pub(crate) use ast_utils::{
 };
 use bindings::{extract_params, BindingEnv, ExtractedParams};
 
+/// Maximum expression / statement recursion depth during runtime VM lowering.
+pub(super) const MAX_LOWER_DEPTH: usize = 96;
+
 /// Context passed into [`lower_function_body`] / [`lower_arrow_body`].
 #[derive(Debug, Clone)]
 pub struct LowerContext<'a> {
@@ -78,6 +81,24 @@ pub fn lower_function_body_with_synth_ids<'a, 'c>(
     module_id: Option<usize>,
     synth_fn_counter: Option<&'c Cell<usize>>,
 ) -> Result<LoweredBodyWithSynth, TsError> {
+    lower_function_body_with_synth_ids_scoped(
+        func,
+        ctx,
+        strip_leading_ctx,
+        module_id,
+        synth_fn_counter,
+        &[],
+    )
+}
+
+pub(super) fn lower_function_body_with_synth_ids_scoped<'a, 'c>(
+    func: &'a Function<'a>,
+    ctx: &'c LowerContext<'c>,
+    strip_leading_ctx: bool,
+    module_id: Option<usize>,
+    synth_fn_counter: Option<&'c Cell<usize>>,
+    enclosing_fn_scopes: &[ScopeId],
+) -> Result<LoweredBodyWithSynth, TsError> {
     if func.r#async || func.generator {
         return Err(TsError::lower(
             TsSpan::from_span(ctx.file, ctx.source, func.span),
@@ -92,8 +113,14 @@ pub fn lower_function_body_with_synth_ids<'a, 'c>(
     })?;
 
     let extracted = extract_params(&func.params, ctx, strip_leading_ctx)?;
-    let (mut lowerer, runtime_params) =
-        FnLowerer::new(ctx, func.scope_id.get(), &extracted, module_id, synth_fn_counter);
+    let (mut lowerer, runtime_params) = FnLowerer::new(
+        ctx,
+        func.scope_id.get(),
+        enclosing_fn_scopes,
+        &extracted,
+        module_id,
+        synth_fn_counter,
+    );
     let mut stmts = Vec::new();
     lowerer.bindings.hoist_function_vars(&mut stmts);
     stmts.extend(lowerer.lower_stmt_slice(&body.statements)?);
@@ -127,6 +154,24 @@ pub fn lower_arrow_body_with_synth_ids<'a, 'c>(
     module_id: Option<usize>,
     synth_fn_counter: Option<&'c Cell<usize>>,
 ) -> Result<LoweredBodyWithSynth, TsError> {
+    lower_arrow_body_with_synth_ids_scoped(
+        arrow,
+        ctx,
+        strip_leading_ctx,
+        module_id,
+        synth_fn_counter,
+        &[],
+    )
+}
+
+pub(super) fn lower_arrow_body_with_synth_ids_scoped<'a, 'c>(
+    arrow: &'a ArrowFunctionExpression<'a>,
+    ctx: &'c LowerContext<'c>,
+    strip_leading_ctx: bool,
+    module_id: Option<usize>,
+    synth_fn_counter: Option<&'c Cell<usize>>,
+    enclosing_fn_scopes: &[ScopeId],
+) -> Result<LoweredBodyWithSynth, TsError> {
     if arrow.r#async {
         return Err(TsError::lower(
             TsSpan::from_span(ctx.file, ctx.source, arrow.span),
@@ -135,8 +180,14 @@ pub fn lower_arrow_body_with_synth_ids<'a, 'c>(
     }
 
     let extracted = extract_params(&arrow.params, ctx, strip_leading_ctx)?;
-    let (mut lowerer, runtime_params) =
-        FnLowerer::new(ctx, arrow.scope_id.get(), &extracted, module_id, synth_fn_counter);
+    let (mut lowerer, runtime_params) = FnLowerer::new(
+        ctx,
+        arrow.scope_id.get(),
+        enclosing_fn_scopes,
+        &extracted,
+        module_id,
+        synth_fn_counter,
+    );
     let stmts = match &arrow.body {
         ArrowFunctionBody::FunctionBody(body) => {
             let mut out = Vec::new();
@@ -160,6 +211,7 @@ pub fn lower_arrow_body_with_synth_ids<'a, 'c>(
 struct FnLowerer<'a, 'c> {
     ctx: &'c LowerContext<'c>,
     bindings: BindingEnv<'c>,
+    enclosing_fn_scopes: Vec<ScopeId>,
     /// Statements hoisted out of sub-expressions (e.g. `ctx.exec(...)`, `a ? b : c`, `a && b`).
     prelude: Vec<Stmt>,
     /// Inline runtime functions synthesized for `ctx.nsDialogs.onClick(btn, (ctx) => ...)` etc.
@@ -167,6 +219,7 @@ struct FnLowerer<'a, 'c> {
     module_id: Option<usize>,
     synth_fn_counter: Option<&'c Cell<usize>>,
     local_synth_counter: usize,
+    depth: usize,
     _ast_marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -174,22 +227,34 @@ impl<'a, 'c> FnLowerer<'a, 'c> {
     fn new(
         ctx: &'c LowerContext<'c>,
         fn_scope_id: Option<ScopeId>,
+        enclosing_fn_scopes: &[ScopeId],
         extracted: &ExtractedParams<'a>,
         module_id: Option<usize>,
         synth_fn_counter: Option<&'c Cell<usize>>,
     ) -> (Self, Vec<String>) {
-        let (bindings, runtime_params) = BindingEnv::new(ctx, fn_scope_id, extracted);
+        let (bindings, runtime_params) =
+            BindingEnv::new(ctx, fn_scope_id, enclosing_fn_scopes, extracted);
         let lowerer = Self {
             ctx,
             bindings,
+            enclosing_fn_scopes: enclosing_fn_scopes.to_vec(),
             prelude: Vec::new(),
             synth_fns: Vec::new(),
             module_id,
             synth_fn_counter,
             local_synth_counter: 0,
+            depth: 0,
             _ast_marker: std::marker::PhantomData,
         };
         (lowerer, runtime_params)
+    }
+
+    fn nested_enclosing_fn_scopes(&self) -> Vec<ScopeId> {
+        let mut scopes = self.enclosing_fn_scopes.clone();
+        if let Some(cur) = self.bindings.fn_scope_id() {
+            scopes.push(cur);
+        }
+        scopes
     }
 
     fn next_synth_cb_name(&mut self, span_start: u32) -> String {

@@ -711,3 +711,314 @@ rsis_add_installer(bad_lvl NAME "X" LEVEL "3\nevil = 1")
         String::from_utf8_lossy(&bad_lvl.stderr)
     );
 }
+
+#[test]
+fn review4_cmake_001_002_003_regressions() {
+    let Some(cmake) = find_cmake() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let dsl_fwd = repo_root()
+        .join("cmake")
+        .join("RsisDsl.cmake")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_fwd = repo_root()
+        .join("cmake")
+        .join("RsisConfig.cmake")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    // CMAKE-002: invalid ARP registry root rejected
+    let bad_arp = tmp.path().join("bad_arp.cmake");
+    fs::write(
+        &bad_arp,
+        format!(
+            r#"
+set(CMAKE_CURRENT_BINARY_DIR "{0}")
+set(CMAKE_CURRENT_SOURCE_DIR "{0}")
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{dsl_fwd}")
+rsis_installer_begin(t_arp NAME "App")
+rsis_installer_arp(t_arp REGISTRY_ROOT "BOGUS_ROOT")
+"#,
+            tmp.path().to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let out_arp = Command::new(&cmake).arg("-P").arg(&bad_arp).output().unwrap();
+    assert!(!out_arp.status.success(), "CMAKE-002: bad ARP REGISTRY_ROOT must fail");
+
+    // CMAKE-002: >32-bit hex value rejected for KIND dword
+    let bad_dword = tmp.path().join("bad_dword.cmake");
+    fs::write(
+        &bad_dword,
+        format!(
+            r#"
+set(CMAKE_CURRENT_BINARY_DIR "{0}")
+set(CMAKE_CURRENT_SOURCE_DIR "{0}")
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{dsl_fwd}")
+rsis_script_begin(s_dw)
+rsis_script_reg_write(s_dw HKCU "Software\\X" "V" "0x100000000" KIND dword)
+"#,
+            tmp.path().to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let out_dw = Command::new(&cmake).arg("-P").arg(&bad_dword).output().unwrap();
+    assert!(!out_dw.status.success(), "CMAKE-002: 33-bit hex for dword must fail");
+    assert!(
+        String::from_utf8_lossy(&out_dw.stderr).contains("32-bit"),
+        "expected 32-bit overflow error, got: {}",
+        String::from_utf8_lossy(&out_dw.stderr)
+    );
+
+    // CMAKE-001: conflicting options alongside SPEC in rsis_add_installer rejected
+    let bad_spec = tmp.path().join("bad_spec.cmake");
+    fs::write(
+        &bad_spec,
+        format!(
+            r#"
+set(CMAKE_CURRENT_BINARY_DIR "{0}")
+set(CMAKE_CURRENT_SOURCE_DIR "{0}")
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{config_fwd}")
+rsis_add_installer(t_spec SPEC "installer.ts" NAME "ShouldReject")
+"#,
+            tmp.path().to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let out_spec = Command::new(&cmake).arg("-P").arg(&bad_spec).output().unwrap();
+    assert!(!out_spec.status.success(), "CMAKE-001: NAME alongside SPEC must fail");
+
+    // CMAKE-003: DPI_AWARE not_set / LONG_PATH_AWARE none canonicalize to "notSet"
+    let canon_script = tmp.path().join("canon.cmake");
+    fs::write(
+        &canon_script,
+        format!(
+            r#"
+set(CMAKE_CURRENT_BINARY_DIR "{0}")
+set(CMAKE_CURRENT_SOURCE_DIR "{0}")
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{dsl_fwd}")
+rsis_installer_begin(t_canon NAME "Canon")
+rsis_installer_pe(t_canon DPI_AWARE not_set LONG_PATH_AWARE none)
+_rsis_dsl_build_envelope(t_canon _env)
+message(STATUS "ENV=${{_env}}")
+"#,
+            tmp.path().to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let out_c = Command::new(&cmake).arg("-P").arg(&canon_script).output().unwrap();
+    assert!(
+        out_c.status.success(),
+        "canon.cmake failed: {}",
+        String::from_utf8_lossy(&out_c.stderr)
+    );
+    let stdout_c = String::from_utf8_lossy(&out_c.stdout);
+    let env_start = stdout_c
+        .find("ENV={")
+        .expect("CMAKE-003: expected ENV={ in cmake stdout");
+    let env_json: Value = serde_json::from_str(&stdout_c[env_start + 4..])
+        .unwrap_or_else(|e| panic!("invalid ENV JSON ({e}):\n{stdout_c}"));
+    assert_eq!(env_json["spec"]["pe"]["dpiAware"], "notSet");
+    assert_eq!(env_json["spec"]["pe"]["longPathAware"], "notSet");
+}
+
+#[test]
+fn pass3_syn_cmake_01_02_03_unparsed_args_and_ergonomics() {
+    let Some(cmake) = find_cmake() else {
+        eprintln!("skipping cmake pass3 test: cmake not found");
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let dsl_fwd = repo_root()
+        .join("cmake")
+        .join("RsisDsl.cmake")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let config_fwd = repo_root()
+        .join("cmake")
+        .join("RsisConfig.cmake")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let cpack_fwd = repo_root()
+        .join("cmake")
+        .join("RsisCPack.cmake")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let tmp_fwd = tmp.path().to_string_lossy().replace('\\', "/");
+
+    // SYN-CMAKE-01: typos / unparsed arguments MUST fail across RsisDsl, RsisConfig, RsisCPack
+    let unparsed_cases = [
+        (
+            "dsl_begin_typo",
+            format!(
+                r#"include("{dsl_fwd}")
+rsis_installer_begin(t1 NAME "App" UNKNWON_KEY "oops")"#
+            ),
+        ),
+        (
+            "dsl_comp_typo",
+            format!(
+                r#"include("{dsl_fwd}")
+rsis_installer_begin(t1 NAME "App")
+rsis_installer_compression(t1 CODEC zstd BOGUS_OPT 1)"#
+            ),
+        ),
+        (
+            "dsl_ui_typo",
+            format!(
+                r#"include("{dsl_fwd}")
+rsis_installer_begin(t1 NAME "App")
+rsis_installer_ui(t1 THEME mui2 TYPO_FLAG)"#
+            ),
+        ),
+        (
+            "dsl_file_typo",
+            format!(
+                r#"include("{dsl_fwd}")
+rsis_installer_begin(t1 NAME "App")
+rsis_installer_file(t1 INLINE_TEXT "hi" DEST "$INSTDIR\\a.txt" EXTRA_JUNK 123)"#
+            ),
+        ),
+        (
+            "dsl_script_typo",
+            format!(
+                r#"include("{dsl_fwd}")
+rsis_script_begin(s1)
+rsis_script_exec(s1 "cmd.exe" NO_SUCH_FLAG)"#
+            ),
+        ),
+        (
+            "config_typo",
+            format!(
+                r#"set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{config_fwd}")
+rsis_add_installer(t1 NAME "App" COMPRESION zstd)"#
+            ),
+        ),
+        (
+            "cpack_typo",
+            format!(
+                r#"set(CMAKE_BINARY_DIR "{tmp_fwd}")
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{cpack_fwd}")
+rsis_configure_cpack(ARCH x64 UNKNOWN_CPACK_OPT 1)"#
+            ),
+        ),
+    ];
+
+    for (name, body) in unparsed_cases {
+        let p = tmp.path().join(format!("{name}.cmake"));
+        fs::write(&p, body).unwrap();
+        let out = Command::new(&cmake).arg("-P").arg(&p).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "SYN-CMAKE-01: case '{name}' with unparsed arguments MUST fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unrecognized argument"),
+            "SYN-CMAKE-01: case '{name}' expected 'unrecognized argument' error, got:\n{stderr}"
+        );
+    }
+
+    // SYN-CMAKE-02 & SYN-CMAKE-03: harmonized autoUninstall default, INLINE_BASE64, INLINE_BYTES,
+    // DIRS, rsis_installer_dir/steps/function/uninstall_callback/language, LITERAL, COMPRESSION/LICENSE aliases.
+    let ergo_json = tmp.path().join("ergo_request.json");
+    let ergo_json_fwd = ergo_json.to_string_lossy().replace('\\', "/");
+    let ergo_script = tmp.path().join("ergo.cmake");
+    fs::write(
+        &ergo_script,
+        format!(
+            r##"
+set(RSIS_EXECUTABLE "dummy_rsis.exe")
+include("{dsl_fwd}")
+
+rsis_installer_begin(ergo
+    NAME "ErgoApp"
+    VERSION "1.0.0"
+    DIRS "$INSTDIR\\logs" "$INSTDIR\\cache"
+    SILENT_INSTALL normal
+    SHOW_INST_DETAILS show
+    AUTO_CLOSE
+)
+rsis_installer_compression(ergo COMPRESSION zstd LEVEL 4 NO_SOLID)
+rsis_installer_ui(ergo LICENSE_TEXT "MIT")
+rsis_installer_dir(ergo "$INSTDIR\\plugins")
+rsis_installer_file(ergo INLINE_BASE64 "aGVsbG8K" DEST "$INSTDIR\\b64.txt" RESERVE)
+rsis_installer_file(ergo INLINE_BYTES 65 66 67 DEST "$INSTDIR\\abc.bin")
+
+rsis_script_begin(root_steps)
+rsis_script_detail_print(root_steps "$LITERAL_DOLLAR" LITERAL)
+rsis_installer_steps(ergo SCRIPT_STEPS "${{root_steps}}")
+
+rsis_script_begin(helper_fn)
+rsis_script_detail_print(helper_fn "from helper")
+rsis_installer_function(ergo myHelper SCRIPT_STEPS "${{helper_fn}}")
+
+rsis_installer_uninstall_callback(ergo onInit SCRIPT_CODE "ctx.ui.detailPrint('bye');")
+rsis_installer_language(ergo 1033 NAME "English")
+
+_rsis_dsl_build_envelope(ergo _env)
+file(WRITE "{ergo_json_fwd}" "${{_env}}\n")
+
+# Also verify NO_AUTO_UNINSTALL sets autoUninstall=false
+rsis_installer_begin(no_uninst NAME "NoUninst" NO_AUTO_UNINSTALL)
+_rsis_dsl_build_envelope(no_uninst _env2)
+message(STATUS "NO_UNINST=${{_env2}}")
+"##
+        ),
+    )
+    .unwrap();
+
+    let run = Command::new(&cmake).arg("-P").arg(&ergo_script).output().unwrap();
+    assert!(
+        run.status.success(),
+        "ergo.cmake failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&ergo_json).unwrap()).unwrap();
+    assert_eq!(doc["spec"]["autoUninstall"], true, "SYN-CMAKE-03 default");
+    assert_eq!(doc["spec"]["compression"]["codec"], "zstd");
+    assert_eq!(doc["spec"]["compression"]["solid"], false);
+    assert_eq!(
+        doc["spec"]["dirs"],
+        serde_json::json!(["$INSTDIR\\logs", "$INSTDIR\\cache", "$INSTDIR\\plugins"])
+    );
+    assert_eq!(doc["spec"]["files"][0]["inlineBase64"], "aGVsbG8K");
+    assert_eq!(doc["spec"]["files"][0]["reserve"], true);
+    assert_eq!(doc["spec"]["files"][1]["inlineBytes"], serde_json::json!([65, 66, 67]));
+    assert_eq!(
+        doc["spec"]["steps"][0]["text"],
+        serde_json::json!({"type": "str", "value": "$LITERAL_DOLLAR"})
+    );
+    assert_eq!(doc["spec"]["functions"][0]["name"], "myHelper");
+    assert!(doc["spec"]["uninstallCallbacks"]["onInit"]["$script"].is_string());
+    assert_eq!(doc["spec"]["languages"][0]["langId"], 1033);
+    assert_eq!(doc["spec"]["languages"][0]["name"], "English");
+
+    // Check NO_AUTO_UNINSTALL
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let nu_start = stdout.find("NO_UNINST={").expect("NO_UNINST json");
+    let nu_doc: Value = serde_json::from_str(&stdout[nu_start + 10..]).unwrap();
+    assert_eq!(nu_doc["spec"]["autoUninstall"], false);
+
+    // Validate the generated ergonomic envelope via live `rsis sdk validate`!
+    let val = Command::new(rsis_exe())
+        .args(["sdk", "validate", "--request"])
+        .arg(&ergo_json)
+        .output()
+        .unwrap();
+    assert!(
+        val.status.success(),
+        "ergo_request.json failed `rsis sdk validate`:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&val.stdout),
+        String::from_utf8_lossy(&val.stderr)
+    );
+}

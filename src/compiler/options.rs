@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use rsis_core::compress::CompressionMethod;
-use nsi_rs::ir::{InstallerConfig, TargetArch};
-use nsi_rs::lang::LangWarning;
 use rsis_core::vm::RsisManifest;
 use serde::{Deserialize, Serialize};
 
+use crate::compiler::build_unit::{BuildConfig, TargetArch};
 use crate::compiler::error::CompileError;
+use crate::compiler::paths::discover_stub_dir;
 
 /// Exit-code comparison operator for `!finalize` and `!uninstfinalize` hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -187,6 +187,11 @@ pub struct CompileOptions {
     /// compression (`None` uses `std::thread::available_parallelism()`, `Some(1)` runs sequentially).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_threads: Option<usize>,
+
+    /// Treat compiler and PE patching warnings as fatal errors, aborting BEFORE `!packhdr` or
+    /// `!uninstfinalize` hooks execute (`--warnings-as-errors`).
+    #[serde(default)]
+    pub warnings_as_errors: bool,
 }
 
 fn default_true() -> bool {
@@ -208,6 +213,7 @@ impl Default for CompileOptions {
             finalize: Vec::new(),
             hook_cwd: None,
             max_threads: None,
+            warnings_as_errors: false,
         }
     }
 }
@@ -216,6 +222,15 @@ impl CompileOptions {
     /// Create default `CompileOptions` (`write_output = true`).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create `CompileOptions` with automatic stub directory discovery (`RSIS_STUBS_DIR`,
+    /// `<exe_dir>/stubs`, ancestor `target/stubs`, etc.) so Rust library callers don't need
+    /// to wire stub paths manually.
+    pub fn discover() -> Self {
+        let mut opts = Self::default();
+        opts.stub_dir = discover_stub_dir(None, None);
+        opts
     }
 
     /// Provide explicit in-memory stub PE bytes.
@@ -287,6 +302,12 @@ impl CompileOptions {
     /// Cap the number of worker threads used for parallel datablock packing (`1` = sequential).
     pub fn with_max_threads(mut self, threads: usize) -> Self {
         self.max_threads = Some(threads.max(1));
+        self
+    }
+
+    /// Fail compilation before build hooks execute whenever any compiler or PE warning is emitted.
+    pub fn with_warnings_as_errors(mut self, enabled: bool) -> Self {
+        self.warnings_as_errors = enabled;
         self
     }
 
@@ -439,7 +460,7 @@ pub struct CompileReport {
     /// Uninstaller program statistics, if an uninstaller was embedded.
     pub uninstall: Option<ProgramReport>,
     /// Non-fatal localization warnings collected during language planning.
-    pub lang_warnings: Vec<LangWarning>,
+    pub lang_warnings: Vec<String>,
     /// Non-fatal compiler warnings.
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -473,7 +494,7 @@ pub(crate) const fn stub_codec_name(method: CompressionMethod) -> &'static str {
 /// 2. `<codec>-<arch>` (extensionless variant)
 /// 3. `stub-<arch>.exe` / `stub-<arch>`
 /// 4. `stub.exe` / `stub`
-pub(crate) fn stub_candidate_filenames(config: &InstallerConfig) -> Vec<String> {
+pub(crate) fn stub_candidate_filenames(config: &BuildConfig) -> Vec<String> {
     let codec = stub_codec_name(config.compression);
     let arch = stub_arch_name(config.target_arch);
 
@@ -494,7 +515,7 @@ pub(crate) fn stub_candidate_filenames(config: &InstallerConfig) -> Vec<String> 
 
 /// Resolve the PE stub bytes according to `opts` and `config`.
 pub(crate) fn resolve_stub_bytes(
-    config: &InstallerConfig,
+    config: &BuildConfig,
     opts: &CompileOptions,
 ) -> Result<ResolvedStub, CompileError> {
     if let Some(ref bytes) = opts.stub_bytes {

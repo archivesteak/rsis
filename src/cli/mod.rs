@@ -23,8 +23,43 @@ use clap::Parser;
 
 use crate::cli::args::{Cli, Commands};
 
-/// Normalize `-Werror` to `--warnings-as-errors` (before `--`) so GCC/Clang-style `-Werror`
-/// works alongside `-W` and `--warnings-as-errors` without clashing with clap's short flag bundling.
+/// Identify the active top-level subcommand (ignoring leading global `-q`/`-v` flags).
+fn active_subcommand_pair(raw_args: &[String]) -> (Option<&str>, Option<&str>) {
+    let mut iter = raw_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .filter(|a| !matches!(a.as_str(), "-q" | "--quiet" | "-v" | "--verbose"));
+    let first = iter.next().map(String::as_str);
+    let second = iter.next().map(String::as_str);
+    (first, second)
+}
+
+fn subcommand_supports_werror(raw_args: &[String]) -> bool {
+    match active_subcommand_pair(raw_args) {
+        (Some("build" | "cpack" | "dump-ir"), _) => true,
+        (Some("sdk"), Some("build")) => true,
+        _ => false,
+    }
+}
+
+fn subcommand_wants_json_clap_error(raw_args: &[String]) -> (bool, bool) {
+    let (first, second) = active_subcommand_pair(raw_args);
+    let is_sdk = first == Some("sdk") && second != Some("schema");
+    let has_json_flag = raw_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json");
+    let supports_json_flag = match (first, second) {
+        (Some("build" | "cpack" | "inspect" | "diff"), _) => true,
+        (Some("update"), Some("verify")) => true,
+        _ => false,
+    };
+    (is_sdk || (supports_json_flag && has_json_flag), is_sdk)
+}
+
+/// Normalize `-Werror` to `--warnings-as-errors` (before `--`, and only on subcommands that accept
+/// `--warnings-as-errors`) so GCC/Clang-style `-Werror` works alongside `-W` and
+/// `--warnings-as-errors` without clashing with clap's short flag bundling or unrelated commands.
 pub(crate) fn normalize_clap_args(raw_args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(raw_args.len() + 1);
     out.push(
@@ -32,12 +67,13 @@ pub(crate) fn normalize_clap_args(raw_args: &[String]) -> Vec<String> {
             .next()
             .unwrap_or_else(|| "rsis".to_string()),
     );
+    let allow_werror = subcommand_supports_werror(raw_args);
     let mut after_double_dash = false;
     for arg in raw_args {
         if arg == "--" {
             after_double_dash = true;
             out.push(arg.clone());
-        } else if !after_double_dash && arg == "-Werror" {
+        } else if allow_werror && !after_double_dash && arg == "-Werror" {
             out.push("--warnings-as-errors".to_string());
         } else {
             out.push(arg.clone());
@@ -56,7 +92,37 @@ pub fn run() -> ExitCode {
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
 
-    let cli = Cli::parse_from(normalize_clap_args(&raw_args));
+    let cli = match Cli::try_parse_from(normalize_clap_args(&raw_args)) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return ExitCode::SUCCESS;
+            }
+            let (wants_json, is_sdk) = subcommand_wants_json_clap_error(&raw_args);
+            if wants_json {
+                let mut err_json = serde_json::json!({
+                    "ok": false,
+                    "error": err.to_string().trim(),
+                });
+                if is_sdk {
+                    err_json["protocol"] =
+                        serde_json::Value::String(crate::sdk::SDK_PROTOCOL_V1.to_string());
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&err_json)
+                        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"invalid arguments\"}".to_string())
+                );
+            } else {
+                let _ = err.print();
+            }
+            return ExitCode::from(2);
+        }
+    };
     let json_errors = match &cli.command {
         Commands::Build(a) => a.json,
         Commands::Cpack(a) => a.json,
@@ -136,7 +202,7 @@ pub fn run() -> ExitCode {
             } else {
                 eprintln!("error: {formatted}");
             }
-            ExitCode::FAILURE
+            ExitCode::from(err.exit_code())
         }
     }
 }
@@ -169,7 +235,8 @@ mod tests {
     /// touching `crates/rsis-stub/`.
     fn make_minimal_pe64_stub() -> Vec<u8> {
         let rsrc_va: u32 = 0x2000;
-        let rsrc_raw = serialize_rsrc_section(&ResourceDirectory::default(), rsrc_va);
+        let rsrc_raw = serialize_rsrc_section(&ResourceDirectory::default(), rsrc_va)
+            .expect("serialize empty rsrc");
         let rsrc_raw_aligned = ((rsrc_raw.len() + 0x1FF) & !0x1FF).max(0x200);
 
         let pe_off: usize = 0x80;
@@ -472,6 +539,7 @@ mod tests {
             no_cd: false,
             reproducible: true,
             warnings_as_errors: false,
+            allow_host_env: false,
         })
         .expect("dump-ir on TOML succeeds");
         let ir_json: serde_json::Value =
@@ -505,6 +573,7 @@ mod tests {
             no_cd: false,
             reproducible: false,
             warnings_as_errors: false,
+            allow_host_env: false,
         })
         .expect("dump-ir --disasm on TS succeeds");
         let disasm_text = std::fs::read_to_string(&disasm_out).unwrap();
@@ -571,7 +640,9 @@ mod tests {
         // also test flipping a byte in the asset datablock where manifest stays intact:
         let _ = tampered_rep;
         let mut tampered_db = exe_a.clone();
-        let db_idx = (inspected.overlay.body_offset + inspected.overlay.manifest_stored_len) as usize;
+        let db_idx = (inspected.overlay.body_offset
+            + u64::from(inspected.overlay.metadata_len)
+            + inspected.overlay.manifest_stored_len) as usize;
         if db_idx + 16 < tampered_db.len() {
             tampered_db[db_idx + 16] ^= 0x01;
             assert!(inspect_bytes_detailed(

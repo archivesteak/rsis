@@ -867,3 +867,40 @@ fn l6_empty_inner_override_is_preserved() {
     let resolved = cat.resolve_lang_string("^Completed", DEFAULT_LANG_ID);
     assert_eq!(resolved.value, "");
 }
+
+#[test]
+fn review3_nsi_010_and_014_fallback_cycle_inner_cycle_and_nlf_header_trim() {
+    // NSI-010: Cross-language fallback cycle (1031 defines A -> $(B); fallback 1033 defines B -> $(A))
+    let mut fb_cat = LanguageCatalog::default_english();
+    fb_cat
+        .add_source(&ProgrammaticLanguageSource::new(1031).name("German"))
+        .unwrap();
+    fb_cat.define_lang_string("A", 1031, "$(B)");
+    fb_cat.define_lang_string("B", 1033, "$(A)");
+    let fb_err = fb_cat
+        .plan_all_manifest_languages(TableMode::Install)
+        .expect_err("NSI-010: fallback-induced cycle must be detected");
+    assert!(
+        matches!(fb_err, LangError::RecursiveLangString { .. }),
+        "expected RecursiveLangString, got {fb_err:?}"
+    );
+
+    // NSI-010: inner_overrides cycle (^SetupCaption -> $(^Branding), ^Branding -> $(^SetupCaption))
+    let mut inner_cat = LanguageCatalog::default_english();
+    inner_cat.set_inner_string(BuiltinStringId::Caption, "$(^Branding)");
+    inner_cat.set_inner_string(BuiltinStringId::Branding, "$(^SetupCaption)");
+    let inner_err = inner_cat
+        .plan_all_manifest_languages(TableMode::Install)
+        .expect_err("NSI-010: inner_overrides cycle must be detected");
+    assert!(
+        matches!(inner_err, LangError::RecursiveLangString { .. }),
+        "expected RecursiveLangString, got {inner_err:?}"
+    );
+
+    // NSI-014: .nlf header line with leading/trailing spaces parses cleanly
+    let padded_nlf = build_synthetic_nlf_text(1033, "-", "-", "-", "-")
+        .replace("NLF v6", "  NLF v6  ");
+    let spec = parse_nlf_v6(padded_nlf.as_bytes(), Some("Padded".into()))
+        .expect("NSI-014: trimmed NLF header must parse");
+    assert_eq!(spec.lang_id, 1033);
+}

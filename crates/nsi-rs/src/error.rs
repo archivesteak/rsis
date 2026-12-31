@@ -328,7 +328,8 @@ impl NsiError {
             | Self::UnclosedBlock { span, .. }
             | Self::Language { span, .. }
             | Self::Pe { span, .. } => Some(span),
-            Self::Io { .. } | Self::Ir(_) => None,
+            Self::Io { .. } => None,
+            Self::Ir(ir) => ir.span(),
         }
     }
 
@@ -349,7 +350,8 @@ impl NsiError {
             | Self::UnclosedBlock { span, .. }
             | Self::Language { span, .. }
             | Self::Pe { span, .. } => Some(span),
-            Self::Io { .. } | Self::Ir(_) => None,
+            Self::Io { .. } => None,
+            Self::Ir(ir) => ir.span_mut(),
         }
     }
 

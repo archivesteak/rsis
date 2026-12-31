@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::{checked_align_up_u32, read_u32_at, write_u32_at, BinaryReader, BinaryWriter};
@@ -62,7 +63,8 @@ const IMAGE_DEBUG_DIRECTORY_SIZE: usize = 28;
 /// Ordering matches the PE/COFF `.rsrc` specification (and NSIS `ResourceEditor.cpp`):
 /// named entries come before numeric ID entries, named entries are sorted by UTF-16 code unit
 /// order (`WinWStrCmp`), and ID entries are sorted in ascending numeric order.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum ResourceId {
     Name(String),
     Id(u16),
@@ -146,7 +148,8 @@ impl PartialOrd for ResourceId {
 }
 
 /// Summary information for a leaf resource returned by [`ResourceEditor::list_resources`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ResourceEntryInfo {
     pub res_type: ResourceId,
     pub name: ResourceId,
@@ -299,6 +302,7 @@ pub struct ResourceEditor {
     resource_section_index: usize,
     resource_section_va: u32,
     root: ResourceDirectory,
+    override_debug_timestamp: Option<u32>,
 }
 
 impl ResourceEditor {
@@ -366,6 +370,7 @@ impl ResourceEditor {
             resource_section_index: rsrc_idx,
             resource_section_va: rsrc_dd.virtual_address,
             root,
+            override_debug_timestamp: None,
         })
     }
 
@@ -377,6 +382,13 @@ impl ResourceEditor {
     #[inline]
     pub fn raw_bytes(&self) -> &[u8] {
         &self.pe_data
+    }
+
+    /// Returns `true` if the backing PE32 image declares SafeSEH handlers in its Load Config
+    /// directory (avoids re-parsing the entire PE image a second time).
+    #[inline]
+    pub fn has_safe_seh_handlers(&self) -> bool {
+        self.headers.has_safe_seh_handlers_in(&self.pe_data)
     }
 
     #[inline]
@@ -478,11 +490,11 @@ impl ResourceEditor {
         name: impl Into<ResourceId>,
         lang: u16,
         data: Vec<u8>,
-    ) {
-        self.update_resource_with_codepage(res_type, name, lang, data, None);
+    ) -> Result<()> {
+        self.try_update_resource_with_codepage(res_type, name, lang, data, None)
     }
 
-    /// Fallible variant of [`ResourceEditor::update_resource`].
+    /// Alias for [`ResourceEditor::update_resource`].
     pub fn try_update_resource(
         &mut self,
         res_type: impl Into<ResourceId>,
@@ -502,9 +514,8 @@ impl ResourceEditor {
         lang: u16,
         data: Vec<u8>,
         code_page: Option<u32>,
-    ) {
+    ) -> Result<()> {
         self.try_update_resource_with_codepage(res_type, name, lang, data, code_page)
-            .expect("valid 3-level .rsrc directory tree")
     }
 
     /// Fallible variant of [`ResourceEditor::update_resource_with_codepage`].
@@ -745,11 +756,13 @@ impl ResourceEditor {
         Ok(())
     }
 
-    /// Sets `FileHeader.TimeDateStamp` in the editor's PE headers so subsequent
-    /// [`ResourceEditor::save`] calls emit the specified COFF timestamp.
+    /// Sets `FileHeader.TimeDateStamp` (and normalizes `IMAGE_DEBUG_DIRECTORY.TimeDateStamp`
+    /// entries on save) in the editor's PE headers so subsequent [`ResourceEditor::save`] calls
+    /// emit the specified deterministic COFF timestamp.
     #[inline]
     pub fn set_time_date_stamp(&mut self, ts: u32) {
         self.headers.file_header.time_date_stamp = ts;
+        self.override_debug_timestamp = Some(ts);
     }
 
     /// Updates optional PE header metadata fields (matching NSIS `CEXEBuild::UpdatePEHeader`).
@@ -800,6 +813,43 @@ impl ResourceEditor {
         let old_rsrc_sec = new_headers.sections[rsrc_idx].clone();
         let rsrc_va = old_rsrc_sec.virtual_address;
 
+        // Guard against silently overwriting non-resource code/data when `.rsrc` is merged inside
+        // a shared section (e.g. `/MERGE:.rsrc=.rdata`).
+        if self.resource_section_va != rsrc_va {
+            return Err(PeError::InvalidResourceSection(
+                "cannot overwrite .rsrc in-place: resource directory does not start at section VirtualAddress (merged section)"
+                    .into(),
+            ));
+        }
+        let rsrc_va_end = rsrc_va.saturating_add(old_rsrc_sec.virtual_span());
+        for (dd_idx, dd) in new_headers
+            .optional_header
+            .data_directories
+            .iter()
+            .enumerate()
+        {
+            if dd_idx == IMAGE_DIRECTORY_ENTRY_RESOURCE
+                || dd_idx == IMAGE_DIRECTORY_ENTRY_SECURITY
+                || dd.virtual_address == 0
+                || dd.size == 0
+            {
+                continue;
+            }
+            let dd_end = dd.virtual_address.saturating_add(dd.size);
+            if dd.virtual_address < rsrc_va_end && dd_end > rsrc_va {
+                return Err(PeError::InvalidResourceSection(format!(
+                    "cannot overwrite .rsrc in-place: DataDirectory[{dd_idx}] overlaps resource section"
+                )));
+            }
+        }
+        let ep = new_headers.optional_header.address_of_entry_point;
+        if ep != 0 && old_rsrc_sec.contains_rva(ep) {
+            return Err(PeError::InvalidResourceSection(
+                "cannot overwrite .rsrc in-place: AddressOfEntryPoint resides in resource section"
+                    .into(),
+            ));
+        }
+
         // Serialize new `.rsrc` section targeting `rsrc_va`
         let rsrc_bytes = try_serialize_rsrc_section(&self.root, rsrc_va)?;
         let new_rsrc_vs = u32::try_from(rsrc_bytes.len()).map_err(|_| {
@@ -813,14 +863,25 @@ impl ResourceEditor {
 
         let old_rsrc_raw_ptr = old_rsrc_sec.pointer_to_raw_data as usize;
         let old_rsrc_raw_size = old_rsrc_sec.size_of_raw_data as usize;
-        let old_rsrc_end = old_rsrc_raw_ptr
-            .saturating_add(old_rsrc_raw_size)
-            .min(self.pe_data.len());
-
         if old_rsrc_raw_ptr > self.pe_data.len() {
             return Err(PeError::InvalidOffset {
                 context: ".rsrc PointerToRawData",
                 offset: old_rsrc_raw_ptr,
+            });
+        }
+        let old_rsrc_end =
+            old_rsrc_raw_ptr
+                .checked_add(old_rsrc_raw_size)
+                .ok_or(PeError::InvalidOffset {
+                    context: ".rsrc raw end",
+                    offset: old_rsrc_raw_ptr,
+                })?;
+        if old_rsrc_end > self.pe_data.len() {
+            return Err(PeError::TruncatedData {
+                context: ".rsrc section raw data",
+                offset: old_rsrc_raw_ptr,
+                needed: old_rsrc_raw_size,
+                available: self.pe_data.len().saturating_sub(old_rsrc_raw_ptr),
             });
         }
 
@@ -912,6 +973,9 @@ impl ResourceEditor {
             va_delta,
             raw_delta,
         )?;
+        if let Some(ts) = self.override_debug_timestamp {
+            crate::pe::normalize_debug_directory_timestamps(&mut out, &new_headers, ts)?;
+        }
 
         // Recalculate SizeOfImage, SizeOfInitializedData, SizeOfUninitializedData
         new_headers.recalculate_sizes()?;
@@ -1351,6 +1415,6 @@ pub fn try_serialize_rsrc_section(root: &ResourceDirectory, rsrc_va: u32) -> Res
 
 /// Serializes the [`ResourceDirectory`] tree into a `.rsrc` section byte buffer using
 /// breadth-first layout (matching NSIS `CResourceEditor::WriteRsrcSec`).
-pub fn serialize_rsrc_section(root: &ResourceDirectory, rsrc_va: u32) -> Vec<u8> {
-    try_serialize_rsrc_section(root, rsrc_va).expect("valid .rsrc section within 32-bit limits")
+pub fn serialize_rsrc_section(root: &ResourceDirectory, rsrc_va: u32) -> Result<Vec<u8>> {
+    try_serialize_rsrc_section(root, rsrc_va)
 }

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use rsis_core::common::{CallbackKind, CS_II_MAX, NSIS_MAX_INST_TYPES, SF_SECGRP, SF_SECGRPEND};
 use rsis_core::compress::CompressionMethod;
 
+use crate::error::SourceSpan;
 use crate::ir::error::IrError;
 use crate::ir::instruction::{
     CallTarget, DatablockRef, FunctionRef, InstTypeSetMode, IrInstruction, IrStmt, JumpTarget,
@@ -12,7 +13,25 @@ use crate::ir::instruction::{
 };
 use crate::ir::program::{callback_name, detect_callback_kind, InstallerIr, ProgramIr};
 use crate::ir::resource::LicenseData;
+use crate::ir::spans::IrBlockKey;
 use crate::ir::variable::{validate_user_var_name, BuiltinVar, VarRef, MAX_USER_VARS};
+
+fn push_spanned(errors: &mut Vec<IrError>, err: IrError, span: Option<&SourceSpan>) {
+    match span {
+        Some(s) => errors.push(err.with_span(s.clone())),
+        None => errors.push(err),
+    }
+}
+
+fn attach_span_from(errors: &mut [IrError], start_idx: usize, span: Option<&SourceSpan>) {
+    let Some(s) = span else {
+        return;
+    };
+    for slot in &mut errors[start_idx..] {
+        let taken = std::mem::replace(slot, IrError::EmptyOutFile);
+        *slot = taken.with_span(s.clone());
+    }
+}
 
 impl InstallerIr {
     /// Validate this IR for structural and semantic correctness, returning the first error found.
@@ -54,13 +73,21 @@ impl InstallerIr {
 
     fn validate_config(&self, errors: &mut Vec<IrError>) {
         if self.config.target_arch.is_64bit() && !self.config.unicode {
-            errors.push(IrError::InvalidTargetConfig(format!(
-                "{:?} targets require Unicode mode (`config.unicode = true`)",
-                self.config.target_arch
-            )));
+            push_spanned(
+                errors,
+                IrError::InvalidTargetConfig(format!(
+                    "{:?} targets require Unicode mode (`config.unicode = true`)",
+                    self.config.target_arch
+                )),
+                self.spans.config_target.as_ref(),
+            );
         }
         if self.config.out_file.as_os_str().is_empty() {
-            errors.push(IrError::EmptyOutFile);
+            push_spanned(
+                errors,
+                IrError::EmptyOutFile,
+                self.spans.config_out_file.as_ref(),
+            );
         }
         let max_level = match self.config.compression {
             CompressionMethod::Zstd => 22,
@@ -68,7 +95,11 @@ impl InstallerIr {
             CompressionMethod::None => 22,
         };
         if self.config.compress_level > max_level {
-            errors.push(IrError::InvalidCompressionLevel(self.config.compress_level));
+            push_spanned(
+                errors,
+                IrError::InvalidCompressionLevel(self.config.compress_level),
+                self.spans.config_compress_level.as_ref(),
+            );
         }
         let max_dict_mb = if self.config.target_arch.is_64bit() {
             256
@@ -76,13 +107,19 @@ impl InstallerIr {
             128
         };
         if self.config.dict_size_mb == 0 || self.config.dict_size_mb > max_dict_mb {
-            errors.push(IrError::InvalidDictSize(self.config.dict_size_mb));
+            push_spanned(
+                errors,
+                IrError::InvalidDictSize(self.config.dict_size_mb),
+                self.spans.config_dict_size.as_ref(),
+            );
         }
         if let Some(0) = self.config.file_buf_size_mb {
             errors.push(IrError::InvalidFileBufSize(0));
         }
         if let Some(ref dir_var) = self.config.dir_var {
+            let start = errors.len();
             self.check_writable_var(dir_var, "config.dir_var", errors);
+            attach_span_from(errors, start, self.spans.config_dir_var.as_ref());
         }
     }
 
@@ -104,7 +141,9 @@ impl InstallerIr {
 
     fn validate_resources(&self, errors: &mut Vec<IrError>) {
         if let Some(ref license) = self.resources.license_data {
+            let start = errors.len();
             self.check_license_data(license, errors);
+            attach_span_from(errors, start, self.spans.license_data.as_ref());
         }
         if let Some(ref vi) = self.resources.version_info {
             if let Err(err) = vi.to_builder() {
@@ -129,19 +168,28 @@ impl InstallerIr {
 
         let mut seen = HashSet::new();
         for decl in &self.variables.user_vars {
+            let var_span = self.spans.variable_span(&decl.name);
             if let Err(reason) = validate_user_var_name(&decl.name) {
-                errors.push(IrError::InvalidVariableDecl {
-                    name: decl.name.clone(),
-                    reason: reason.into(),
-                });
+                push_spanned(
+                    errors,
+                    IrError::InvalidVariableDecl {
+                        name: decl.name.clone(),
+                        reason: reason.into(),
+                    },
+                    var_span,
+                );
                 continue;
             }
             let lower = decl.name.to_ascii_lowercase();
             if !seen.insert(lower) {
-                errors.push(IrError::InvalidVariableDecl {
-                    name: decl.name.clone(),
-                    reason: "duplicate user variable declaration".into(),
-                });
+                push_spanned(
+                    errors,
+                    IrError::InvalidVariableDecl {
+                        name: decl.name.clone(),
+                        reason: "duplicate user variable declaration".into(),
+                    },
+                    var_span,
+                );
             }
         }
     }
@@ -296,6 +344,7 @@ impl InstallerIr {
 
         // Validate pages
         for (idx, page) in program.pages.iter().enumerate() {
+            let start = errors.len();
             let ctx = format!("{prog_name} page #{idx} ({:?})", page.kind);
             if let Some(ref f) = page.pre_func {
                 self.check_function(program, f, &format!("{ctx} pre_func"), errors);
@@ -312,26 +361,41 @@ impl InstallerIr {
             if let Some(ref license) = page.license_data {
                 self.check_license_data(license, errors);
             }
+            attach_span_from(errors, start, self.spans.page_span(is_uninstall, idx));
         }
 
         // Collect program-wide global labels (names starting with `.`)
         let mut global_labels = HashSet::new();
         for (idx, sec) in program.sections.iter().enumerate() {
             let ctx = format!("{prog_name} section #{idx} ('{}')", sec.name);
+            let block = IrBlockKey::section(idx);
+            let start = errors.len();
             collect_global_labels(&sec.body, &ctx, &mut global_labels, errors);
+            attach_span_from(errors, start, self.spans.section_span(is_uninstall, idx));
+            let _ = block;
         }
         for (fn_name, func) in &program.functions {
             let ctx = format!("{prog_name} function '{fn_name}'");
+            let start = errors.len();
             collect_global_labels(&func.body, &ctx, &mut global_labels, errors);
+            attach_span_from(
+                errors,
+                start,
+                self.spans.function_span(is_uninstall, fn_name),
+            );
         }
 
         // Validate every section body
         for (idx, sec) in program.sections.iter().enumerate() {
             let ctx = format!("{prog_name} section #{idx} ('{}')", sec.name);
+            let block = IrBlockKey::section(idx);
+            let block_span = self.spans.section_span(is_uninstall, idx);
             self.validate_body(
                 program,
                 &sec.body,
                 is_uninstall,
+                &block,
+                block_span,
                 &global_labels,
                 &ctx,
                 errors,
@@ -341,10 +405,14 @@ impl InstallerIr {
         // Validate every function body
         for (fn_name, func) in &program.functions {
             let ctx = format!("{prog_name} function '{fn_name}'");
+            let block = IrBlockKey::function(fn_name);
+            let block_span = self.spans.function_span(is_uninstall, fn_name);
             self.validate_body(
                 program,
                 &func.body,
                 is_uninstall,
+                &block,
+                block_span,
                 &global_labels,
                 &ctx,
                 errors,
@@ -352,11 +420,14 @@ impl InstallerIr {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_body(
         &self,
         program: &ProgramIr,
         body: &[IrStmt],
         is_uninstall: bool,
+        block: &IrBlockKey,
+        block_span: Option<&SourceSpan>,
         global_labels: &HashSet<String>,
         ctx: &str,
         errors: &mut Vec<IrError>,
@@ -364,18 +435,30 @@ impl InstallerIr {
         let mut local_labels = HashSet::new();
         for stmt in body {
             if let IrStmt::Label(label) = stmt {
+                let lbl_span = self
+                    .spans
+                    .label_span(is_uninstall, block, label)
+                    .or(block_span);
                 if label.is_empty() {
-                    errors.push(IrError::InvalidLabel {
-                        label: label.clone(),
-                        context: ctx.to_string(),
-                    });
+                    push_spanned(
+                        errors,
+                        IrError::InvalidLabel {
+                            label: label.clone(),
+                            context: ctx.to_string(),
+                        },
+                        lbl_span,
+                    );
                 } else if !label.starts_with('.') {
                     let lower = label.to_ascii_lowercase();
                     if !local_labels.insert(lower) {
-                        errors.push(IrError::DuplicateLabel {
-                            label: label.clone(),
-                            context: ctx.to_string(),
-                        });
+                        push_spanned(
+                            errors,
+                            IrError::DuplicateLabel {
+                                label: label.clone(),
+                                context: ctx.to_string(),
+                            },
+                            lbl_span,
+                        );
                     }
                 }
             }
@@ -390,6 +473,7 @@ impl InstallerIr {
             let IrStmt::Instruction(inst) = stmt else {
                 continue;
             };
+            let start = errors.len();
             self.validate_instruction(
                 program,
                 inst,
@@ -401,6 +485,11 @@ impl InstallerIr {
                 ctx,
                 errors,
             );
+            let inst_span = self
+                .spans
+                .instruction_span(is_uninstall, block, inst_idx)
+                .or(block_span);
+            attach_span_from(errors, start, inst_span);
             inst_idx += 1;
         }
     }

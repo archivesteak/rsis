@@ -9,7 +9,9 @@ Zero-dependency C# / .NET SDK for building Windows installers with [RSIS](../../
 - Auto-synthesizes unique `SpecFunction` entries for inline `OnClick`, `OnChange`, `OnCreate`, `OnShow`, `OnLeave`, and `RunBackground` handlers.
 - Includes `build/Rsis.Sdk.targets` for MSBuild / `dotnet publish` integration.
 
-## Quick Start
+## Quick Start (Classic Native Win32 MUI2 — Default)
+
+Out of the box, RSIS builds classic native Win32 MUI2 installers matching NSIS's visual layout:
 
 ```csharp
 using Rsis.Sdk;
@@ -21,6 +23,37 @@ var report = new RsisInstaller("MyApp")
     .InstallDir(@"$LOCALAPPDATA\MyApp")
     .AutoUninstall(true)
     .Compression(CompressionCodec.Zstd, level: 6)
+    .Pe(p => p.RequestExecutionLevel(ExecutionLevel.User))
+    .Ui(u => u
+        .Theme(UiTheme.Mui2)
+        .Welcome(w => { w.Title = "Welcome to MyApp"; w.Text = "Click Next to install."; })
+        .Finish(f => { f.Title = "Setup Complete"; f.Text = "MyApp has been installed."; }))
+    .Page(PageKind.Welcome)
+    .Page(PageKind.Directory)
+    .Page(PageKind.InstFiles)
+    .Page(PageKind.Finish)
+    .Section("Core", sec => sec
+        .ReadOnly()
+        .FileText("hello world", @"$INSTDIR\hello.txt")
+        .Run(r => r
+            .If(RsisExpr.WinVer(WinVerField.Major) >= 10, t =>
+                t.IniWrite(@"$INSTDIR\config.ini", "App", "Ready", "true"))
+            .ScriptBlock("ctx.ui.detailPrint(`Installed ${APP}`);",
+                new Dictionary<string, object?> { ["APP"] = "MyApp" })))
+    .Build(new BuildOptions
+    {
+        Out = @"dist\myapp-setup.exe",
+    });
+
+Console.WriteLine($"Built {report.OutPath} ({report.Protocol}, {report.TotalSize} bytes)");
+```
+
+## Opt-In Modern Theme & Direct2D Canvas
+
+Built-in Classic and MUI2 pages remain pure native Win32 by default. Installer authors who want a custom branded screen can opt in to Windows 11 DWM theming (`UiColorScheme.Dark`, `UiBackdrop.Mica`) and custom Direct2D `Canvas` controls:
+
+```csharp
+installer
     .Ui(u => u
         .Theme(UiTheme.Mui2)
         .ColorScheme(UiColorScheme.Dark)
@@ -30,23 +63,10 @@ var report = new RsisInstaller("MyApp")
             .Gap(8)
             .Padding(12)
             .Label("title", "Install MyApp")
-            .Canvas("hero", cv => cv.Height(48))))
-    .Page(PageKind.InstFiles)
-    .Section("Core", sec => sec
-        .ReadOnly()
-        .FileText("hello world", @"$INSTDIR\hello.txt")
-        .Run(r => r
-            .If(RsisExpr.WinVer(WinVerField.Major) >= 10, t =>
-                t.IniWrite(RsisExpr.Template(@"$INSTDIR\config.ini"), "App", "Ready", "true"))
-            .ScriptBlock("ctx.ui.detailPrint(`Installed ${APP}`);",
-                new Dictionary<string, object?> { ["APP"] = "MyApp" })))
-    .Build(new BuildOptions
-    {
-        Out = @"dist\myapp-setup.exe",
-    });
-
-Console.WriteLine($"Built {report.OutPath} ({report.TotalSize} bytes)");
+            .Canvas("hero", cv => cv.Height(48))));
 ```
+
+> **Note on `RsisExpr` `+`**: `+` performs 64-bit integer addition and throws `InvalidOperationException` on string literals/expressions to prevent silent numeric-add bugs. Use `.Concat(...)` / `RsisExpr.Concat(...)` or `RsisExpr.Template(...)` for strings.
 
 ## CLI Discovery Order
 
@@ -73,6 +93,8 @@ Or run manually:
 ```powershell
 dotnet build -t:BuildRsisInstaller -p:RsisInstallerProject=..\MyApp.Installer\MyApp.Installer.csproj
 ```
+
+MSBuild properties (`RsisBin`, `RsisStubDir`, `RsisInstallerOut`, `RsisArch`, `RsisReproducible`) are forwarded via `RSIS_BIN`, `RSIS_STUBS_DIR`, `RSIS_OUT`, `RSIS_ARCH`, and `RSIS_REPRODUCIBLE`. `RsisCli` honors those environment variables automatically whenever the corresponding `BuildOptions` property is unset.
 
 ## Running Tests
 

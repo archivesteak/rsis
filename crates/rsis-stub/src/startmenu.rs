@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DLGTEMPLATE, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC, IDOK, IMAGE_ICON, LBN_SELCHANGE,
     LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LBS_NOTIFY, LBS_SORT, MSG,
     STM_SETICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_COMMAND, WM_CTLCOLORMSGBOX,
-    WM_CTLCOLORSTATIC, WM_GETFONT, WM_NULL, WNDPROC, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_LAYOUTRTL, WS_EX_RTLREADING, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETFONT, WM_NULL, WNDPROC, WS_BORDER, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_LAYOUTRTL, WS_EX_RTLREADING, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const SS_ICON: u32 = 0x0000_0003;
@@ -262,12 +262,23 @@ unsafe extern "system" fn sm_dialog_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> isize {
+    if let Some(res) = crate::ui::handle_dark_button_customdraw(hwnd_dlg, u_msg, l_param) {
+        return res;
+    }
+
     if (WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC).contains(&u_msg) {
         if let Some(parent) = with_active_state(|s| s.hwnd_parent()) {
             if !parent.is_null() {
                 return SendMessageW(parent, u_msg, w_param, l_param);
             }
         }
+        return 0;
+    }
+
+    if u_msg == WM_DESTROY {
+        let _ = with_active_state(|state| {
+            crate::ui::free_child_dialog_ctl_colors(state, hwnd_dlg);
+        });
         return 0;
     }
 
@@ -351,7 +362,7 @@ unsafe extern "system" fn sm_parent_subclass_proc(
 
             if delta == 1 {
                 let leave_func = {
-                    let cur = state.lock_core().cur_page;
+                    let cur = state.lock_ui().cur_page;
                     (cur >= 0)
                         .then(|| {
                             state
@@ -630,7 +641,7 @@ unsafe fn create_startmenu_dialog(
         }
     }
 
-    if state.lock_core().dark_mode {
+    if state.lock_ui().dark_mode {
         apply_child_dialog_theme(state, hwnd_dlg);
     }
     hwnd_dlg
@@ -819,7 +830,7 @@ pub fn dispatch_startmenu(state: &StubState, op: StartMenuOp, args: &[Value]) ->
                 }
 
                 if let Some(d) = delta {
-                    state.lock_core().delta = d as i32;
+                    state.lock_ui().delta = d as i32;
                 }
 
                 match delta {

@@ -37,15 +37,15 @@ sealed class Stmt {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf(
             "type" to "if",
             "cond" to cond.toJsonMap(),
-            "then_body" to thenBody.map { it.toJsonMap() },
-            "else_body" to elseBody.map { it.toJsonMap() }
+            "thenBody" to thenBody.map { it.toJsonMap() },
+            "elseBody" to elseBody.map { it.toJsonMap() }
         )
     }
 
     data class ForEach(val itemVar: String, val iterable: RsisExpr, val body: List<Stmt>) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf(
             "type" to "forEach",
-            "item_var" to itemVar,
+            "itemVar" to itemVar,
             "iterable" to iterable.toJsonMap(),
             "body" to body.map { it.toJsonMap() }
         )
@@ -66,9 +66,9 @@ sealed class Stmt {
     ) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "try")
-            put("try_body", tryBody.map { it.toJsonMap() })
-            catchVar?.let { put("catch_var", it) }
-            put("catch_body", catchBody.map { it.toJsonMap() })
+            put("tryBody", tryBody.map { it.toJsonMap() })
+            catchVar?.let { put("catchVar", it) }
+            put("catchBody", catchBody.map { it.toJsonMap() })
         }
     }
 
@@ -112,7 +112,7 @@ sealed class Stmt {
             "dest" to dest.toJsonMap(),
             "overwrite" to overwrite.wireValue,
             "reserve" to reserve,
-            "no_compress" to noCompress
+            "noCompress" to noCompress
         )
     }
 
@@ -120,7 +120,7 @@ sealed class Stmt {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf(
             "type" to "deleteFile",
             "path" to path.toJsonMap(),
-            "reboot_ok" to rebootOk
+            "rebootOk" to rebootOk
         )
     }
 
@@ -129,7 +129,7 @@ sealed class Stmt {
             "type" to "rmDir",
             "path" to path.toJsonMap(),
             "recursive" to recursive,
-            "reboot_ok" to rebootOk
+            "rebootOk" to rebootOk
         )
     }
 
@@ -138,7 +138,7 @@ sealed class Stmt {
             "type" to "rename",
             "source" to source.toJsonMap(),
             "dest" to dest.toJsonMap(),
-            "reboot_ok" to rebootOk
+            "rebootOk" to rebootOk
         )
     }
 
@@ -153,7 +153,7 @@ sealed class Stmt {
             "source" to source.toJsonMap(),
             "dest" to dest.toJsonMap(),
             "silent" to silent,
-            "files_only" to filesOnly
+            "filesOnly" to filesOnly
         )
     }
 
@@ -204,7 +204,7 @@ sealed class Stmt {
             "type" to "regDeleteKey",
             "root" to root.wireValue,
             "subkey" to subkey.toJsonMap(),
-            "only_if_empty" to onlyIfEmpty
+            "onlyIfEmpty" to onlyIfEmpty
         )
     }
 
@@ -285,7 +285,7 @@ sealed class Stmt {
             put("type", "exec")
             put("command", command.toJsonMap())
             put("wait", wait)
-            exitCodeVar?.let { put("exit_code_var", it) }
+            exitCodeVar?.let { put("exitCodeVar", it) }
         }
     }
 
@@ -301,7 +301,7 @@ sealed class Stmt {
             put("verb", verb.toJsonMap())
             put("file", file.toJsonMap())
             params?.let { put("params", it.toJsonMap()) }
-            put("show_cmd", showCmd.wireValue)
+            put("showCmd", showCmd.wireValue)
             put("wait", wait)
         }
     }
@@ -336,8 +336,8 @@ sealed class Stmt {
             put("type", "messageBox")
             put("flags", flags)
             put("text", text.toJsonMap())
-            silentDefault?.let { put("silent_default", it) }
-            resultVar?.let { put("result_var", it) }
+            silentDefault?.let { put("silentDefault", it) }
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
@@ -375,7 +375,7 @@ sealed class Stmt {
             put("target", target.toJsonMap())
             put("action", action)
             put("args", args.map { it.toJsonMap() })
-            resultVar?.let { put("result_var", it) }
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
@@ -405,10 +405,10 @@ sealed class Stmt {
     ) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf(
             "type" to "uiSetTheme",
-            "color_scheme" to colorScheme.toJsonMap(),
+            "colorScheme" to colorScheme.toJsonMap(),
             "backdrop" to backdrop.toJsonMap(),
             "corner" to corner.toJsonMap(),
-            "accent_color" to accentColor.toJsonMap()
+            "accentColor" to accentColor.toJsonMap()
         )
     }
 
@@ -423,17 +423,17 @@ sealed class Stmt {
             put("type", "uiSendMessage")
             put("target", target.toJsonMap())
             put("msg", msg.toJsonMap())
-            put("w_param", wParam.toJsonMap())
-            put("l_param", lParam.toJsonMap())
-            resultVar?.let { put("result_var", it) }
+            put("wParam", wParam.toJsonMap())
+            put("lParam", lParam.toJsonMap())
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
     data class UiRunAsync(val taskFunc: String, val onDoneFunc: String? = null) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "uiRunAsync")
-            put("task_func", taskFunc)
-            onDoneFunc?.let { put("on_done_func", it) }
+            put("taskFunc", taskFunc)
+            onDoneFunc?.let { put("onDoneFunc", it) }
         }
     }
 
@@ -458,9 +458,9 @@ sealed class Stmt {
     ) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "nsDialog")
-            put("dialog_op", dialogOp.wireValue)
+            put("dialogOp", dialogOp.wireValue)
             put("args", args.map { it.toJsonMap() })
-            resultVar?.let { put("result_var", it) }
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
@@ -471,9 +471,9 @@ sealed class Stmt {
     ) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "startMenu")
-            put("menu_op", menuOp.wireValue)
+            put("menuOp", menuOp.wireValue)
             put("args", args.map { it.toJsonMap() })
-            resultVar?.let { put("result_var", it) }
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
@@ -481,15 +481,15 @@ sealed class Stmt {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "langDialog")
             put("args", args.map { it.toJsonMap() })
-            resultVar?.let { put("result_var", it) }
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
     data class UserInfo(val infoOp: UserInfoOp, val resultVar: String? = null) : Stmt() {
         override fun toJsonMap(): Map<String, Any?> = linkedMapOf<String, Any?>().apply {
             put("type", "userInfo")
-            put("info_op", infoOp.wireValue)
-            resultVar?.let { put("result_var", it) }
+            put("infoOp", infoOp.wireValue)
+            resultVar?.let { put("resultVar", it) }
         }
     }
 
@@ -530,7 +530,8 @@ sealed class Stmt {
 class FunctionRegistry {
     private val installFuncs = mutableListOf<SpecFunction>()
     private val uninstallFuncs = mutableListOf<SpecFunction>()
-    private val reservedNames = mutableSetOf<String>()
+    private val installReservedNames = mutableSetOf<String>()
+    private val uninstallReservedNames = mutableSetOf<String>()
     private var synthCounter = 0
 
     private fun foldAscii(name: String): String = buildString(name.length) {
@@ -539,27 +540,32 @@ class FunctionRegistry {
         }
     }
 
+    private fun reservedSet(isUninstall: Boolean): MutableSet<String> =
+        if (isUninstall) uninstallReservedNames else installReservedNames
+
     fun registerUserFunction(fn: SpecFunction, isUninstall: Boolean) {
         val key = foldAscii(fn.name)
-        if (!reservedNames.add(key)) {
+        if (!reservedSet(isUninstall).add(key)) {
+            val scope = if (isUninstall) "uninstall" else "install"
             throw IllegalArgumentException(
-                "Duplicate RSIS function name '${fn.name}' (function names are ASCII case-insensitive)."
+                "Duplicate RSIS $scope function name '${fn.name}' (function names are ASCII case-insensitive)."
             )
         }
         targetList(isUninstall).add(fn)
     }
 
-    fun reserveName(name: String) {
-        reservedNames.add(foldAscii(name))
+    fun reserveName(name: String, isUninstall: Boolean = false) {
+        reservedSet(isUninstall).add(foldAscii(name))
     }
 
     fun synthesize(prefix: String, params: List<String> = emptyList(), body: ScriptBody, isUninstall: Boolean): String {
+        val reserved = reservedSet(isUninstall)
         var name: String
         do {
             synthCounter++
             name = "__rsis_${prefix}_$synthCounter"
-        } while (foldAscii(name) in reservedNames)
-        reservedNames.add(foldAscii(name))
+        } while (foldAscii(name) in reserved)
+        reserved.add(foldAscii(name))
         targetList(isUninstall).add(SpecFunction(name = name, params = params, body = body))
         return name
     }
@@ -747,6 +753,7 @@ class CanvasBuilder(
 /**
  * Target-parameterized canvas API exposed as `ui.canvas` inside `ScriptBuilder`.
  */
+@RsisDsl
 class UiCanvasApi(private val emit: (Stmt) -> Unit) {
     fun clear(target: Any, color: Any, alpha: Number = 1.0) {
         CanvasBuilder(toExpr(target), emit).clear(color, alpha)
@@ -857,6 +864,7 @@ class UiCanvasApi(private val emit: (Stmt) -> Unit) {
     }
 }
 
+@RsisDsl
 class UiScriptApi(
     private val emit: (Stmt) -> Unit,
     private val registry: FunctionRegistry,
@@ -1070,9 +1078,18 @@ class UiScriptApi(
     }
 }
 
+@RsisDsl
 class FsScriptApi(private val emit: (Stmt) -> Unit) : FsExprApi() {
-    fun setOutDir(path: Any) = emit(Stmt.SetOutDir(toPathExpr(path)))
-    fun createDir(path: Any) = emit(Stmt.CreateDir(toPathExpr(path)))
+    fun setOutDir(path: String) = emit(Stmt.SetOutDir(pathExpr(path)))
+    fun setOutDir(path: java.nio.file.Path) = emit(Stmt.SetOutDir(pathExpr(path.toString())))
+    fun setOutDir(path: java.io.File) = emit(Stmt.SetOutDir(pathExpr(path.path)))
+    fun setOutDir(path: RsisExpr) = emit(Stmt.SetOutDir(path))
+
+    fun createDir(path: String) = emit(Stmt.CreateDir(pathExpr(path)))
+    fun createDir(path: java.nio.file.Path) = emit(Stmt.CreateDir(pathExpr(path.toString())))
+    fun createDir(path: java.io.File) = emit(Stmt.CreateDir(pathExpr(path.path)))
+    fun createDir(path: RsisExpr) = emit(Stmt.CreateDir(path))
+
     fun extractFile(
         source: String,
         dest: Any,
@@ -1081,9 +1098,19 @@ class FsScriptApi(private val emit: (Stmt) -> Unit) : FsExprApi() {
         noCompress: Boolean = false
     ) = emit(Stmt.ExtractFile(source, toPathExpr(dest), overwrite, reserve, noCompress))
 
-    fun deleteFile(path: Any, rebootOk: Boolean = false) = emit(Stmt.DeleteFile(toPathExpr(path), rebootOk))
-    fun rmDir(path: Any, recursive: Boolean = false, rebootOk: Boolean = false) =
-        emit(Stmt.RmDir(toPathExpr(path), recursive, rebootOk))
+    fun deleteFile(path: String, rebootOk: Boolean = false) = emit(Stmt.DeleteFile(pathExpr(path), rebootOk))
+    fun deleteFile(path: java.nio.file.Path, rebootOk: Boolean = false) = emit(Stmt.DeleteFile(pathExpr(path.toString()), rebootOk))
+    fun deleteFile(path: java.io.File, rebootOk: Boolean = false) = emit(Stmt.DeleteFile(pathExpr(path.path), rebootOk))
+    fun deleteFile(path: RsisExpr, rebootOk: Boolean = false) = emit(Stmt.DeleteFile(path, rebootOk))
+
+    fun rmDir(path: String, recursive: Boolean = false, rebootOk: Boolean = false) =
+        emit(Stmt.RmDir(pathExpr(path), recursive, rebootOk))
+    fun rmDir(path: java.nio.file.Path, recursive: Boolean = false, rebootOk: Boolean = false) =
+        emit(Stmt.RmDir(pathExpr(path.toString()), recursive, rebootOk))
+    fun rmDir(path: java.io.File, recursive: Boolean = false, rebootOk: Boolean = false) =
+        emit(Stmt.RmDir(pathExpr(path.path), recursive, rebootOk))
+    fun rmDir(path: RsisExpr, recursive: Boolean = false, rebootOk: Boolean = false) =
+        emit(Stmt.RmDir(path, recursive, rebootOk))
 
     fun rename(source: Any, dest: Any, rebootOk: Boolean = false) =
         emit(Stmt.Rename(toPathExpr(source), toPathExpr(dest), rebootOk))
@@ -1091,13 +1118,20 @@ class FsScriptApi(private val emit: (Stmt) -> Unit) : FsExprApi() {
     fun copyFiles(source: Any, dest: Any, silent: Boolean = false, filesOnly: Boolean = false) =
         emit(Stmt.CopyFiles(toPathExpr(source), toPathExpr(dest), silent, filesOnly))
 
-    fun setFileAttributes(path: Any, attributes: Long) =
-        emit(Stmt.SetFileAttributes(toPathExpr(path), attributes))
+    fun setFileAttributes(path: String, attributes: Long) =
+        emit(Stmt.SetFileAttributes(pathExpr(path), attributes))
+    fun setFileAttributes(path: java.nio.file.Path, attributes: Long) =
+        emit(Stmt.SetFileAttributes(pathExpr(path.toString()), attributes))
+    fun setFileAttributes(path: java.io.File, attributes: Long) =
+        emit(Stmt.SetFileAttributes(pathExpr(path.path), attributes))
+    fun setFileAttributes(path: RsisExpr, attributes: Long) =
+        emit(Stmt.SetFileAttributes(path, attributes))
 
     fun writeTextFile(path: Any, content: Any) =
         emit(Stmt.WriteTextFile(toPathExpr(path), toExpr(content)))
 }
 
+@RsisDsl
 class RegScriptApi(private val emit: (Stmt) -> Unit) : RegExprApi() {
     fun write(root: RegRoot, subkey: Any, name: Any, kind: RegValueKind, value: Any) =
         emit(Stmt.RegWrite(root, toExpr(subkey), toExpr(name), kind, toExpr(value)))
@@ -1127,6 +1161,7 @@ class RegScriptApi(private val emit: (Stmt) -> Unit) : RegExprApi() {
         emit(Stmt.RegDeleteKey(root, toExpr(subkey), onlyIfEmpty))
 }
 
+@RsisDsl
 class IniScriptApi(private val emit: (Stmt) -> Unit) : IniExprApi() {
     fun write(file: Any, section: Any, key: Any, value: Any) =
         emit(Stmt.IniWrite(toPathExpr(file), toExpr(section), toExpr(key), toExpr(value)))
@@ -1137,10 +1172,13 @@ class IniScriptApi(private val emit: (Stmt) -> Unit) : IniExprApi() {
     fun deleteSection(file: Any, section: Any) =
         emit(Stmt.IniDeleteSection(toPathExpr(file), toExpr(section)))
 
-    fun flush(file: Any) =
-        emit(Stmt.IniFlush(toPathExpr(file)))
+    fun flush(file: String) = emit(Stmt.IniFlush(pathExpr(file)))
+    fun flush(file: java.nio.file.Path) = emit(Stmt.IniFlush(pathExpr(file.toString())))
+    fun flush(file: java.io.File) = emit(Stmt.IniFlush(pathExpr(file.path)))
+    fun flush(file: RsisExpr) = emit(Stmt.IniFlush(file))
 }
 
+@RsisDsl
 class EnvScriptApi(private val emit: (Stmt) -> Unit) : EnvExprApi() {
     fun set(scope: EnvScope, name: Any, value: Any) =
         emit(Stmt.EnvSet(scope, toExpr(name), toExpr(value)))
@@ -1155,10 +1193,13 @@ class EnvScriptApi(private val emit: (Stmt) -> Unit) : EnvExprApi() {
         emit(Stmt.EnvPathRemove(scope, toPathExpr(dir)))
 }
 
+@RsisDsl
 class ProcessScriptApi(private val emit: (Stmt) -> Unit) : ProcessExprApi() {
-    fun kill(name: Any) = emit(Stmt.ProcessKill(toExpr(name)))
+    fun kill(name: String) = emit(Stmt.ProcessKill(str(name)))
+    fun kill(name: RsisExpr) = emit(Stmt.ProcessKill(name))
 }
 
+@RsisDsl
 class OsScriptApi(private val emit: (Stmt) -> Unit) : OsExprApi() {
     fun exec(command: Any, wait: Boolean = true, exitCodeVar: String? = null) =
         emit(Stmt.Exec(toExpr(command), wait, exitCodeVar))
@@ -1171,12 +1212,17 @@ class OsScriptApi(private val emit: (Stmt) -> Unit) : OsExprApi() {
         wait: Boolean = false
     ) = emit(Stmt.ShellExec(toExpr(verb), toPathExpr(file), params?.let(::toExpr), showCmd, wait))
 
-    fun regDll(path: Any, unregister: Boolean = false) =
-        emit(Stmt.RegDll(toPathExpr(path), unregister))
+    fun regDll(path: String, unregister: Boolean = false) = emit(Stmt.RegDll(pathExpr(path), unregister))
+    fun regDll(path: java.nio.file.Path, unregister: Boolean = false) = emit(Stmt.RegDll(pathExpr(path.toString()), unregister))
+    fun regDll(path: java.io.File, unregister: Boolean = false) = emit(Stmt.RegDll(pathExpr(path.path), unregister))
+    fun regDll(path: RsisExpr, unregister: Boolean = false) = emit(Stmt.RegDll(path, unregister))
 
-    fun sleep(ms: Any) = emit(Stmt.Sleep(toExpr(ms)))
+    fun sleep(ms: Int) = emit(Stmt.Sleep(int(ms)))
+    fun sleep(ms: Long) = emit(Stmt.Sleep(int(ms)))
+    fun sleep(ms: RsisExpr) = emit(Stmt.Sleep(ms))
 }
 
+@RsisDsl
 class NsDialogsScriptApi(
     private val emit: (Stmt) -> Unit,
     private val registry: FunctionRegistry,
@@ -1221,6 +1267,7 @@ class NsDialogsScriptApi(
         call(NsDialogOp.SELECT_FOLDER_DIALOG, *args, resultVar = resultVar)
 }
 
+@RsisDsl
 class StartMenuScriptApi(private val emit: (Stmt) -> Unit) {
     fun init(vararg args: Any?, resultVar: String? = null) =
         emit(Stmt.StartMenu(StartMenuOp.INIT, args.map(::toExpr), resultVar))
@@ -1229,11 +1276,13 @@ class StartMenuScriptApi(private val emit: (Stmt) -> Unit) {
         emit(Stmt.StartMenu(StartMenuOp.SHOW, args.map(::toExpr), resultVar))
 }
 
+@RsisDsl
 class LangDllScriptApi(private val emit: (Stmt) -> Unit) {
     fun dialog(vararg args: Any?, resultVar: String? = null) =
         emit(Stmt.LangDialog(args.map(::toExpr), resultVar))
 }
 
+@RsisDsl
 class UserInfoScriptApi(private val emit: (Stmt) -> Unit) {
     fun getAccountType(resultVar: String? = null) =
         emit(Stmt.UserInfo(UserInfoOp.GET_ACCOUNT_TYPE, resultVar))
@@ -1285,6 +1334,11 @@ class ScriptBuilder(
 
     fun expr(value: RsisExpr) {
         stmts.add(Stmt.ExprStmt(value))
+    }
+
+    /** Calls a declared VM function as a statement. */
+    fun call(func: String, vararg args: Any?) {
+        stmts.add(Stmt.ExprStmt(RsisExpr.Call(func, args.map(::toExpr))))
     }
 
     fun ifExpr(
@@ -1357,8 +1411,20 @@ class ScriptBuilder(
         stmts.add(Stmt.Reboot)
     }
 
-    fun writeUninstaller(path: Any) {
-        stmts.add(Stmt.WriteUninstaller(toPathExpr(path)))
+    fun writeUninstaller(path: String) {
+        stmts.add(Stmt.WriteUninstaller(pathExpr(path)))
+    }
+
+    fun writeUninstaller(path: java.nio.file.Path) {
+        stmts.add(Stmt.WriteUninstaller(pathExpr(path.toString())))
+    }
+
+    fun writeUninstaller(path: java.io.File) {
+        stmts.add(Stmt.WriteUninstaller(pathExpr(path.path)))
+    }
+
+    fun writeUninstaller(path: RsisExpr) {
+        stmts.add(Stmt.WriteUninstaller(path))
     }
 
     fun assert(cond: RsisExpr, message: Any) {

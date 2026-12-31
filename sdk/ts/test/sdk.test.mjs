@@ -217,7 +217,7 @@ test("expr constructors and fluent operators emit canonical rsis-sdk/v1 AST", ()
   assert.deepEqual(expr.fullPath("f", true).toJson(), {
     type: "getFullPath",
     path: { type: "str", value: "f" },
-    short_name: true,
+    shortName: true,
   });
   assert.deepEqual(expr.readTextFile("f").toJson(), { type: "readTextFile", path: { type: "str", value: "f" } });
   assert.deepEqual(expr.readDir("d").toJson(), { type: "readDir", path: { type: "str", value: "d" } });
@@ -228,9 +228,9 @@ test("expr constructors and fluent operators emit canonical rsis-sdk/v1 AST", ()
     root: "HKCU",
     subkey: { type: "str", value: "Software\\X" },
     name: { type: "str", value: "V" },
-    as_dword: false,
+    asDword: false,
   });
-  assert.deepEqual(expr.regReadDword("HKCU", "Software\\X", "N").toJson().as_dword, true);
+  assert.deepEqual(expr.regReadDword("HKCU", "Software\\X", "N").toJson().asDword, true);
   assert.deepEqual(expr.iniRead("a.ini", "S", "K").toJson().type, "iniRead");
   assert.deepEqual(expr.processRunning("app.exe").toJson().type, "processRunning");
   assert.deepEqual(expr.uiGetControl("id").toJson().type, "uiGetControl");
@@ -240,16 +240,16 @@ test("expr constructors and fluent operators emit canonical rsis-sdk/v1 AST", ()
     type: "uiSendMessage",
     target: { type: "str", value: "h" },
     msg: { type: "int", value: 16 },
-    w_param: { type: "int", value: 1 },
-    l_param: { type: "int", value: 2 },
+    wParam: { type: "int", value: 1 },
+    lParam: { type: "int", value: 2 },
   });
   assert.deepEqual(expr.verifySignature("app.exe", { matchSelf: true, requireTimestamp: true }).toJson(), {
     type: "verifySignature",
     path: { type: "str", value: "app.exe" },
-    match_self: true,
-    spki_sha256: [],
+    matchSelf: true,
+    spkiSha256: [],
     thumbprints: [],
-    require_timestamp: true,
+    requireTimestamp: true,
   });
   assert.equal(expr.signerSpki("app.exe").toJson().type, "getSignerPublicKeyHash");
   assert.equal(expr.signerThumbprint("app.exe").toJson().type, "getSignerThumbprint");
@@ -328,7 +328,7 @@ test("ScriptBuilder emits all 10 canvas ops (with float-as-string rule), theme s
     s.reg.writeStr("HKCU", "Software\\Test", "Key", "Val");
     s.reg.writeDword("HKCU", "Software\\Test", "Num", 7);
     s.ini.write(expr.template("$INSTDIR\\cfg.ini"), "App", "Mode", "ast");
-    s.env.set("user", "MY_VAR", "1");
+    s.env.set("MY_VAR", "1", "user");
     s.process.kill("noop.exe");
     s.nsDialogs.create(true, "dlg");
     s.startMenu.init(["App"], "sm");
@@ -367,9 +367,9 @@ test("ScriptBuilder emits all 10 canvas ops (with float-as-string rule), theme s
 
   // Theme sentinels
   const themes = stmts.filter((st) => st.type === "uiSetTheme");
-  assert.deepEqual(themes[0].accent_color, { type: "int", value: -2 });
-  assert.deepEqual(themes[1].accent_color, { type: "int", value: -1 });
-  assert.deepEqual(themes[2].accent_color, { type: "int", value: 0x3b82f6 });
+  assert.deepEqual(themes[0].accentColor, { type: "int", value: -2 });
+  assert.deepEqual(themes[1].accentColor, { type: "int", value: -1 });
+  assert.deepEqual(themes[2].accentColor, { type: "int", value: 0x3b82f6 });
 
   // Control states 0..=15
   const ctrlStates = stmts.filter((st) => st.type === "uiControlState");
@@ -378,7 +378,7 @@ test("ScriptBuilder emits all 10 canvas ops (with float-as-string rule), theme s
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   );
   assert.equal(ctrlStates[4].args[1].value, -1); // "transparent" -> -1
-  assert.equal(ctrlStates[2].result_var, "st");
+  assert.equal(ctrlStates[2].resultVar, "st");
 
   // RawScript helper
   const sb = new ScriptBuilder();
@@ -430,10 +430,10 @@ test("toPathExpr and expr.path auto-template $-strings while preserving explicit
     s.ini.deleteKey("$INSTDIR\\cfg.ini", "App", "K");
     s.ini.deleteSection("$INSTDIR\\cfg.ini", "App");
     s.ini.flush("$INSTDIR\\cfg.ini");
-    s.env.addPath("user", "$INSTDIR\\bin");
-    s.env.pathAdd("user", "$INSTDIR\\bin2");
-    s.env.removePath("user", "$INSTDIR\\bin");
-    s.env.pathRemove("user", "$INSTDIR\\bin2");
+    s.env.addPath("$INSTDIR\\bin", "user");
+    s.env.pathAdd("$INSTDIR\\bin2", { scope: "user", prepend: true });
+    s.env.removePath("$INSTDIR\\bin", "user");
+    s.env.pathRemove("$INSTDIR\\bin2", { scope: "user" });
     s.process.regDll("$INSTDIR\\ext.dll");
     s.process.unregDll("$INSTDIR\\ext.dll");
     s.writeUninstaller("$INSTDIR\\uninstall.exe");
@@ -701,11 +701,55 @@ test("regression: toExpr rejects unknown type passthrough, bigint overflow, NaN;
   assert.deepEqual(plainObj.entries.type, { type: "str", value: "release" });
   assert.deepEqual(plainObj.entries.name, { type: "str", value: "app" });
 
-  // Unsafe bigint & non-finite int must throw RangeError
+  // Unsafe bigint, fractional float, & non-finite int must throw RangeError
   assert.throws(() => toExpr(9007199254740993n), RangeError);
   assert.throws(() => expr.int(9007199254740993n), RangeError);
+  assert.throws(() => expr.int(1.9), RangeError);
   assert.throws(() => expr.int(Number.NaN), RangeError);
   assert.throws(() => expr.int(Number.POSITIVE_INFINITY), RangeError);
+
+  // SYN-SDKTS-01: Unified InstallContext-aligned arg order for reg.write & env.* + runtime guard
+  const unifiedStmts = script((s) => {
+    s.reg.write("HKCU", "Software\\App", "Ver", "1.0", "sz");
+    s.reg.write("HKCU", "Software\\App", "Count", 7, "dword");
+    s.env.set("APP_HOME", "$INSTDIR", "user");
+    s.env.set("APP_DEFAULT", "1");
+    s.env.delete("OLD_VAR", { scope: "machine" });
+    s.env.pathAdd("$INSTDIR\\bin", { scope: "user", prepend: true });
+    s.env.pathRemove("$INSTDIR\\bin", "user");
+  });
+  assert.deepEqual(unifiedStmts[0], {
+    type: "regWrite",
+    root: "HKCU",
+    subkey: { type: "str", value: "Software\\App" },
+    name: { type: "str", value: "Ver" },
+    kind: "sz",
+    value: { type: "str", value: "1.0" },
+  });
+  assert.equal(unifiedStmts[1].kind, "dword");
+  assert.equal(unifiedStmts[1].value.value, 7);
+  assert.equal(unifiedStmts[2].scope, "user");
+  assert.equal(unifiedStmts[2].name.value, "APP_HOME");
+  assert.equal(unifiedStmts[3].scope, "user");
+  assert.equal(unifiedStmts[4].scope, "machine");
+  assert.equal(unifiedStmts[5].prepend, true);
+  assert.throws(() => new ScriptBuilder().env.set("user", "MY_VAR", "1"), RangeError);
+  assert.throws(() => new ScriptBuilder().reg.write("HKCU", "Sub", "N", "sz", "1.0"), RangeError);
+
+  // SYN-SDKTS-02: new Installer root setters, uninstallSteps, inlineBase64, strictEq
+  const extraInst = new Installer("ExtraSetters")
+    .customInstallTypeText("Custom Setup")
+    .noCustomInstallType(true)
+    .componentsOnlyOnCustom(true)
+    .inlineBase64("UlNJUw==", "$INSTDIR\\stamp.bin")
+    .uninstallSteps((b) => b.fs.deleteFile("$INSTDIR\\stamp.bin"))
+    .toSpec();
+  assert.equal(extraInst.customInstallTypeText, "Custom Setup");
+  assert.equal(extraInst.noCustomInstallType, true);
+  assert.equal(extraInst.componentsOnlyOnCustom, true);
+  assert.equal(extraInst.files[0].inlineBase64, "UlNJUw==");
+  assert.equal(extraInst.uninstall.steps[0].type, "deleteFile");
+  assert.equal(expr.var_("X").strictEq(1).toJson().op, "strictEq");
 
   // Mixing steps and $script must throw
   assert.throws(() => {
@@ -735,4 +779,84 @@ test("regression: toExpr rejects unknown type passthrough, bigint overflow, NaN;
   assert.equal(blk.$script, "ctx.ui.detailPrint('hi');");
   assert.deepEqual(blk.bindings, { X: 1 });
   assert.equal(sb.toStmts().length, 0);
+});
+
+test("review4 TS-001..004: dumpIr({out}), Buffer/Uint8Array inlineBytes, exit-code 2, map/AST brand, path auto-template", async () => {
+  // TS-002: Buffer and Uint8Array in inlineBytes serialize as integer arrays, not objects
+  const norm = normalizeSpec({
+    name: "BinApp",
+    files: [
+      { dest: "$INSTDIR\\a.bin", inlineBytes: Buffer.from([1, 2, 3]) },
+      { dest: "$INSTDIR\\b.bin", inlineBytes: new Uint8Array([4, 5]) },
+    ],
+  });
+  assert.deepEqual(norm.files[0].inlineBytes, [1, 2, 3]);
+  assert.deepEqual(norm.files[1].inlineBytes, [4, 5]);
+
+  // TS-003: user map literal with type:"map" or type:"str" encodes as map AST, not raw passthrough
+  const mapLit = toExpr({ type: "map", k: "v" });
+  assert.equal(mapLit.type, "map");
+  assert.deepEqual(mapLit.entries.k, { type: "str", value: "v" });
+
+  // TS-003: snake_case on_create / on_show / on_leave on pages are normalized
+  const pageNorm = normalizeSpec({
+    name: "SnakePage",
+    ui: {
+      pages: [
+        {
+          kind: "custom",
+          on_create(ctx) { ctx.detailPrint("c"); },
+          on_show(ctx) { ctx.detailPrint("s"); },
+          on_leave(ctx) { ctx.detailPrint("l"); },
+        },
+        { kind: "instFiles" },
+      ],
+    },
+  });
+  assert.ok(pageNorm.ui.pages[0].onCreate?.$script);
+  assert.ok(pageNorm.ui.pages[0].onShow?.$script);
+  assert.ok(pageNorm.ui.pages[0].onLeave?.$script);
+
+  // TS-003: verifySignature, signerSpki, signerThumbprint, installerIdentity, shellExec auto-template $
+  assert.equal(expr.verifySignature("$INSTDIR\\app.exe").toJSON().path.type, "template");
+  assert.equal(expr.signerSpki("$INSTDIR\\app.exe").toJSON().path.type, "template");
+  assert.equal(expr.signerThumbprint("$INSTDIR\\app.exe").toJSON().path.type, "template");
+  assert.equal(expr.installerIdentity("$INSTDIR\\app.exe").toJSON().path.type, "template");
+  const shStmts = new ScriptBuilder().shellExec("open", "$INSTDIR\\app.exe").toStmts();
+  assert.equal(shStmts[0].file.type, "template");
+
+  // TS-004: new Installer fluent helpers
+  const fluent = new Installer("FluentNew")
+    .inlineBytes(new Uint8Array([9, 8]), "$INSTDIR\\x.bin")
+    .installType("Full")
+    .licenseLangString("LIC", 1033, "MIT")
+    .uninstallFn("u_clean", (b) => b.detailPrint("clean"))
+    .toSpec();
+  assert.deepEqual(fluent.files[0].inlineBytes, [9, 8]);
+  assert.deepEqual(fluent.installTypes, ["Full"]);
+  assert.equal(fluent.licenseLangStrings.LIC["1033"], "MIT");
+  assert.equal(fluent.uninstallFunctions[0].name, "u_clean");
+
+  // TS-001: dumpIr & dumpIrSync with options.out succeed cleanly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rsis-ts-dumpir-"));
+  try {
+    const outJson = path.join(tmpDir, "ir.json");
+    const outDisasm = path.join(tmpDir, "ir.txt");
+    const inst = new Installer("DumpOutApp").inlineText("hi", "$INSTDIR\\a.txt");
+    const ir = await dumpIr(inst, { rsisPath: RSIS_BIN, out: outJson });
+    assert.equal(ir.protocol, SDK_PROTOCOL);
+    assert.ok(fs.existsSync(outJson));
+    const disasm = dumpIrSync(inst, { rsisPath: RSIS_BIN, disasm: true, out: outDisasm });
+    assert.equal(typeof disasm, "string");
+    assert.ok(disasm.length > 0);
+    assert.ok(fs.existsSync(outDisasm));
+
+    // TS-003 + CLI-009: validateInstaller throws RsisSdkError on exit code 2 (protocol/CLI error)
+    await assert.rejects(
+      () => validateInstaller(inst, { rsisPath: RSIS_BIN, baseDir: "--bogus-flag-exit2" }),
+      (err) => err instanceof RsisSdkError && err.exitCode === 2,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

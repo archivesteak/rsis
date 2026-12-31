@@ -587,7 +587,7 @@ data class CustomControlSpec(
     val fit: ImageFit = ImageFit.CONTAIN,
     val value: Int = 0,
     val min: Int = 0,
-    val max: Int = 100,
+    val max: Int = 0,
     val marquee: Boolean = false,
     val disabled: Boolean = false,
     val hidden: Boolean = false,
@@ -783,6 +783,7 @@ data class FileEntrySpec(
     val source: String? = null,
     val inlineBytes: ByteArray? = null,
     val inlineText: String? = null,
+    val inlineBase64: String? = null,
     val dest: String,
     val overwrite: OverwriteMode = OverwriteMode.ON,
     val reserve: Boolean = false,
@@ -794,12 +795,42 @@ data class FileEntrySpec(
         source?.let { put("source", it) }
         inlineBytes?.let { put("inlineBytes", it) }
         inlineText?.let { put("inlineText", it) }
+        inlineBase64?.let { put("inlineBase64", it) }
         put("dest", dest)
         put("overwrite", overwrite.wireValue)
         if (reserve) put("reserve", true)
         if (noCompress) put("noCompress", true)
         compressLevel?.let { put("compressLevel", it) }
         attributes?.let { put("attributes", it) }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is FileEntrySpec) return false
+        return source == other.source &&
+            inlineBytes.contentEquals(other.inlineBytes) &&
+            inlineText == other.inlineText &&
+            inlineBase64 == other.inlineBase64 &&
+            dest == other.dest &&
+            overwrite == other.overwrite &&
+            reserve == other.reserve &&
+            noCompress == other.noCompress &&
+            compressLevel == other.compressLevel &&
+            attributes == other.attributes
+    }
+
+    override fun hashCode(): Int {
+        var result = source?.hashCode() ?: 0
+        result = 31 * result + (inlineBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (inlineText?.hashCode() ?: 0)
+        result = 31 * result + (inlineBase64?.hashCode() ?: 0)
+        result = 31 * result + dest.hashCode()
+        result = 31 * result + overwrite.hashCode()
+        result = 31 * result + reserve.hashCode()
+        result = 31 * result + noCompress.hashCode()
+        result = 31 * result + (compressLevel ?: 0)
+        result = 31 * result + (attributes?.hashCode() ?: 0)
+        return result
     }
 }
 

@@ -7,24 +7,18 @@
 //! - Private file creation (`0o600` on Unix, protected current-user-only DACL on Windows)
 //! - Atomic temp-file write + rename (with exclusive `create_new` and optional no-overwrite)
 
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
-use serde_json::Value as JsonValue;
+use serde::de::DeserializeOwned;
 
 use crate::{generate_random_seed, UpdaterError};
 
 /// Overwrite `bytes` with zeros using `black_box` to inhibit dead-store elimination.
 #[inline]
 pub fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        *b = 0;
-    }
-    std::hint::black_box(bytes);
+    rsis_core::common::zeroize_bytes(bytes);
 }
 
 /// Overwrite the backing buffer of a `String` with zeros and clear it.
@@ -48,96 +42,9 @@ pub fn is_strict_sha256_hex(raw: &str) -> Option<String> {
     Some(raw.to_ascii_lowercase())
 }
 
-/// Strict `serde_json::Value` wrapper that rejects duplicate object keys anywhere in the JSON.
-struct StrictJsonValue(JsonValue);
-
-impl<'de> Deserialize<'de> for StrictJsonValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictVisitor;
-
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = JsonValue;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any valid JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(JsonValue::Bool(v))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(JsonValue::Number(v.into()))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(JsonValue::Number(v.into()))
-            }
-
-            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                serde_json::Number::from_f64(v)
-                    .map(JsonValue::Number)
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(JsonValue::String(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(JsonValue::String(v))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(JsonValue::Null)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(JsonValue::Null)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut vec = Vec::new();
-                while let Some(StrictJsonValue(elem)) = seq.next_element()? {
-                    vec.push(elem);
-                }
-                Ok(JsonValue::Array(vec))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut obj = serde_json::Map::new();
-                while let Some((k, StrictJsonValue(v))) =
-                    map.next_entry::<String, StrictJsonValue>()?
-                {
-                    if obj.insert(k.clone(), v).is_some() {
-                        return Err(de::Error::custom(format!("duplicate JSON key '{k}'")));
-                    }
-                }
-                Ok(JsonValue::Object(obj))
-            }
-        }
-
-        deserializer
-            .deserialize_any(StrictVisitor)
-            .map(StrictJsonValue)
-    }
-}
-
 /// Deserialize JSON into `T`, rejecting duplicate object keys anywhere in the input document.
 pub fn parse_strict_json<T: DeserializeOwned>(json: &str) -> Result<T, String> {
-    let StrictJsonValue(val) = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let val = rsis_core::update::parse_strict_json(json).map_err(|e| e.to_string())?;
     serde_json::from_value(val).map_err(|e| e.to_string())
 }
 
@@ -159,6 +66,26 @@ pub fn is_symlink_or_reparse(path: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Returns `true` if `raw` is a canonical Windows extended-length drive path (`\\?\X:\...`)
+/// with no forward slashes, NUL bytes, or `.`/`..` traversal segments (excluding device
+/// namespaces like `\\?\Volume{...}`, `\\?\GLOBALROOT\...`, `\\?\Pipe\...`, `\\?\UNC\...`).
+pub fn is_canonical_extended_drive_path(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let tail = &rest[3..];
+    if tail.is_empty() || tail.contains('/') || tail.contains('\0') {
+        return false;
+    }
+    !tail
+        .split('\\')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 /// Check whether `path` starts with a Windows device prefix (`\\.\` or `\\?\`).
@@ -188,7 +115,7 @@ pub fn open_pinned_read_file(path: &Path) -> Result<(File, PathBuf), UpdaterErro
     if raw_s.is_empty() {
         return Err(UpdaterError::InvalidConfig("empty file path".into()));
     }
-    if is_windows_device_path(&raw_s) {
+    if is_windows_device_path(&raw_s) && !is_canonical_extended_drive_path(&raw_s) {
         return Err(UpdaterError::InvalidConfig(format!(
             "refusing device path '{}'",
             path.display()
@@ -211,9 +138,9 @@ fn open_pinned_read_file_win(path: &Path) -> Result<(File, PathBuf), UpdaterErro
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK,
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_TYPE_DISK,
     };
 
     let file = OpenOptions::new()
@@ -254,13 +181,24 @@ fn open_pinned_read_file_win(path: &Path) -> Result<(File, PathBuf), UpdaterErro
         )));
     }
 
-    // Resolve the canonical path from the open handle (zero TOCTOU re-open).
-    // FILE_NAME_NORMALIZED (0) | VOLUME_NAME_DOS (0)
+    let final_str = final_path_from_handle(&file)?;
+    Ok((file, final_str))
+}
+
+/// Resolve the canonical OS path directly from an already-opened pinned `File` handle via
+/// `GetFinalPathNameByHandleW` (eliminating path/handle mismatch on launch).
+#[cfg(windows)]
+pub(crate) fn final_path_from_handle(file: &File) -> Result<PathBuf, UpdaterError> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let handle = file.as_raw_handle() as HANDLE;
     let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
     if needed == 0 {
         return Err(UpdaterError::Io(format!(
-            "GetFinalPathNameByHandleW failed for '{}': {}",
-            path.display(),
+            "GetFinalPathNameByHandleW failed: {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -269,14 +207,12 @@ fn open_pinned_read_file_win(path: &Path) -> Result<(File, PathBuf), UpdaterErro
         unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
     if written == 0 || (written as usize) >= buf.len() {
         return Err(UpdaterError::Io(format!(
-            "GetFinalPathNameByHandleW read failed for '{}': {}",
-            path.display(),
+            "GetFinalPathNameByHandleW read failed: {}",
             std::io::Error::last_os_error()
         )));
     }
     let final_str = String::from_utf16_lossy(&buf[..written as usize]);
-    let clean = strip_verbatim_prefix(&final_str);
-    Ok((file, PathBuf::from(clean)))
+    Ok(PathBuf::from(strip_verbatim_prefix(&final_str)))
 }
 
 #[cfg(windows)]
@@ -336,6 +272,41 @@ fn random_hex_suffix() -> Result<String, UpdaterError> {
     let seed = generate_random_seed()
         .map_err(|e| UpdaterError::Io(format!("CSPRNG failed for temp file name: {e}")))?;
     Ok(rsis_core::identity::hex_encode_32(&seed)[..24].to_string())
+}
+
+/// Create a brand-new temporary file in `dir` with `create_new(true)` and restrictive
+/// permissions suitable for staging downloaded installer executables: protected DACL granting
+/// access to the current user SID, `NT AUTHORITY\SYSTEM`, and `BUILTIN\Administrators` on
+/// Windows (preventing tampering by other unprivileged users while allowing UAC / AppInfo /
+/// Over-the-Shoulder elevation), and `0o600` on Unix.
+pub fn create_staged_installer_temp_file(
+    dir: &Path,
+    prefix: &str,
+) -> Result<(File, PathBuf), UpdaterError> {
+    let base_dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::create_dir_all(base_dir)
+        .map_err(|e| UpdaterError::Io(format!("create_dir_all '{}': {e}", base_dir.display())))?;
+
+    for _ in 0..16 {
+        let suffix = random_hex_suffix()?;
+        let candidate = base_dir.join(format!("{prefix}-{suffix}.tmp"));
+        #[cfg(windows)]
+        let res = win_acl::create_protected_new_file_win(&candidate, true);
+        #[cfg(not(windows))]
+        let res = create_private_new_file(&candidate);
+        match res {
+            Ok(f) => return Ok((f, candidate)),
+            Err(UpdaterError::Io(ref msg)) if msg.contains("AlreadyExists") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(UpdaterError::Io(
+        "failed to create unique temporary file after 16 attempts".into(),
+    ))
 }
 
 /// Create a brand-new temporary file in `dir` with `create_new(true)` and restrictive
@@ -639,7 +610,7 @@ mod win_acl {
         }
     }
 
-    fn build_current_user_only_sd() -> Result<LocalMemGuard, super::UpdaterError> {
+    fn build_protected_sd(include_system_and_admins: bool) -> Result<LocalMemGuard, super::UpdaterError> {
         let api = load_advapi32().ok_or_else(|| {
             super::UpdaterError::Io("failed to load advapi32.dll security APIs".into())
         })?;
@@ -702,8 +673,14 @@ mod win_acl {
             }
         }
         let sid_str = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_str_ptr, len) });
-        // Protected DACL granting full access exclusively to the current process user SID.
-        let sddl = format!("D:P(A;;FA;;;{sid_str})");
+        let sddl = if include_system_and_admins {
+            // Protected DACL granting full access to current user + SYSTEM + Administrators
+            // (blocks tampering by other unprivileged users while allowing UAC/AppInfo/OTS elevation).
+            format!("D:P(A;;FA;;;{sid_str})(A;;FA;;;SY)(A;;FA;;;BA)")
+        } else {
+            // Protected DACL granting full access exclusively to the current process user SID.
+            format!("D:P(A;;FA;;;{sid_str})")
+        };
         let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
 
         let mut sd_ptr: *mut c_void = null_mut();
@@ -721,7 +698,14 @@ mod win_acl {
     }
 
     pub fn create_private_new_file_win(path: &Path) -> Result<File, super::UpdaterError> {
-        let sd = build_current_user_only_sd()?;
+        create_protected_new_file_win(path, false)
+    }
+
+    pub fn create_protected_new_file_win(
+        path: &Path,
+        include_system_and_admins: bool,
+    ) -> Result<File, super::UpdaterError> {
+        let sd = build_protected_sd(include_system_and_admins)?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: sd.0,

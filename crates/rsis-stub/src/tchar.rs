@@ -321,21 +321,54 @@ pub fn validpathspec(s: &str) -> bool {
     false
 }
 
-/// Returns the byte index right after `X:\` (ASCII drive letter) or `\\host\share\`, or `None` if
-/// `path` has no valid root.
+/// Returns the byte index right after `X:\`, `\\?\X:\`, `\\?\UNC\host\share\`, or
+/// `\\host\share\` (rejecting empty server/share names and unknown device prefixes), or `None` if
+/// `path` has no valid filesystem root.
 pub fn skip_root_index(path: &str) -> Option<usize> {
-    let mut iter = path.char_indices();
-    let (_, c0) = iter.next()?;
-    let (_, c1) = iter.next()?;
-    let (idx2, c2) = iter.next()?;
-
-    if c0.is_ascii_alphabetic() && c1 == ':' && c2 == '\\' {
-        return Some(idx2 + c2.len_utf8());
+    let bytes = path.as_bytes();
+    // 1. Extended-length prefix: `\\?\UNC\server\share\...` or `\\?\X:\...`
+    if bytes.starts_with(br"\\?\") {
+        let rest = &bytes[4..];
+        if rest.len() >= 4
+            && rest[0..3].eq_ignore_ascii_case(b"UNC")
+            && rest[3] == b'\\'
+        {
+            let mut cur = 8usize;
+            for _ in 0..2 {
+                let slash_rel = bytes.get(cur..)?.iter().position(|&b| b == b'\\')?;
+                if slash_rel == 0 {
+                    return None;
+                }
+                cur += slash_rel + 1;
+            }
+            return Some(cur);
+        }
+        if rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && rest[2] == b'\\' {
+            return Some(7);
+        }
+        return None;
     }
-    if c0 == '\\' && c1 == '\\' {
-        let mut cur = idx2;
+
+    // 2. Drive root: `X:\`
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        return Some(3);
+    }
+
+    // 3. Standard UNC root: `\\server\share\` (reject `\\.\...` and empty server/share)
+    if bytes.len() >= 6 && bytes[0] == b'\\' && bytes[1] == b'\\' {
+        if matches!(bytes[2], b'\\' | b'.' | b'?') {
+            return None;
+        }
+        let mut cur = 2usize;
         for _ in 0..2 {
-            let slash_rel = path.as_bytes()[cur..].iter().position(|&b| b == b'\\')?;
+            let slash_rel = bytes.get(cur..)?.iter().position(|&b| b == b'\\')?;
+            if slash_rel == 0 {
+                return None;
+            }
             cur += slash_rel + 1;
         }
         return Some(cur);
@@ -367,24 +400,33 @@ pub fn trim_slash_to_end(path: &str) -> (&str, &str) {
 /// Sanitizes a Windows path:
 /// - Preserves leading `\\?\` prefix if present
 /// - Preserves leading `X:` or `\\` prefix (`validpathspec`) if present
-/// - Strips control characters (`<= 31`) and `*?|<>/":` from the remainder
-/// - Trims trailing spaces and backslashes from the remainder
+/// - Normalizes `/` separators to `\`
+/// - Strips control characters (`<= 31`) and `*?|<>":` from the remainder
+/// - Trims trailing spaces and backslashes from the remainder while preserving a bare drive root
+///   trailing backslash (`C:\` or `\\?\C:\`).
 pub fn validate_filename_str(input: &str) -> String {
     let mut prefix_len = 0usize;
     if input.as_bytes().starts_with(br"\\?\") {
         prefix_len += 4;
     }
+    let has_drive_prefix = {
+        let rem = input[prefix_len..].as_bytes();
+        rem.len() >= 2 && rem[0].is_ascii_alphabetic() && rem[1] == b':'
+    };
     if validpathspec(&input[prefix_len..]) {
         prefix_len += 2;
     }
 
     let (prefix, rest) = input.split_at(prefix_len);
+    let had_root_slash = has_drive_prefix && (rest.starts_with('\\') || rest.starts_with('/'));
     let mut cleaned = String::with_capacity(input.len());
     cleaned.push_str(prefix);
 
     let body_start = cleaned.len();
     for ch in rest.chars() {
-        if (ch as u32) > 31 && !matches!(ch, '*' | '?' | '|' | '<' | '>' | '"' | '/' | ':') {
+        if ch == '/' {
+            cleaned.push('\\');
+        } else if (ch as u32) > 31 && !matches!(ch, '*' | '?' | '|' | '<' | '>' | '"' | ':') {
             cleaned.push(ch);
         }
     }
@@ -395,6 +437,10 @@ pub fn validate_filename_str(input: &str) -> String {
         } else {
             break;
         }
+    }
+
+    if had_root_slash && cleaned.len() == body_start {
+        cleaned.push('\\');
     }
 
     cleaned
@@ -522,7 +568,10 @@ fn parse_validated_int_fmt(fmt: &str) -> Option<Option<ParsedIntSpec>> {
         } else if i + 2 <= b.len() && &b[i..i + 2] == b"ll" {
             is_wide64 = true;
             i += 2;
-        } else if i < b.len() && matches!(b[i], b'l' | b'h' | b'I') {
+        } else if i < b.len() && b[i] == b'I' {
+            is_wide64 = cfg!(target_pointer_width = "64");
+            i += 1;
+        } else if i < b.len() && matches!(b[i], b'l' | b'h') {
             i += 1;
         }
 

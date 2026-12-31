@@ -15,6 +15,9 @@ ExprLike = Union["Expr", str, int, bool, None, Sequence[Any], Mapping[str, Any]]
 PathExprLike = Union[ExprLike, os.PathLike[str]]
 CanvasArg = Union["Expr", str, int, float, bool, None]
 
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
 
 def _enum_val(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
@@ -43,7 +46,9 @@ def to_canvas_expr(value: CanvasArg) -> Expr:
         if not math.isfinite(value):
             raise ValueError(f"Canvas numeric argument must be finite, got {value!r}")
         if value.is_integer():
-            return Expr.int_(int(value))
+            int_val = int(value)
+            if _I64_MIN <= int_val <= _I64_MAX:
+                return Expr.int_(int_val)
         return Expr.str_(_format_finite_float(value))
     return to_expr(value)
 
@@ -121,6 +126,54 @@ def is_script_block(value: Any) -> bool:
     return isinstance(value, Mapping) and "$script" in value
 
 
+def _is_string_expr_node(node: Mapping[str, Any]) -> bool:
+    t = node.get("type")
+    if t in (
+        "str",
+        "template",
+        "langStr",
+        "knownFolder",
+        "readTextFile",
+        "getEnv",
+        "expandEnv",
+        "iniRead",
+        "getOsVersion",
+        "uiGetControl",
+        "getFullPath",
+        "getSignerPublicKeyHash",
+        "getSignerThumbprint",
+    ):
+        return True
+    if t == "binary" and node.get("op") == "concat":
+        return True
+    if t == "unary" and node.get("op") == "toStr":
+        return True
+    if t == "strOp" and node.get("op") in ("lower", "upper", "trim", "replace", "slice"):
+        return True
+    if t == "listOp" and node.get("op") == "join":
+        return True
+    if t == "regRead" and not node.get("asDword", node.get("as_dword", False)):
+        return True
+    return False
+
+
+def _is_string_operand(value: Any) -> bool:
+    if isinstance(value, str):
+        return True
+    if isinstance(value, Expr):
+        return _is_string_expr_node(value._node)
+    return False
+
+
+def _guard_numeric_add(lhs: Any, rhs: Any) -> None:
+    if _is_string_operand(lhs) or _is_string_operand(rhs):
+        raise TypeError(
+            "RSIS '+' performs 64-bit integer addition, not string concatenation. "
+            "Use expr.concat(a, b) / a.concat(b) or expr.template(...) for strings, "
+            "or call .to_int() / a.add(b) for explicit numeric addition."
+        )
+
+
 class Expr:
     """Typed, immutable RSIS VM expression node with Python operator overloading."""
 
@@ -171,9 +224,11 @@ class Expr:
         return self.ge(other)
 
     def __add__(self, other: ExprLike) -> Expr:
+        _guard_numeric_add(self, other)
         return _binary("add", self, other)
 
     def __radd__(self, other: ExprLike) -> Expr:
+        _guard_numeric_add(other, self)
         return _binary("add", other, self)
 
     def __sub__(self, other: ExprLike) -> Expr:
@@ -233,11 +288,21 @@ class Expr:
     def to_str(self) -> Expr:
         return _unary("toStr", self)
 
+    def add(self, other: ExprLike) -> Expr:
+        """Explicit 64-bit integer addition (`add`)."""
+        return _binary("add", self, other)
+
     def eq(self, other: ExprLike) -> Expr:
         return _binary("eq", self, other)
 
     def ne(self, other: ExprLike) -> Expr:
         return _binary("ne", self, other)
+
+    def strict_eq(self, other: ExprLike) -> Expr:
+        return _binary("strictEq", self, other)
+
+    def strict_ne(self, other: ExprLike) -> Expr:
+        return _binary("strictNe", self, other)
 
     def lt(self, other: ExprLike) -> Expr:
         return _binary("lt", self, other)
@@ -370,7 +435,12 @@ class Expr:
     def int_(value: int) -> Expr:
         if isinstance(value, bool):
             raise TypeError("Use Expr.bool_() for boolean values, not Expr.int_()")
-        return Expr({"type": "int", "value": int(value)})
+        int_val = int(value)
+        if int_val < _I64_MIN or int_val > _I64_MAX:
+            raise ValueError(
+                f"RSIS int value must fit in signed 64-bit integer range [{_I64_MIN}, {_I64_MAX}], got {int_val}"
+            )
+        return Expr({"type": "int", "value": int_val})
 
     @staticmethod
     def str_(value: str) -> Expr:
@@ -451,7 +521,7 @@ class Expr:
             {
                 "type": "getFullPath",
                 "path": to_path_expr(path)._node,
-                "short_name": bool(short_name),
+                "shortName": bool(short_name),
             }
         )
 
@@ -485,7 +555,7 @@ class Expr:
                 "root": _enum_val(root),
                 "subkey": to_expr(subkey)._node,
                 "name": to_expr(name)._node,
-                "as_dword": bool(as_dword),
+                "asDword": bool(as_dword),
             }
         )
 
@@ -555,14 +625,14 @@ class Expr:
                 "type": "uiSendMessage",
                 "target": to_expr(target)._node,
                 "msg": to_expr(msg)._node,
-                "w_param": to_expr(w_param)._node,
-                "l_param": to_expr(l_param)._node,
+                "wParam": to_expr(w_param)._node,
+                "lParam": to_expr(l_param)._node,
             }
         )
 
     @staticmethod
     def verify_signature(
-        path: ExprLike,
+        path: PathExprLike,
         *,
         match_self: bool = False,
         spki_sha256: Iterable[ExprLike] = (),
@@ -572,25 +642,25 @@ class Expr:
         return Expr(
             {
                 "type": "verifySignature",
-                "path": to_expr(path)._node,
-                "match_self": bool(match_self),
-                "spki_sha256": [to_expr(x)._node for x in spki_sha256],
+                "path": to_path_expr(path)._node,
+                "matchSelf": bool(match_self),
+                "spkiSha256": [to_expr(x)._node for x in spki_sha256],
                 "thumbprints": [to_expr(x)._node for x in thumbprints],
-                "require_timestamp": bool(require_timestamp),
+                "requireTimestamp": bool(require_timestamp),
             }
         )
 
     @staticmethod
-    def signer_spki(path: ExprLike) -> Expr:
-        return Expr({"type": "getSignerPublicKeyHash", "path": to_expr(path)._node})
+    def signer_spki(path: PathExprLike) -> Expr:
+        return Expr({"type": "getSignerPublicKeyHash", "path": to_path_expr(path)._node})
 
     @staticmethod
-    def signer_thumbprint(path: ExprLike) -> Expr:
-        return Expr({"type": "getSignerThumbprint", "path": to_expr(path)._node})
+    def signer_thumbprint(path: PathExprLike) -> Expr:
+        return Expr({"type": "getSignerThumbprint", "path": to_path_expr(path)._node})
 
     @staticmethod
-    def installer_identity(path: ExprLike) -> Expr:
-        return Expr({"type": "getInstallerIdentity", "path": to_expr(path)._node})
+    def installer_identity(path: PathExprLike) -> Expr:
+        return Expr({"type": "getInstallerIdentity", "path": to_path_expr(path)._node})
 
 
 def _unary(op: str, operand: ExprLike) -> Expr:

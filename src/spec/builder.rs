@@ -165,6 +165,11 @@ impl Installer {
         self
     }
 
+    /// Alias for [`Self::pe_config`] matching the uniform `with_*` sub-builder naming.
+    pub fn with_pe(self, configure: impl FnOnce(PeBuilder) -> PeBuilder) -> Self {
+        self.pe_config(configure)
+    }
+
     /// Replace the full [`UiSpec`] configuration.
     pub fn ui(mut self, ui: UiSpec) -> Self {
         self.spec.ui = ui;
@@ -175,6 +180,11 @@ impl Installer {
     pub fn ui_config(mut self, configure: impl FnOnce(UiBuilder) -> UiBuilder) -> Self {
         self.spec.ui = configure(UiBuilder { ui: self.spec.ui }).ui;
         self
+    }
+
+    /// Alias for [`Self::ui_config`] matching the uniform `with_*` sub-builder naming.
+    pub fn with_ui(self, configure: impl FnOnce(UiBuilder) -> UiBuilder) -> Self {
+        self.ui_config(configure)
     }
 
     /// Set UI preset theme (`Classic`, `Mui2`, `Silent`).
@@ -232,6 +242,36 @@ impl Installer {
         self
     }
 
+    /// Append a standard wizard page by [`PageKindSpec`] shorthand.
+    pub fn page_kind(self, kind: PageKindSpec) -> Self {
+        self.page(SpecPage::new(kind))
+    }
+
+    /// Append a standard Welcome wizard page.
+    pub fn welcome_page(self) -> Self {
+        self.page_kind(PageKindSpec::Welcome)
+    }
+
+    /// Append a standard Components selection page.
+    pub fn components_page(self) -> Self {
+        self.page_kind(PageKindSpec::Components)
+    }
+
+    /// Append a standard Directory selection page.
+    pub fn directory_page(self) -> Self {
+        self.page_kind(PageKindSpec::Directory)
+    }
+
+    /// Append a standard InstFiles progress page.
+    pub fn inst_files_page(self) -> Self {
+        self.page_kind(PageKindSpec::InstFiles)
+    }
+
+    /// Append a standard Finish wizard page.
+    pub fn finish_page(self) -> Self {
+        self.page_kind(PageKindSpec::Finish)
+    }
+
     /// Append a declarative MUI2 / Direct2D / Flex / Card / Canvas screen and register all
     /// inline synthesized handlers (`on_show`, `on_click`, `on_change`, `run_background`).
     pub fn screen(mut self, configure: impl FnOnce(ScreenBuilder) -> ScreenBuilder) -> Self {
@@ -284,11 +324,19 @@ impl Installer {
         self
     }
 
+    /// Append a pre-built [`BuiltSection`] (preserving all synthesized callback functions).
+    pub fn add_section(mut self, built: BuiltSection) -> Self {
+        self.spec.functions.extend(built.synth_fns);
+        self.spec.sections.push(built.section);
+        self
+    }
+
     /// Add a top-level file entry from a host path.
     pub fn file(mut self, source: impl Into<PathBuf>, dest: impl Into<String>) -> Self {
         self.spec.files.push(FileEntrySpec {
             source: Some(source.into()),
             inline_bytes: None,
+            inline_text: None,
             dest: dest.into(),
             overwrite: OverwriteModeSpec::On,
             reserve: false,
@@ -304,6 +352,7 @@ impl Installer {
         self.spec.files.push(FileEntrySpec {
             source: None,
             inline_bytes: Some(bytes.into()),
+            inline_text: None,
             dest: dest.into(),
             overwrite: OverwriteModeSpec::On,
             reserve: false,
@@ -314,9 +363,20 @@ impl Installer {
         self
     }
 
-    /// Add a top-level UTF-8 text file payload encoded as `inline_bytes`.
-    pub fn file_text(self, text: impl Into<String>, dest: impl Into<String>) -> Self {
-        self.file_bytes(text.into().into_bytes(), dest)
+    /// Add a top-level UTF-8 text file payload (`inlineText`).
+    pub fn file_text(mut self, text: impl Into<String>, dest: impl Into<String>) -> Self {
+        self.spec.files.push(FileEntrySpec {
+            source: None,
+            inline_bytes: None,
+            inline_text: Some(text.into()),
+            dest: dest.into(),
+            overwrite: OverwriteModeSpec::On,
+            reserve: false,
+            no_compress: false,
+            compress_level: None,
+            attributes: None,
+        });
+        self
     }
 
     /// Add a top-level deterministic file glob rule.
@@ -340,6 +400,24 @@ impl Installer {
         self
     }
 
+    /// Add a top-level file glob rule configured via [`FileGlobBuilder`].
+    pub fn files_glob_with(
+        mut self,
+        base_dir: impl Into<PathBuf>,
+        configure: impl FnOnce(FileGlobBuilder) -> FileGlobBuilder,
+    ) -> Self {
+        self.spec
+            .files_glob
+            .push(configure(FileGlobBuilder::new(base_dir)).build());
+        self
+    }
+
+    /// Create a top-level directory.
+    pub fn dir(mut self, path: impl Into<String>) -> Self {
+        self.spec.dirs.push(path.into());
+        self
+    }
+
     /// Add a top-level Windows `.lnk` shortcut.
     pub fn shortcut(mut self, link: impl Into<String>, target: impl Into<String>) -> Self {
         self.spec.shortcuts.push(ShortcutSpec {
@@ -357,6 +435,19 @@ impl Installer {
         self
     }
 
+    /// Add a top-level Windows `.lnk` shortcut configured via [`ShortcutBuilder`].
+    pub fn shortcut_with(
+        mut self,
+        link: impl Into<String>,
+        target: impl Into<String>,
+        configure: impl FnOnce(ShortcutBuilder) -> ShortcutBuilder,
+    ) -> Self {
+        self.spec
+            .shortcuts
+            .push(configure(ShortcutBuilder::new(link, target)).build());
+        self
+    }
+
     /// Add a top-level string registry value.
     pub fn reg_str(
         mut self,
@@ -371,6 +462,61 @@ impl Installer {
             name: name.into(),
             kind: RegValueKindSpec::Sz,
             value: value.into(),
+            remove_on_uninstall: true,
+        });
+        self
+    }
+
+    /// Add a top-level DWORD registry value.
+    pub fn reg_dword(
+        mut self,
+        root: RegRootSpec,
+        subkey: impl Into<String>,
+        name: impl Into<String>,
+        value: u32,
+    ) -> Self {
+        self.spec.registry.push(RegEntrySpec {
+            root,
+            subkey: subkey.into(),
+            name: name.into(),
+            kind: RegValueKindSpec::Dword,
+            value: value.to_string(),
+            remove_on_uninstall: true,
+        });
+        self
+    }
+
+    /// Add a top-level INI key-value entry.
+    pub fn ini_str(
+        mut self,
+        file: impl Into<String>,
+        section: impl Into<String>,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.spec.ini.push(IniEntrySpec {
+            file: file.into(),
+            section: section.into(),
+            key: key.into(),
+            value: value.into(),
+            remove_on_uninstall: true,
+        });
+        self
+    }
+
+    /// Add a top-level environment variable.
+    pub fn env_var(
+        mut self,
+        scope: EnvScopeSpec,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.spec.env_vars.push(EnvVarSpec {
+            scope,
+            name: name.into(),
+            value: value.into(),
+            append_path: false,
+            prepend_path: false,
             remove_on_uninstall: true,
         });
         self
@@ -400,6 +546,11 @@ impl Installer {
         let initial = self.spec.arp.unwrap_or_default();
         self.spec.arp = Some(configure(ArpBuilder { arp: initial }).arp);
         self
+    }
+
+    /// Alias for [`Self::arp_config`] matching uniform `with_*` naming.
+    pub fn with_arp(self, configure: impl FnOnce(ArpBuilder) -> ArpBuilder) -> Self {
+        self.arp_config(configure)
     }
 
     /// Configure `installDirRegKey` (reads on startup and auto-persists/cleans up by default).
@@ -434,12 +585,31 @@ impl Installer {
         self
     }
 
+    /// Alias for [`Self::upgrade_config`] matching uniform `with_*` naming.
+    pub fn with_upgrade(self, configure: impl FnOnce(UpgradeBuilder) -> UpgradeBuilder) -> Self {
+        self.upgrade_config(configure)
+    }
+
     /// Enable or disable automatic uninstaller + cleanup + ARP synthesis (`autoUninstall`).
+    ///
+    /// When set to `false` on an installer with an explicit `uninstall` configuration, disables
+    /// automatic cleanup synthesis while keeping `uninstall.enabled` intact (matching
+    /// `InstallerSpec::effective_uninstall`).
     pub fn auto_uninstall(mut self, enabled: bool) -> Self {
         self.spec.auto_uninstall = Some(enabled);
-        let u = self.spec.uninstall.get_or_insert_with(UninstallSpec::default);
-        u.enabled = enabled;
-        u.auto_uninstall = enabled;
+        if enabled {
+            let u = self.spec.uninstall.get_or_insert_with(UninstallSpec::default);
+            u.enabled = true;
+            u.auto_uninstall = true;
+        } else if let Some(ref mut u) = self.spec.uninstall {
+            u.auto_uninstall = false;
+        }
+        self
+    }
+
+    /// Restrict compile-time host file reads during lowering to canonical paths inside `roots`.
+    pub fn allowed_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.spec.allowed_read_roots = roots;
         self
     }
 
@@ -468,6 +638,21 @@ impl Installer {
         self
     }
 
+    /// Alias for [`Self::uninstall_config`] matching uniform `with_*` naming.
+    pub fn with_uninstall(
+        self,
+        configure: impl FnOnce(UninstallBuilder) -> UninstallBuilder,
+    ) -> Self {
+        self.uninstall_config(configure)
+    }
+
+    /// Attach a pre-built [`BuiltUninstall`] (preserving all synthesized uninstaller functions).
+    pub fn add_uninstall(mut self, built: BuiltUninstall) -> Self {
+        self.spec.uninstall_functions.extend(built.synth_fns);
+        self.spec.uninstall = Some(built.uninstall);
+        self
+    }
+
     /// Declare a global variable with an initial string value.
     pub fn variable(mut self, name: impl Into<String>, default_value: impl Into<String>) -> Self {
         self.spec.variables.insert(name.into(), default_value.into());
@@ -489,6 +674,50 @@ impl Installer {
         self
     }
 
+    /// Add a typed declarative uninstaller VM function.
+    pub fn uninstall_function(
+        mut self,
+        name: impl Into<String>,
+        params: impl IntoIterator<Item = impl Into<String>>,
+        body: Vec<Stmt>,
+    ) -> Self {
+        self.spec.uninstall_functions.push(SpecFunction {
+            name: name.into(),
+            params: params.into_iter().map(Into::into).collect(),
+            body,
+        });
+        self
+    }
+
+    /// Fluently configure all 10 installer lifecycle callbacks (`on_init`, `on_inst_success`,
+    /// `on_inst_failed`, `on_user_abort`, `on_gui_init`, `on_gui_end`, `on_mouse_over_section`,
+    /// `on_verify_inst_dir`, `on_sel_change`, `on_reboot_failed`).
+    pub fn callbacks(
+        mut self,
+        configure: impl FnOnce(CallbacksBuilder) -> CallbacksBuilder,
+    ) -> Self {
+        let cb = configure(CallbacksBuilder::new(self.spec.callbacks, self.next_synth_id));
+        self.next_synth_id = cb.next_synth_id;
+        self.spec.functions.extend(cb.synth_fns);
+        self.spec.callbacks = cb.callbacks;
+        self
+    }
+
+    /// Fluently configure all 10 uninstaller lifecycle callbacks.
+    pub fn uninstall_callbacks(
+        mut self,
+        configure: impl FnOnce(CallbacksBuilder) -> CallbacksBuilder,
+    ) -> Self {
+        let cb = configure(CallbacksBuilder::new(
+            self.spec.uninstall_callbacks,
+            self.next_synth_id,
+        ));
+        self.next_synth_id = cb.next_synth_id;
+        self.spec.uninstall_functions.extend(cb.synth_fns);
+        self.spec.uninstall_callbacks = cb.callbacks;
+        self
+    }
+
     /// Register inline statements for the `onInit` lifecycle callback.
     pub fn on_init(mut self, body: Vec<Stmt>) -> Self {
         self.spec.callbacks.on_init = Some(CallbackAction::Statements(body));
@@ -504,6 +733,11 @@ impl Installer {
         self
     }
 
+    /// Harmonized alias for [`Self::callbacks_on_init`].
+    pub fn on_init_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks_on_init(f)
+    }
+
     /// Register inline statements for the `onInstSuccess` lifecycle callback.
     pub fn on_inst_success(mut self, body: Vec<Stmt>) -> Self {
         self.spec.callbacks.on_inst_success = Some(CallbackAction::Statements(body));
@@ -517,6 +751,38 @@ impl Installer {
         self.spec.functions.extend(synth_fns);
         self.spec.callbacks.on_inst_success = Some(CallbackAction::Statements(stmts));
         self
+    }
+
+    pub fn on_inst_failed_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_inst_failed(f))
+    }
+
+    pub fn on_user_abort_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_user_abort(f))
+    }
+
+    pub fn on_gui_init_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_gui_init(f))
+    }
+
+    pub fn on_gui_end_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_gui_end(f))
+    }
+
+    pub fn on_mouse_over_section_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_mouse_over_section(f))
+    }
+
+    pub fn on_verify_inst_dir_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_verify_inst_dir(f))
+    }
+
+    pub fn on_sel_change_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_sel_change(f))
+    }
+
+    pub fn on_reboot_failed_fn(self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks(|c| c.on_reboot_failed(f))
     }
 
     /// Append a top-level declarative statement.
@@ -628,17 +894,6 @@ impl Installer {
         let base = spec.base_dir.clone();
         lower_spec_with_base_dir(&spec, base.as_deref())
     }
-
-    /// Validate, lower, and compile directly into a complete Windows PE + `RSISPAK` v1 installer
-    /// executable.
-    #[cfg(feature = "compiler")]
-    pub fn compile(
-        self,
-        opts: &crate::compiler::CompileOptions,
-    ) -> Result<crate::compiler::CompileReport, crate::compiler::CompileError> {
-        let spec = self.build()?;
-        crate::compiler::compile_spec(&spec, opts)
-    }
 }
 
 // ============================================================================
@@ -715,6 +970,7 @@ impl SectionBuilder {
         self.section.files.push(FileEntrySpec {
             source: Some(source.into()),
             inline_bytes: None,
+            inline_text: None,
             dest: dest.into(),
             overwrite: OverwriteModeSpec::On,
             reserve: false,
@@ -730,6 +986,7 @@ impl SectionBuilder {
         self.section.files.push(FileEntrySpec {
             source: None,
             inline_bytes: Some(bytes.into()),
+            inline_text: None,
             dest: dest.into(),
             overwrite: OverwriteModeSpec::On,
             reserve: false,
@@ -740,9 +997,20 @@ impl SectionBuilder {
         self
     }
 
-    /// Add an inline UTF-8 text payload to this section.
-    pub fn file_text(self, text: impl Into<String>, dest: impl Into<String>) -> Self {
-        self.file_bytes(text.into().into_bytes(), dest)
+    /// Add an inline UTF-8 text payload (`inlineText`) to this section.
+    pub fn file_text(mut self, text: impl Into<String>, dest: impl Into<String>) -> Self {
+        self.section.files.push(FileEntrySpec {
+            source: None,
+            inline_bytes: None,
+            inline_text: Some(text.into()),
+            dest: dest.into(),
+            overwrite: OverwriteModeSpec::On,
+            reserve: false,
+            no_compress: false,
+            compress_level: None,
+            attributes: None,
+        });
+        self
     }
 
     /// Add a deterministic file glob rule to this section.
@@ -888,13 +1156,249 @@ impl SectionBuilder {
         self
     }
 
-    /// Finish building the [`SpecSection`].
+    /// Lossless built bundle containing both the [`SpecSection`] and any synthesized functions.
+    /// Pass directly to [`Installer::add_section`].
+    pub fn build_bundle(self) -> BuiltSection {
+        BuiltSection {
+            section: self.section,
+            synth_fns: self.synth_fns,
+        }
+    }
+
+    /// Losslessly unwrap the built [`SpecSection`] together with any synthesized functions.
+    pub fn into_parts(self) -> (SpecSection, Vec<SpecFunction>) {
+        (self.section, self.synth_fns)
+    }
+
+    /// Finish building the [`SpecSection`], returning an error if synthesized functions would be dropped.
+    pub fn try_build(self) -> Result<SpecSection, SpecError> {
+        if !self.synth_fns.is_empty() {
+            return Err(SpecError::Lower(format!(
+                "SectionBuilder::try_build cannot drop {} synthesized function(s); use build_bundle() + Installer::add_section() or into_parts()",
+                self.synth_fns.len()
+            )));
+        }
+        Ok(self.section)
+    }
+
+    /// Finish building the [`SpecSection`] (note: drops any synthesized inline functions;
+    /// prefer [`Self::build_bundle`] or [`Self::into_parts`] when using background/callback helpers).
     pub fn build(self) -> SpecSection {
         self.section
     }
 
     pub(crate) fn build_with_fns(self) -> (SpecSection, Vec<SpecFunction>, usize) {
         (self.section, self.synth_fns, self.next_synth_id)
+    }
+}
+
+/// Lossless built section carrying both [`SpecSection`] and synthesized VM functions.
+#[derive(Debug, Clone)]
+pub struct BuiltSection {
+    pub section: SpecSection,
+    pub synth_fns: Vec<SpecFunction>,
+}
+
+/// Lossless built uninstaller carrying both [`UninstallSpec`] and synthesized VM functions.
+#[derive(Debug, Clone)]
+pub struct BuiltUninstall {
+    pub uninstall: UninstallSpec,
+    pub synth_fns: Vec<SpecFunction>,
+}
+
+/// Lossless built custom control carrying both [`SpecCustomControl`] and synthesized VM functions.
+#[derive(Debug, Clone)]
+pub struct BuiltControl {
+    pub control: SpecCustomControl,
+    pub synth_fns: Vec<SpecFunction>,
+}
+
+/// Fluent builder for all 10 installer or uninstaller lifecycle callbacks.
+#[derive(Debug, Clone, Default)]
+pub struct CallbacksBuilder {
+    callbacks: crate::spec::model::SpecCallbacks,
+    synth_fns: Vec<SpecFunction>,
+    next_synth_id: usize,
+}
+
+impl CallbacksBuilder {
+    pub(crate) fn new(callbacks: crate::spec::model::SpecCallbacks, next_synth_id: usize) -> Self {
+        Self {
+            callbacks,
+            synth_fns: Vec::new(),
+            next_synth_id,
+        }
+    }
+
+    fn build_slot(&mut self, f: impl FnOnce(&mut ScriptBuilder)) -> CallbackAction {
+        let (stmts, fns, next_id) = ScriptBuilder::build_with_id(self.next_synth_id, f);
+        self.next_synth_id = next_id;
+        self.synth_fns.extend(fns);
+        CallbackAction::Statements(stmts)
+    }
+
+    pub fn on_init(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_init = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_inst_success(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_inst_success = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_inst_failed(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_inst_failed = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_user_abort(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_user_abort = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_gui_init(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_gui_init = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_gui_end(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_gui_end = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_mouse_over_section(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_mouse_over_section = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_verify_inst_dir(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_verify_inst_dir = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_sel_change(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_sel_change = Some(self.build_slot(f));
+        self
+    }
+    pub fn on_reboot_failed(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        self.callbacks.on_reboot_failed = Some(self.build_slot(f));
+        self
+    }
+}
+
+/// Fluent builder for [`FileGlobSpec`].
+#[derive(Debug, Clone)]
+pub struct FileGlobBuilder {
+    glob: FileGlobSpec,
+}
+
+impl FileGlobBuilder {
+    pub fn new(base_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            glob: FileGlobSpec {
+                base_dir: base_dir.into(),
+                include: Vec::new(),
+                exclude: Vec::new(),
+                dest_dir: "$INSTDIR".to_string(),
+                preserve_structure: true,
+                fail_if_empty: true,
+                overwrite: OverwriteModeSpec::On,
+                reserve: false,
+                no_compress: false,
+            },
+        }
+    }
+
+    pub fn include(mut self, patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.glob.include.extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn exclude(mut self, patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.glob.exclude.extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn dest_dir(mut self, dir: impl Into<String>) -> Self {
+        self.glob.dest_dir = dir.into();
+        self
+    }
+
+    pub fn preserve_structure(mut self, preserve: bool) -> Self {
+        self.glob.preserve_structure = preserve;
+        self
+    }
+
+    pub fn fail_if_empty(mut self, fail: bool) -> Self {
+        self.glob.fail_if_empty = fail;
+        self
+    }
+
+    pub fn overwrite(mut self, mode: OverwriteModeSpec) -> Self {
+        self.glob.overwrite = mode;
+        self
+    }
+
+    pub fn reserve(mut self, reserve: bool) -> Self {
+        self.glob.reserve = reserve;
+        self
+    }
+
+    pub fn no_compress(mut self, no_compress: bool) -> Self {
+        self.glob.no_compress = no_compress;
+        self
+    }
+
+    pub fn build(self) -> FileGlobSpec {
+        self.glob
+    }
+}
+
+/// Fluent builder for [`ShortcutSpec`].
+#[derive(Debug, Clone)]
+pub struct ShortcutBuilder {
+    shortcut: ShortcutSpec,
+}
+
+impl ShortcutBuilder {
+    pub fn new(link: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            shortcut: ShortcutSpec {
+                link: link.into(),
+                target: target.into(),
+                parameters: None,
+                icon_file: None,
+                icon_index: 0,
+                show_cmd: None,
+                hotkey: 0,
+                description: None,
+                no_working_dir: false,
+                remove_on_uninstall: true,
+            },
+        }
+    }
+
+    pub fn parameters(mut self, params: impl Into<String>) -> Self {
+        self.shortcut.parameters = Some(params.into());
+        self
+    }
+
+    pub fn icon(mut self, file: impl Into<String>, index: u16) -> Self {
+        self.shortcut.icon_file = Some(file.into());
+        self.shortcut.icon_index = index;
+        self
+    }
+
+    pub fn description(mut self, desc: impl Into<String>) -> Self {
+        self.shortcut.description = Some(desc.into());
+        self
+    }
+
+    pub fn no_working_dir(mut self, v: bool) -> Self {
+        self.shortcut.no_working_dir = v;
+        self
+    }
+
+    pub fn remove_on_uninstall(mut self, v: bool) -> Self {
+        self.shortcut.remove_on_uninstall = v;
+        self
+    }
+
+    pub fn build(self) -> ShortcutSpec {
+        self.shortcut
     }
 }
 
@@ -1330,6 +1834,27 @@ impl UninstallBuilder {
         self
     }
 
+    pub fn build_bundle(self) -> BuiltUninstall {
+        BuiltUninstall {
+            uninstall: self.uninstall,
+            synth_fns: self.synth_fns,
+        }
+    }
+
+    pub fn into_parts(self) -> (UninstallSpec, Vec<SpecFunction>) {
+        (self.uninstall, self.synth_fns)
+    }
+
+    pub fn try_build(self) -> Result<UninstallSpec, SpecError> {
+        if !self.synth_fns.is_empty() {
+            return Err(SpecError::Lower(format!(
+                "UninstallBuilder::try_build cannot drop {} synthesized function(s); use build_bundle() + Installer::add_uninstall() or into_parts()",
+                self.synth_fns.len()
+            )));
+        }
+        Ok(self.uninstall)
+    }
+
     pub fn build(self) -> UninstallSpec {
         self.uninstall
     }
@@ -1427,6 +1952,15 @@ impl ScreenBuilder {
         self
     }
 
+    /// Append inline statements directly to [`SpecPage::on_show`] without synthesizing a named function.
+    pub fn on_show_inline(mut self, f: impl FnOnce(&mut ScriptBuilder)) -> Self {
+        let (stmts, fns, next_id) = ScriptBuilder::build_with_id(self.next_synth_id, f);
+        self.next_synth_id = next_id;
+        self.synth_fns.extend(fns);
+        self.page.on_show.extend(stmts);
+        self
+    }
+
     pub fn control(
         mut self,
         id: impl Into<String>,
@@ -1441,12 +1975,88 @@ impl ScreenBuilder {
         self
     }
 
+    /// Append a pre-built [`BuiltControl`] (preserving its synthesized `on_click`/`on_change` handlers).
+    pub fn add_control(mut self, built: BuiltControl) -> Self {
+        self.synth_fns.extend(built.synth_fns);
+        self.page.controls.push(built.control);
+        self
+    }
+
+    /// Set the root layout container with an explicit [`LayoutNodeKindSpec`] (no implicit outer `Column`).
+    pub fn layout_kind(
+        mut self,
+        kind: LayoutNodeKindSpec,
+        configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder,
+    ) -> Self {
+        let lb = configure(LayoutBuilder::new_with_id(kind, self.next_synth_id));
+        let (node, fns, next_id) = lb.finish();
+        self.next_synth_id = next_id;
+        self.synth_fns.extend(fns);
+        self.page.layout = Some(node);
+        self
+    }
+
+    /// Set a `Column` root layout container directly (shorthand for `layout_kind(Column, ...)`).
+    pub fn column(self, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
+        self.layout_kind(LayoutNodeKindSpec::Column, configure)
+    }
+
+    /// Set a `Row` root layout container directly.
+    pub fn row(self, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
+        self.layout_kind(LayoutNodeKindSpec::Row, configure)
+    }
+
+    /// Set a `Grid` root layout container directly.
+    pub fn grid(self, columns: u8, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
+        self.layout_kind(LayoutNodeKindSpec::Grid, |b| configure(b.columns(columns)))
+    }
+
+    /// Set a `Card` root layout container directly.
+    pub fn card(self, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
+        self.layout_kind(LayoutNodeKindSpec::Card, configure)
+    }
+
+    /// Set a `Stack` root layout container directly.
+    pub fn stack(self, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
+        self.layout_kind(LayoutNodeKindSpec::Stack, configure)
+    }
+
+    /// Configure the root layout container (defaults to `Column`, and automatically unwraps
+    /// a redundant anonymous default outer `Column` when the closure only adds a single child container
+    /// such as `.layout(|l| l.column(...))`).
     pub fn layout(mut self, configure: impl FnOnce(LayoutBuilder) -> LayoutBuilder) -> Self {
         let lb = configure(LayoutBuilder::new_with_id(
             LayoutNodeKindSpec::Column,
             self.next_synth_id,
         ));
-        let (node, fns, next_id) = lb.finish();
+        let (mut node, fns, next_id) = lb.finish();
+        // Prevent silent double-nested root `Column { children: [Column { ... }] }` trap
+        if let SpecLayoutNode::Container(ref c) = node {
+            let is_default_wrapper = c.node_type == LayoutNodeKindSpec::Column
+                && c.id.is_none()
+                && c.gap == 0
+                && c.padding.is_none()
+                && c.margin.is_none()
+                && c.align == LayoutAlignSpec::Stretch
+                && c.justify == LayoutJustifySpec::Start
+                && c.columns == 0
+                && c.flex == 0
+                && c.width == 0
+                && c.height == 0
+                && c.min_width == 0
+                && c.min_height == 0
+                && c.bg_color.is_none()
+                && c.border_color.is_none()
+                && c.border_radius == 0
+                && c.gradient_to.is_none()
+                && c.children.len() == 1
+                && matches!(c.children[0], SpecLayoutNode::Container(_));
+            if is_default_wrapper {
+                if let SpecLayoutNode::Container(mut outer) = node {
+                    node = outer.children.remove(0);
+                }
+            }
+        }
         self.next_synth_id = next_id;
         self.synth_fns.extend(fns);
         self.page.layout = Some(node);
@@ -1530,6 +2140,24 @@ impl LayoutBuilder {
 
     pub fn margin(mut self, all: i16) -> Self {
         self.container.margin = Some(SpecEdges::All(all));
+        self
+    }
+
+    pub fn margin_edges(mut self, edges: SpecEdges) -> Self {
+        self.container.margin = Some(edges);
+        self
+    }
+
+    pub fn min_size(mut self, min_width: i16, min_height: i16) -> Self {
+        self.container.min_width = min_width;
+        self.container.min_height = min_height;
+        self
+    }
+
+    pub fn gradient(mut self, from_rgb: u32, to_rgb: u32, angle: u16) -> Self {
+        self.container.bg_color = Some(from_rgb);
+        self.container.gradient_to = Some(to_rgb);
+        self.container.gradient_angle = angle;
         self
     }
 
@@ -1629,6 +2257,15 @@ impl LayoutBuilder {
         self.container
             .children
             .push(SpecLayoutNode::Control(Box::new(ctrl)));
+        self
+    }
+
+    /// Append a pre-built [`BuiltControl`] inside this layout container (preserving synthesized handlers).
+    pub fn add_control(mut self, built: BuiltControl) -> Self {
+        self.synth_fns.extend(built.synth_fns);
+        self.container
+            .children
+            .push(SpecLayoutNode::Control(Box::new(built.control)));
         self
     }
 
@@ -1762,6 +2399,39 @@ impl ControlBuilder {
         self
     }
 
+    pub fn bg_transparent(mut self, transparent: bool) -> Self {
+        self.ctrl.bg_transparent = transparent;
+        self
+    }
+
+    pub fn border_color(mut self, rgb: u32) -> Self {
+        self.ctrl.border_color = Some(rgb);
+        self
+    }
+
+    pub fn gradient(mut self, from_rgb: u32, to_rgb: u32, angle: u16) -> Self {
+        self.ctrl.bg_color = Some(from_rgb);
+        self.ctrl.gradient_to = Some(to_rgb);
+        self.ctrl.gradient_angle = angle;
+        self
+    }
+
+    pub fn margin(mut self, edges: SpecEdges) -> Self {
+        self.ctrl.margin = Some(edges);
+        self
+    }
+
+    pub fn min_size(mut self, min_width: i16, min_height: i16) -> Self {
+        self.ctrl.min_width = min_width;
+        self.ctrl.min_height = min_height;
+        self
+    }
+
+    pub fn flags(mut self, flags: u32) -> Self {
+        self.ctrl.flags = flags;
+        self
+    }
+
     pub fn src(mut self, path: impl Into<PathBuf>, fit: ImageFitSpec) -> Self {
         self.ctrl.src = Some(path.into());
         self.ctrl.fit = fit;
@@ -1819,6 +2489,27 @@ impl ControlBuilder {
         });
         self.ctrl.on_change = Some(name);
         self
+    }
+
+    pub fn build_bundle(self) -> BuiltControl {
+        BuiltControl {
+            control: self.ctrl,
+            synth_fns: self.synth_fns,
+        }
+    }
+
+    pub fn into_parts(self) -> (SpecCustomControl, Vec<SpecFunction>) {
+        (self.ctrl, self.synth_fns)
+    }
+
+    pub fn try_build(self) -> Result<SpecCustomControl, SpecError> {
+        if !self.synth_fns.is_empty() {
+            return Err(SpecError::Lower(format!(
+                "ControlBuilder::try_build cannot drop {} synthesized function(s); use build_bundle() + add_control() or into_parts()",
+                self.synth_fns.len()
+            )));
+        }
+        Ok(self.ctrl)
     }
 
     pub fn build(self) -> SpecCustomControl {

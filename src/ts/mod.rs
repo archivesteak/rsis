@@ -9,7 +9,8 @@
 pub mod dts;
 pub mod error;
 pub mod eval;
-pub mod lower_vm;
+pub mod lower;
+pub use lower as lower_vm;
 
 use std::path::{Path, PathBuf};
 
@@ -133,8 +134,9 @@ export default defineInstaller(cfg);
         assert!(spec.compression.solid);
         assert_eq!(spec.compression.level, Some(6));
         assert_eq!(spec.files.len(), 2);
+        assert_eq!(spec.files[0].inline_text.as_deref(), Some("content:nova.txt"));
         assert_eq!(
-            spec.files[0].inline_bytes.as_deref(),
+            spec.files[0].effective_inline_bytes().as_deref(),
             Some(b"content:nova.txt".as_slice())
         );
         assert_eq!(spec.files[0].dest, "$INSTDIR\\bin\\nova.txt");
@@ -362,7 +364,7 @@ export default defineInstaller({
         // Lower full TS-derived InstallerSpec all the way into BuildUnit -> RsisManifest -> VmModule!
         let unit = lower_spec_with_base_dir(&spec, None).expect("lower TS spec into BuildUnit");
         assert!(!unit.install_manifest.vm.functions.is_empty());
-        let encoded = unit.install_manifest.encode();
+        let encoded = unit.install_manifest.encode().expect("encode manifest");
         let decoded = rsis_core::vm::RsisManifest::decode(&encoded).expect("manifest roundtrip");
         assert_eq!(decoded, unit.install_manifest);
     }

@@ -5,12 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Standalone pure-Rust NSIS (.nsi/.nsh) lexer, preprocessor, parser, .nlf localization engine, and structured InstallerIr frontend"
 keywords = ["nsis", "nsi", "installer", "parser", "compiler"]
 categories = ["parser-implementations", "compilers", "localization"]
 
 [dependencies]
-pe-rs.workspace = true
+pe-rs = { workspace = true, features = ["serde"] }
 rsis-core = { workspace = true, default-features = false, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

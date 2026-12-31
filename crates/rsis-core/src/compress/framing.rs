@@ -42,8 +42,11 @@ pub const CHUNK_LEN_MASK_64: u64 = !COMPRESSED_FLAG_64;
 /// Exact byte size of a non-solid 64-bit chunk header (`16` bytes).
 pub const CHUNK_HEADER_SIZE: usize = 16;
 
-/// Hard safety cap on a single chunk's uncompressed or stored length (`2 GiB`).
+/// Hard safety cap on an in-memory (`Vec<u8>`) chunk's uncompressed or stored length (`2 GiB`).
 pub const MAX_CHUNK_LEN: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Wire-format maximum length for streaming 64-bit chunks and solid entries (full 63-bit cap).
+pub const MAX_STREAM_CHUNK_LEN: u64 = CHUNK_LEN_MASK_64;
 
 /// Policy controlling whether non-solid chunks are stored compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,9 +84,9 @@ impl ChunkHeader {
         let compressed = (stored_and_flag & COMPRESSED_FLAG_64) != 0;
         let stored_len = stored_and_flag & CHUNK_LEN_MASK_64;
 
-        if uncompressed_len > MAX_CHUNK_LEN || stored_len > MAX_CHUNK_LEN {
+        if uncompressed_len > MAX_STREAM_CHUNK_LEN || stored_len > MAX_STREAM_CHUNK_LEN {
             return Err(CompressError::size_overflow(
-                "chunk length exceeds MAX_CHUNK_LEN (2 GiB)",
+                "chunk length exceeds 63-bit wire cap (MAX_STREAM_CHUNK_LEN)",
             ));
         }
         if !compressed && stored_len != uncompressed_len {
@@ -101,9 +104,9 @@ impl ChunkHeader {
 
     /// Encode this chunk header into 16 little-endian bytes.
     pub fn to_le_bytes(self) -> Result<[u8; CHUNK_HEADER_SIZE]> {
-        if self.uncompressed_len > MAX_CHUNK_LEN || self.stored_len > MAX_CHUNK_LEN {
+        if self.uncompressed_len > MAX_STREAM_CHUNK_LEN || self.stored_len > MAX_STREAM_CHUNK_LEN {
             return Err(CompressError::size_overflow(
-                "chunk length exceeds MAX_CHUNK_LEN (2 GiB)",
+                "chunk length exceeds 63-bit wire cap (MAX_STREAM_CHUNK_LEN)",
             ));
         }
         if !self.compressed && self.stored_len != self.uncompressed_len {
@@ -165,6 +168,7 @@ impl<W: Write> StreamEncoder<W> {
         options: &CompressOptions,
         expected_len: Option<u64>,
     ) -> Result<Self> {
+        let _ = expected_len;
         match options.method {
             CompressionMethod::None => Ok(Self::None(writer)),
             #[cfg(feature = "codec-zstd")]
@@ -251,15 +255,39 @@ impl<R: Read> StreamDecoder<R> {
         }
     }
 
+    /// Returns `true` if unconsumed input bytes remain in a codec's internal read-ahead buffer.
+    #[inline]
+    pub fn has_buffered_trailing_input(&self) -> bool {
+        match self {
+            Self::None(_) => false,
+            #[cfg(feature = "codec-zstd")]
+            Self::Zstd(r) => r.has_buffered_trailing_input(),
+            #[cfg(feature = "codec-lzma")]
+            Self::Lzma(_) => false,
+        }
+    }
+
+    /// Unwrap and return `(inner_reader, has_buffered_trailing_input)` so chunk framers can
+    /// reject trailing unconsumed bytes in both Zstd and LZMA read-ahead buffers (`CORE-002`).
+    pub fn into_inner_and_has_trailing(self) -> (R, bool) {
+        match self {
+            Self::None(r) => (r, false),
+            #[cfg(feature = "codec-zstd")]
+            Self::Zstd(r) => {
+                let has_trailing = r.has_buffered_trailing_input();
+                (r.into_inner(), has_trailing)
+            }
+            #[cfg(feature = "codec-lzma")]
+            Self::Lzma(r) => {
+                let (inner, rem) = r.into_parts();
+                (inner, !rem.is_empty())
+            }
+        }
+    }
+
     /// Unwrap and return the underlying reader.
     pub fn into_inner(self) -> R {
-        match self {
-            Self::None(r) => r,
-            #[cfg(feature = "codec-zstd")]
-            Self::Zstd(r) => r.into_inner(),
-            #[cfg(feature = "codec-lzma")]
-            Self::Lzma(r) => r.into_inner(),
-        }
+        self.into_inner_and_has_trailing().0
     }
 }
 
@@ -432,6 +460,27 @@ pub fn decompress_chunk_to_writer<R: Read, W: Write>(
             "decompressed chunk shorter than declared uncompressed_len",
         ));
     }
+    let (mut limited, has_buffered) = decoder.into_inner_and_has_trailing();
+    if has_buffered {
+        return Err(CompressError::invalid_data(
+            "trailing bytes after compressed chunk payload",
+        ));
+    }
+    if limited.limit() != 0 {
+        // Distinguish truncated input from extra trailing bytes after codec EOF while ensuring
+        // sequential callers (`NonSolidReader::read_chunk`) never desynchronize.
+        let mut probe = [0u8; 1];
+        let n = match limited.read(&mut probe) {
+            Ok(n) => n,
+            Err(e) => return Err(map_read_error(e)),
+        };
+        if n > 0 {
+            return Err(CompressError::invalid_data(
+                "trailing bytes after compressed chunk payload",
+            ));
+        }
+        return Err(CompressError::UnexpectedEof);
+    }
     Ok(written)
 }
 
@@ -447,6 +496,11 @@ pub fn decompress_chunk_with_consumed(
     method: CompressionMethod,
 ) -> Result<(Vec<u8>, usize)> {
     let header = parse_chunk_header(chunk)?;
+    if header.uncompressed_len > MAX_CHUNK_LEN || header.stored_len > MAX_CHUNK_LEN {
+        return Err(CompressError::size_overflow(
+            "chunk length exceeds in-memory MAX_CHUNK_LEN (2 GiB)",
+        ));
+    }
     let total_u64 = header
         .total_len()
         .ok_or_else(|| CompressError::size_overflow("chunk total length overflow"))?;
@@ -553,6 +607,11 @@ impl<R: Read> NonSolidReader<R> {
         let Some(header) = read_chunk_header_opt(&mut self.inner)? else {
             return Ok(None);
         };
+        if header.uncompressed_len > MAX_CHUNK_LEN || header.stored_len > MAX_CHUNK_LEN {
+            return Err(CompressError::size_overflow(
+                "chunk length exceeds in-memory MAX_CHUNK_LEN (2 GiB)",
+            ));
+        }
         let chunk_total = header
             .total_len()
             .ok_or_else(|| CompressError::size_overflow("chunk total length overflow"))?;
@@ -592,6 +651,11 @@ impl<R: Read + Seek> NonSolidReader<R> {
     pub fn read_chunk_at(&mut self, offset: u64) -> Result<Vec<u8>> {
         self.inner.seek(SeekFrom::Start(offset))?;
         let header = read_chunk_header_opt(&mut self.inner)?.ok_or(CompressError::UnexpectedEof)?;
+        if header.uncompressed_len > MAX_CHUNK_LEN || header.stored_len > MAX_CHUNK_LEN {
+            return Err(CompressError::size_overflow(
+                "chunk length exceeds in-memory MAX_CHUNK_LEN (2 GiB)",
+            ));
+        }
         let cap = usize::try_from(header.uncompressed_len)
             .unwrap_or(0)
             .min(16 * 1024 * 1024);
@@ -661,9 +725,9 @@ impl<W: Write> SolidStreamWriter<W> {
     /// Stream an entry of known `len` bytes from `reader` into the solid stream and return its
     /// uncompressed offset.
     pub fn write_entry_from_reader<R: Read>(&mut self, mut reader: R, len: u64) -> Result<u64> {
-        if len > MAX_CHUNK_LEN {
+        if len > MAX_STREAM_CHUNK_LEN {
             return Err(CompressError::size_overflow(
-                "solid entry length exceeds MAX_CHUNK_LEN",
+                "solid entry length exceeds MAX_STREAM_CHUNK_LEN",
             ));
         }
         let offset = self.uncompressed_written;
@@ -679,7 +743,7 @@ impl<W: Write> SolidStreamWriter<W> {
         let mut remaining = len;
         let mut buf = [0u8; 16 * 1024];
         while remaining > 0 {
-            let want = (remaining as usize).min(buf.len());
+            let want = remaining.min(buf.len() as u64) as usize;
             let n = match reader.read(&mut buf[..want]) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -777,9 +841,9 @@ impl<R: Read> SolidStreamReader<R> {
         let Some(len_u64) = read_u64_le_opt(&mut self.decoder)? else {
             return Ok(None);
         };
-        if len_u64 > MAX_CHUNK_LEN {
+        if len_u64 > MAX_STREAM_CHUNK_LEN {
             return Err(CompressError::size_overflow(
-                "solid entry length exceeds MAX_CHUNK_LEN",
+                "solid entry length exceeds MAX_STREAM_CHUNK_LEN",
             ));
         }
         let entry_total = 8u64
@@ -793,7 +857,7 @@ impl<R: Read> SolidStreamReader<R> {
         let mut remaining = len_u64;
         let mut buf = [0u8; 16 * 1024];
         while remaining > 0 {
-            let want = (remaining as usize).min(buf.len());
+            let want = remaining.min(buf.len() as u64) as usize;
             let n = match self.decoder.read(&mut buf[..want]) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -813,7 +877,7 @@ impl<R: Read> SolidStreamReader<R> {
     pub fn skip_bytes(&mut self, mut count: u64) -> Result<()> {
         let mut buf = [0u8; 16 * 1024];
         while count > 0 {
-            let want = (count as usize).min(buf.len());
+            let want = count.min(buf.len() as u64) as usize;
             let n = match self.decoder.read(&mut buf[..want]) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

@@ -11,6 +11,7 @@ pub mod dialog;
 pub mod error;
 pub mod icon;
 pub mod manifest;
+#[cfg(feature = "mui2")]
 pub mod mui2;
 #[allow(clippy::module_inception)]
 pub mod pe;
@@ -44,6 +45,7 @@ pub use manifest::{
     DpiAware, ExecutionLevel, LongPathAware, ManifestBuilder, SupportedOs, DEFAULT_RSIS_VERSION,
     GUID_WIN_10, GUID_WIN_7, GUID_WIN_8, GUID_WIN_8_1, GUID_WIN_VISTA, RT_MANIFEST_ID,
 };
+#[cfg(feature = "mui2")]
 pub use mui2::{
     build_mui2_dialogs, build_mui2_dialogs_with_options, Mui2HeaderMode, IDC_FINISH_LINK,
     IDC_FINISH_README, IDC_FINISH_RUN,
@@ -54,9 +56,9 @@ pub use mui2::{
     IDD_MUI2_CUSTOM_HOST, IDD_MUI2_FINISH, IDD_MUI2_WELCOME,
 };
 pub use pe::{
-    calculate_pe_checksum, calculate_pe_checksum_auto, DataDirectory, DosHeader, FileHeader,
-    Machine, OptionalHeader, PeFile, PeFormat, PeHeaders, SectionHeader,
-    IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, IMAGE_DIRECTORY_ENTRY_BASERELOC,
+    calculate_pe_checksum, calculate_pe_checksum_auto, normalize_debug_directory_timestamps,
+    DataDirectory, DosHeader, FileHeader, Machine, OptionalHeader, PeFile, PeFormat, PeHeaders,
+    SectionHeader, StreamingPeChecksum, IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS, IMAGE_DIRECTORY_ENTRY_BASERELOC,
     IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, IMAGE_DIRECTORY_ENTRY_DEBUG,
     IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_EXPORT, IMAGE_DIRECTORY_ENTRY_IAT,
     IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
@@ -73,7 +75,8 @@ pub use pe::{
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE,
 };
 pub use resource::{
-    serialize_rsrc_section, ResourceDataEntry, ResourceDirectory, ResourceDirectoryEntry,
+    serialize_rsrc_section, try_serialize_rsrc_section, ResourceDataEntry, ResourceDirectory,
+    ResourceDirectoryEntry,
     ResourceEditor, ResourceEntryInfo, ResourceId, ResourceNode, ALL_LANG_ID, ANY_LANG_ID,
     DEFAULT_LANG_ID, IDB_BITMAP1, IDD_DIR, IDD_INST, IDD_INSTFILES, IDD_LICENSE, IDD_LICENSE_FSCB,
     IDD_LICENSE_FSRB, IDD_SELCOM, IDD_UNINST, IDD_VERIFY, IDI_ICON2, INVALID_LANG_ID,

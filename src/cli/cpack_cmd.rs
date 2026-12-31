@@ -14,7 +14,7 @@ use crate::cli::error::{CliError, Result};
 use crate::cli::init_cmd::RSIS_SCHEMA_FILENAME;
 use crate::cli::paths::{resolve_nsis_dir, resolve_output_path, resolve_stub_dir};
 use crate::compiler::CompileOptions;
-use crate::cpack::{from_cpack_file, CPackOptions};
+use crate::cpack::{from_cpack_file_with_warnings, CPackOptions};
 use crate::ir::FrontendOptions;
 use crate::nsi::compiler::resolve_source_date_epoch;
 use crate::spec::{lower_spec_with_base_dir, to_toml_pretty};
@@ -32,7 +32,7 @@ pub fn run_cpack(args: CpackArgs) -> Result<()> {
         arch: args.arch.map(Into::into),
     };
 
-    let mut spec = from_cpack_file(&args.input, &cpack_opts)?;
+    let (mut spec, cpack_warnings) = from_cpack_file_with_warnings(&args.input, &cpack_opts)?;
 
     let solid_override = if args.solid {
         Some(true)
@@ -57,6 +57,21 @@ pub fn run_cpack(args: CpackArgs) -> Result<()> {
     };
     apply_spec_overrides(&mut spec, &ov);
     spec.validate()?;
+
+    let mut warnings = Vec::new();
+    for cw in cpack_warnings {
+        let msg = format!("warning: {cw}");
+        if !args.json {
+            eprintln!("{msg}");
+        }
+        warnings.push(msg);
+    }
+    if args.warnings_as_errors && !warnings.is_empty() {
+        return Err(CliError::warnings_as_errors_with_details(
+            warnings,
+            "--warnings-as-errors",
+        ));
+    }
 
     // `--emit-spec`: output the generated TOML InstallerSpec instead of compiling a PE binary.
     if let Some(ref emit_path) = args.emit_spec {
@@ -96,12 +111,14 @@ pub fn run_cpack(args: CpackArgs) -> Result<()> {
     let unit = lower_spec_with_base_dir(&spec, effective_base)?;
 
     let nsis_dir = resolve_nsis_dir(None, None);
+    // Anchor relative CPack `packageFileName` outputs to cwd (not the `--merge` overlay directory)
+    // unless `-o`/`--out` was explicitly specified.
     let out_path = resolve_output_path(
         args.out.as_deref(),
         &unit.config.out_file,
-        Some(&args.input),
-        effective_base,
-        false,
+        None,
+        None,
+        true,
         nsis_dir.as_deref(),
     );
     let mut compile_opts = CompileOptions::new().with_out_path(out_path);
@@ -125,7 +142,6 @@ pub fn run_cpack(args: CpackArgs) -> Result<()> {
     let codec_label = unit.config.compression.as_str().to_string();
     let solid = unit.config.solid;
 
-    let mut warnings = Vec::new();
     let report = compile_with_warning_gate(
         unit,
         &compile_opts,

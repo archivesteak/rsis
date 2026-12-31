@@ -8,7 +8,7 @@ use crate::error::{CallFrame, NsiError, Result, SourceSpan};
 use crate::lexer::{split_physical_lines, CharsetSpec, LineParser};
 use crate::plugins::PluginTarget;
 use crate::preproc::{
-    resolve_path_ci_fallback, MacroDef, MAX_INCLUDE_DEPTH, MAX_MACRO_DEPTH,
+    resolve_path_ci_fallback, MacroDef, MAX_INCLUDE_COUNT, MAX_INCLUDE_DEPTH, MAX_MACRO_DEPTH,
     MAX_MACRO_INVOCATIONS, MAX_TOTAL_MACRO_INVOCATIONS,
 };
 use crate::tokens::TokenId;
@@ -48,14 +48,14 @@ impl NsiCompiler {
                     "!else: else already used in current if block",
                 ));
             }
-            if block.has_execed {
-                block.ignore = true;
-                return Ok(true);
-            }
             if line.num_tokens() == 1 {
-                block.ignore = !block.ignore;
-                block.has_execed = true;
                 block.else_used = true;
+                if block.has_execed {
+                    block.ignore = true;
+                } else {
+                    block.ignore = !block.ignore;
+                    block.has_execed = true;
+                }
                 return Ok(true);
             }
             line.eat_token();
@@ -66,7 +66,7 @@ impl NsiCompiler {
                     format!("!else {sub}: missing condition"),
                 ));
             }
-            id = if sub.eq_ignore_ascii_case("if") {
+            let sub_id = if sub.eq_ignore_ascii_case("if") {
                 TokenId::PIf
             } else if sub.eq_ignore_ascii_case("ifdef") {
                 TokenId::PIfDef
@@ -82,6 +82,11 @@ impl NsiCompiler {
                     format!("!else: invalid keyword '{sub}'"),
                 ));
             };
+            if block.has_execed {
+                block.ignore = true;
+                return Ok(true);
+            }
+            id = sub_id;
             from_else = true;
         }
 
@@ -221,6 +226,13 @@ impl NsiCompiler {
                         format!("!include: too many levels of includes ({MAX_INCLUDE_DEPTH} max)"),
                     ));
                 }
+                self.pp.include_count += 1;
+                if self.pp.include_count > MAX_INCLUDE_COUNT {
+                    return Err(NsiError::preproc(
+                        span.clone(),
+                        format!("!include: exceeded maximum total includes ({MAX_INCLUDE_COUNT})"),
+                    ));
+                }
                 self.pp.include_depth += 1;
                 self.pp.call_stack.push(CallFrame::new(
                     span.file.clone(),
@@ -248,7 +260,7 @@ impl NsiCompiler {
             return Ok(());
         }
 
-        let files = self.pp.resolve_include_files(target);
+        let files = self.pp.resolve_include_files_checked(target, span)?;
         if files.is_empty() {
             if required {
                 return Err(NsiError::FileNotFound {
@@ -334,8 +346,9 @@ impl NsiCompiler {
                     break;
                 }
                 if first.eq_ignore_ascii_case("!macro") {
+                    let inner_span = SourceSpan::new(span.file.clone(), *cursor);
                     return Err(NsiError::Macro {
-                        span: span.clone(),
+                        span: inner_span,
                         message: "can't define a macro inside a macro".into(),
                     });
                 }

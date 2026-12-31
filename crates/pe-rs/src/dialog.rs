@@ -1,3 +1,4 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::{BinaryReader, BinaryWriter};
@@ -96,7 +97,8 @@ pub const ALL_UI_DIALOG_MAPPINGS: &[(u16, u16)] = &[
 
 /// Variable-length `sz_Or_Ord` field in a Win32 dialog template: empty (`0x0000`),
 /// ordinal (`0xFFFF, id`), or NUL-terminated UTF-16LE string.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum DialogStringOrId {
     #[default]
     None,
@@ -164,7 +166,8 @@ impl DialogStringOrId {
 }
 
 /// Control item inside a [`DialogTemplate`] (`DLGITEMTEMPLATE` / `DLGITEMTEMPLATEEX`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DialogItemTemplate {
     /// Help ID (extended dialog templates only).
     pub help_id: u32,
@@ -183,7 +186,8 @@ pub struct DialogItemTemplate {
 }
 
 /// Position for `AddBrandingImage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum BrandingPosition {
     Top,
     Left,
@@ -195,7 +199,8 @@ pub enum BrandingPosition {
 ///
 /// Parses and serializes both standard `DLGTEMPLATE` and extended `DLGTEMPLATEEX`
 /// (`dlgVer == 1`, `signature == 0xFFFF`) Win32 dialog resources.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DialogTemplate {
     pub extended: bool,
     /// Help ID (`DLGTEMPLATEEX` only).
@@ -467,9 +472,8 @@ impl DialogTemplate {
 
     /// Serializes the dialog template back to raw Win32 `DLGTEMPLATE` / `DLGTEMPLATEEX` bytes,
     /// upgrading any legacy `RichEdit20A` control class to Unicode `RichEdit20W`.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.try_to_bytes()
-            .expect("dialog template item count and creation_data fit in u16")
     }
 
     #[inline]
@@ -808,8 +812,8 @@ pub fn copy_ui_dialogs_with_options(
             branding_image_id = dlg.find_branding_image_id();
         }
 
-        let serialized = dlg.to_bytes();
-        target_pe.update_resource(RT_DIALOG, dst_id, target_lang, serialized);
+        let serialized = dlg.to_bytes()?;
+        target_pe.update_resource(RT_DIALOG, dst_id, target_lang, serialized)?;
         copied_count += 1;
     }
 
@@ -835,8 +839,8 @@ pub fn apply_font_to_dialogs(
         };
         let mut dlg = DialogTemplate::parse(raw)?;
         dlg.set_font(face_name, font_size);
-        let bytes = dlg.to_bytes();
-        target_pe.update_resource(RT_DIALOG, dlg_id, lang_id, bytes);
+        let bytes = dlg.to_bytes()?;
+        target_pe.update_resource(RT_DIALOG, dlg_id, lang_id, bytes)?;
         updated += 1;
     }
     Ok(updated)

@@ -7,8 +7,9 @@ use indexmap::IndexSet;
 use rsis_core::common::ExecFlagId;
 use crate::ascii_ci::{AsciiCi, AsciiCiRef};
 use crate::ir::{
-    CallTarget, FlagValue, FunctionIr, IntOpKind, IntWidth, IrInstruction, IrStmt, JumpTarget,
-    MessageBoxFlags, MessageBoxReturn, PushPopOp, StringExpr, VarRef,
+    CallTarget, FlagValue, FunctionIr, IntOpKind, IntWidth, IrBlockKey, IrDebugSpans,
+    IrInstruction, IrStmt, JumpTarget, MessageBoxFlags, MessageBoxReturn, PushPopOp, StringExpr,
+    VarRef,
 };
 use crate::error::{NsiError, Result, SourceSpan};
 
@@ -118,7 +119,10 @@ pub(super) fn resolve_relative_jumps(
     mut stmts: Vec<CodeStmt>,
     next_label_id: &mut usize,
     existing_labels: &mut IndexSet<AsciiCi>,
-    span: &SourceSpan,
+    fallback_span: &SourceSpan,
+    spans: &mut IrDebugSpans,
+    is_uninstall: bool,
+    block: &IrBlockKey,
 ) -> Result<Vec<IrStmt>> {
     let mut logical_positions: Vec<usize> = Vec::new();
     let mut stmt_to_logical: Vec<Option<usize>> = vec![None; stmts.len()];
@@ -143,12 +147,18 @@ pub(super) fn resolve_relative_jumps(
     let mut labels_before: HashMap<usize, String> = HashMap::new();
 
     for (idx, stmt) in stmts.iter_mut().enumerate() {
-        let CodeStmt::Inst { ref mut inst, .. } = stmt else {
+        let CodeStmt::Inst {
+            ref mut inst,
+            ref span,
+            ..
+        } = stmt
+        else {
             continue;
         };
         let Some(cur_logical) = stmt_to_logical[idx] else {
             continue;
         };
+        let blame_span = span.as_ref().unwrap_or(fallback_span);
 
         let mut resolve_delta = |delta: i32| -> Result<String> {
             let dest_logical = (cur_logical as i64)
@@ -157,7 +167,7 @@ pub(super) fn resolve_relative_jumps(
                 .filter(|&d| d <= total_logical)
                 .ok_or_else(|| {
                     NsiError::invalid_arg(
-                        span.clone(),
+                        blame_span.clone(),
                         "relative jump",
                         format!(
                             "relative jump {delta:+} from instruction #{cur_logical} is out of bounds (0..={total_logical})"
@@ -188,13 +198,25 @@ pub(super) fn resolve_relative_jumps(
     }
 
     let mut out = Vec::with_capacity(stmts.len() + labels_before.len());
+    let mut inst_idx = 0usize;
     for (idx, stmt) in stmts.into_iter().enumerate() {
         if let Some(lbl) = labels_before.get(&idx) {
             out.push(IrStmt::Label(lbl.clone()));
         }
         match stmt {
-            CodeStmt::Label(l) => out.push(IrStmt::Label(l)),
-            CodeStmt::Inst { inst, .. } => out.push(IrStmt::Instruction(inst)),
+            CodeStmt::Label { name, span } => {
+                if let Some(s) = span {
+                    spans.record_label(is_uninstall, block.clone(), &name, s);
+                }
+                out.push(IrStmt::Label(name));
+            }
+            CodeStmt::Inst { inst, span, .. } => {
+                if let Some(s) = span {
+                    spans.record_instruction(is_uninstall, block.clone(), inst_idx, s);
+                }
+                inst_idx += 1;
+                out.push(IrStmt::Instruction(inst));
+            }
         }
     }
     if let Some(lbl) = labels_before.get(&body_len) {

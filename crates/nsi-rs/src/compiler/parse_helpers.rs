@@ -249,22 +249,50 @@ pub(super) fn parse_layout_unit(raw: &str) -> Option<(u16, LayoutUnit)> {
     }
 }
 
-pub(super) fn parse_ctl_color(raw: &str, flags: &mut u32, sys_flag: u32) -> u32 {
-    if let Some(sys_part) = raw.strip_prefix("SYSCLR:") {
-        *flags |= sys_flag;
-        return match sys_part.to_ascii_uppercase().as_str() {
+pub(super) fn parse_ctl_color(
+    raw: &str,
+    flags: &mut u32,
+    sys_flag: u32,
+    span: &SourceSpan,
+) -> Result<u32> {
+    if starts_with_ignore_ascii_case(raw, "SYSCLR:") {
+        let sys_part = &raw[7..];
+        let color = match sys_part.to_ascii_uppercase().as_str() {
             "WINDOW" => 5,
             "WINDOWTEXT" => 8,
-            "3DFACE" => 15,
+            "3DFACE" | "BTNFACE" => 15,
             "BTNTEXT" => 18,
             "HIGHLIGHT" => 13,
             "HIGHLIGHTTEXT" => 14,
             "GRAYTEXT" => 17,
             "HOTLIGHT" => 26,
-            _ => parse_int(sys_part).unwrap_or(0) as u32,
+            _ => {
+                let idx = parse_int(sys_part).ok_or_else(|| {
+                    NsiError::invalid_arg(
+                        span.clone(),
+                        "SetCtlColors",
+                        format!("invalid system color '{raw}'"),
+                    )
+                })?;
+                u32::try_from(idx).map_err(|_| {
+                    NsiError::invalid_arg(
+                        span.clone(),
+                        "SetCtlColors",
+                        format!("negative system color index '{raw}'"),
+                    )
+                })?
+            }
         };
+        *flags |= sys_flag;
+        return Ok(color);
     }
-    parse_nsis_color(raw).unwrap_or(0)
+    parse_nsis_color(raw).ok_or_else(|| {
+        NsiError::invalid_arg(
+            span.clone(),
+            "SetCtlColors",
+            format!("invalid color '{raw}' (expected 6-digit hex RRGGBB or SYSCLR:<name|index>)"),
+        )
+    })
 }
 
 pub(super) fn parse_resource_type_id(raw: &str) -> ResourcePatchId {

@@ -24,7 +24,7 @@ const CALLBACK_KEYS = [
  * Closure capture note:
  * - Zero-Node `rsis build installer.ts` compiles via RSIS's embedded `oxc` compiler and
  *   statically captures referenced outer `const` bindings.
- * - Node.js / Bun `@rsis/sdk` serializes inline JS callback functions via `fn.toString()`,
+ * - Node.js / Bun `rsis-sdk` serializes inline JS callback functions via `fn.toString()`,
  *   which cannot capture lexical outer variables automatically. Use
  *   `scriptBlock(fn, { MY_CONST })` (or `ctx.vars.*` / `script(...)`) whenever a callback
  *   needs values from the enclosing JS/TS scope.
@@ -56,7 +56,7 @@ export function defineLanguage(language) {
 /**
  * Create a portable `{ "$script": "...", params?, bindings? }` block from a JS/TS function or code string.
  *
- * Use this in Node.js / Bun `@rsis/sdk` whenever a callback references outer JS/TS constants:
+ * Use this in Node.js / Bun `rsis-sdk` whenever a callback references outer JS/TS constants:
  * because `fn.toString()` strips lexical closures, pass `{ MY_CONST }` (or
  * `{ params: [...], bindings: { MY_CONST } }`) so RSIS inlines them as compile-time constants.
  * (By contrast, zero-Node `rsis build installer.ts` captures outer `const`s statically via `oxc`.)
@@ -98,6 +98,10 @@ function clonePlain(value) {
   if (value === null || value === undefined) return value;
   if (isExprNode(value)) return value.toJson();
   if (isScriptBuilder(value)) return value.toStmts();
+  if (value instanceof Uint8Array) return Array.from(value);
+  if (ArrayBuffer.isView(value)) {
+    return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
   if (Array.isArray(value)) return value.map(clonePlain);
   if (typeof value === "object") {
     const out = {};
@@ -201,9 +205,11 @@ function normalizeControl(ctrl) {
 
 function normalizeLayoutNode(node) {
   if (!node || typeof node !== "object") return node;
-  if (Array.isArray(node.children)) {
+  if ("type" in node && !("kind" in node)) {
     const out = clonePlain(node);
-    out.children = node.children.map(normalizeLayoutNode);
+    if (Array.isArray(node.children)) {
+      out.children = node.children.map(normalizeLayoutNode);
+    }
     return out;
   }
   return normalizeControl(node);
@@ -213,9 +219,12 @@ function normalizePage(page) {
   if (!page || typeof page !== "object") return page;
   const out = clonePlain(page);
 
-  // Harmonize `pre`/`show`/`leave` aliases from `rsis.d.ts` onto `onCreate`/`onShow`/`onLeave`.
+  // Harmonize `pre`/`show`/`leave` and snake_case `on_create`/`on_show`/`on_leave` aliases onto `onCreate`/`onShow`/`onLeave`.
   if (page.onCreate !== undefined) {
     out.onCreate = normalizeScriptSlot(page.onCreate);
+  } else if (page.on_create !== undefined) {
+    out.onCreate = normalizeScriptSlot(page.on_create);
+    delete out.on_create;
   } else if (page.pre !== undefined) {
     out.onCreate = normalizeScriptSlot(page.pre);
     delete out.pre;
@@ -223,6 +232,9 @@ function normalizePage(page) {
 
   if (page.onShow !== undefined) {
     out.onShow = normalizeScriptSlot(page.onShow);
+  } else if (page.on_show !== undefined) {
+    out.onShow = normalizeScriptSlot(page.on_show);
+    delete out.on_show;
   } else if (page.show !== undefined) {
     out.onShow = normalizeScriptSlot(page.show);
     delete out.show;
@@ -230,6 +242,9 @@ function normalizePage(page) {
 
   if (page.onLeave !== undefined) {
     out.onLeave = normalizeScriptSlot(page.onLeave);
+  } else if (page.on_leave !== undefined) {
+    out.onLeave = normalizeScriptSlot(page.on_leave);
+    delete out.on_leave;
   } else if (page.leave !== undefined) {
     out.onLeave = normalizeScriptSlot(page.leave);
     delete out.leave;

@@ -1,3 +1,4 @@
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::binary::BinaryReader;
@@ -12,7 +13,8 @@ pub const BITMAP_CORE_HEADER_SIZE: u32 = 12;
 pub const BITMAP_INFO_HEADER_SIZE: u32 = 40;
 
 /// Parsed BMP DIB header dimensions and bit-depth metadata (matching `BinInterop.cpp::GENERICIMAGEINFO`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BmpInfo {
     pub header_size: u32,
     pub width: u32,
@@ -198,7 +200,7 @@ impl BitmapEditor {
         }
 
         let rsrc_bytes = bmp_bytes[BITMAP_FILE_HEADER_SIZE..].to_vec();
-        editor.update_resource(RT_BITMAP, res_id, lang_id, rsrc_bytes);
+        editor.update_resource(RT_BITMAP, res_id, lang_id, rsrc_bytes)?;
         Ok(info)
     }
 
