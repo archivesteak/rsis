@@ -59,6 +59,11 @@ keywords = ["installer", "windows", "nsis", "zstd", "packaging"]
 categories = ["command-line-utilities", "development-tools", "os", "compression"]
 exclude = ["/cmake", "/sdk", "/tests"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
 [[bin]]
 name = "rsis"
 path = "src/main.rs"

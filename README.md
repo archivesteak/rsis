@@ -4,7 +4,7 @@
 
 # RSIS
 
-RSIS (Rustsoft Scriptable Install System) is a pure-Rust Windows installer builder with classic Win32 / MUI2 styling. Write your installer directly in Rust, TypeScript (no Node required), C#, Go, Python, C/C++ (CMake), Kotlin, or TOML, with no separate scripting language to learn.
+RSIS (Rustsoft Scriptable Install System) is a pure-Rust Windows installer builder with classic Win32 / MUI2 styling. Write your installer directly in Rust, TypeScript (no Node required), C#, Go, Python, C/C++ (CMake), Kotlin, Blood, or TOML, with no separate scripting language to learn.
 
 [Quick start](#quick-start) · [Authoring](#authoring) · [Workspace](#workspace) · [Security](#security) · [Building](#building) · [License](#license)
 
@@ -25,7 +25,7 @@ cargo build --release --bin rsis
 .\target\release\rsis.exe build-stubs --out-dir .\target\stubs --arches x64,x86 --universal
 ```
 
-Create a starter project (templates: `toml`, `ts`, `rust`, `nsi`, `cmake`, `csharp`, `go`, `python`, `kotlin`, `gradle`):
+Create a starter project (templates: `toml`, `ts`, `rust`, `nsi`, `cmake`, `csharp`, `go`, `python`, `kotlin`, `gradle`, `blood`):
 
 ```powershell
 rsis init .\my-ts-installer --template ts --name "MyApp"
@@ -75,6 +75,7 @@ Every SDK targets the shared [`rsis-sdk/v1`](sdk/PROTOCOL.md) protocol (`rsis sd
 | Python | [`sdk/python/README.md`](sdk/python/README.md) | `python` |
 | C / C++ (CMake) | [`cmake/README.md`](cmake/README.md) (DSL + CPack External `1.0`) | `cmake` |
 | Kotlin / Gradle | [`sdk/kotlin/README.md`](sdk/kotlin/README.md) | `kotlin`, `gradle` |
+| Blood | [`sdk/blood/README.md`](sdk/blood/README.md) | `blood` |
 | TOML | `installer.toml` + Draft 2020-12 JSON Schema (`rsis schema`) | `toml` |
 | NSIS (legacy) | [`crates/nsi-rs`](crates/nsi-rs) (`.nsi` / `.nsh` / `.nlf`) | `nsi` |
 

@@ -119,6 +119,16 @@ pub fn plan_init_files(template: InitTemplateArg, app_name: &str) -> Result<Vec<
                 content: render_gradle_build(safe_name, &exe_slug),
             },
         ],
+        InitTemplateArg::Blood => vec![
+            GeneratedFile {
+                relative_path: "package.blood".to_string(),
+                content: render_blood_package(&exe_slug),
+            },
+            GeneratedFile {
+                relative_path: "main.blood".to_string(),
+                content: render_blood_template(safe_name, &exe_slug),
+            },
+        ],
     };
 
     Ok(files)
@@ -906,6 +916,94 @@ rsis {{
                 ui.detailPrint("Installing {kt_name}...")
             }}
         }}
+    }}
+}}
+"#
+    )
+}
+
+fn render_blood_pkg_ident(slug: &str) -> String {
+    let mut out = String::with_capacity(slug.len() + 10);
+    for ch in slug.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+        out.insert_str(0, "app_");
+    }
+    out.push_str("_installer");
+    out
+}
+
+fn blood_string_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("$$"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_blood_package(slug: &str) -> String {
+    let pkg = render_blood_pkg_ident(slug);
+    format!(
+        r#"Package {{
+    name: "{pkg}"
+    entry: "{pkg}.main"
+    caps: [.Process, .Env, .Fs, .Stdio]
+    deps: [
+        Dep {{
+            name: "rsis"
+            source: .Git {{
+                url: "https://github.com/archivesteak/rsis.git"
+                tag: "v0.1.0"
+                path: "sdk/blood"
+            }}
+            caps: [.Process, .Env, .Fs]
+        }}
+    ]
+}}
+"#
+    )
+}
+
+fn render_blood_template(name: &str, slug: &str) -> String {
+    let pkg = render_blood_pkg_ident(slug);
+    let b_name = blood_string_escape(name);
+    let b_folder = blood_string_escape(&sanitize_install_folder(name));
+    format!(
+        r#"namespace {pkg}
+
+pub fn main() fails {{ rsis.Error, std.sys.IoError }} {{
+    provide {{ std.sys.Host }} {{
+        let inst = rsis.installer("{b_name}")
+        inst.id("com.example.{slug}")
+        inst.version("1.0.0")
+        inst.publisher("Acme Corp")
+        inst.out_file("{slug}-setup.exe")
+        inst.arch(.X64)
+        inst.install_dir("$$LOCALAPPDATA\\{b_folder}")
+        inst.auto_uninstall(true)
+        inst.section("Core") {{ mut s =>
+            s.read_only(true)
+            s.file_text("Hello from {b_name}\n", "$$INSTDIR\\README.txt")
+            s.steps {{ mut ctx =>
+                ctx.detail_print(rsis.Expr.str_val("Installing {b_name}..."))
+            }}
+        }}
+
+        let report = inst.build(rsis.RunOptions.default())?
+        std.sys.Stdio.write_out(std.bytes.of_str("Built ${{report.out_path}} (${{report.total_size}} bytes)\n").view_of())?
     }}
 }}
 "#

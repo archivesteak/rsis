@@ -1,0 +1,164 @@
+namespace rsis
+
+priv struct JsonObj {
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+}
+
+priv fn json_obj() -> JsonObj {
+    JsonObj { keys: [], values: [] }
+}
+
+priv fn json_bool(v: bool) -> std.json.Value {
+    std.json.Value.Bool { value: v }
+}
+
+priv fn json_i64(v: i64) -> std.json.Value {
+    std.json.Value.from_i64(v)
+}
+
+priv fn json_u64(v: u64) -> std.json.Value {
+    std.json.Value.from_u64(v)
+}
+
+priv fn json_str(v: str) -> std.json.Value {
+    std.json.Value.Str { value: v.clone() }
+}
+
+priv fn json_arr(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+priv fn json_str_arr(items: Vec<str>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for item in items {
+        vals.push(json_str(item))
+    }
+    json_arr(move vals)
+}
+
+priv fn json_u8_arr(bytes: Vec<u8>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for b in bytes {
+        vals.push(json_u64(b.to_u64()))
+    }
+    json_arr(move vals)
+}
+
+priv fn json_str_map(m: Map<str, str>) -> std.json.Value {
+    let obj = json_obj()
+    m.for_each { k, v =>
+        jo_str(mut obj, k, v)
+    }
+    jo_finish(move obj)
+}
+
+priv fn json_val_map(m: Map<str, std.json.Value>) -> std.json.Value {
+    let obj = json_obj()
+    m.for_each { k, v =>
+        jo_set(mut obj, k, v.clone())
+    }
+    jo_finish(move obj)
+}
+
+priv fn jo_set(mut o: JsonObj, key: str, move val: std.json.Value) {
+    o.keys.push(key.clone())
+    o.values.push(move val)
+}
+
+priv fn jo_str(mut o: JsonObj, key: str, val: str) {
+    jo_set(mut o, key, json_str(val))
+}
+
+priv fn jo_non_empty(mut o: JsonObj, key: str, val: str) {
+    if !val.is_empty() {
+        jo_set(mut o, key, json_str(val))
+    }
+}
+
+priv fn jo_bool(mut o: JsonObj, key: str, val: bool) {
+    jo_set(mut o, key, json_bool(val))
+}
+
+priv fn jo_i64(mut o: JsonObj, key: str, val: i64) {
+    jo_set(mut o, key, json_i64(val))
+}
+
+priv fn jo_u64(mut o: JsonObj, key: str, val: u64) {
+    jo_set(mut o, key, json_u64(val))
+}
+
+priv fn jo_some_str(mut o: JsonObj, key: str, val: Option<str>) {
+    if val is .Some(s) {
+        jo_set(mut o, key, json_str(s))
+    }
+}
+
+priv fn jo_some_bool(mut o: JsonObj, key: str, val: Option<bool>) {
+    if val is .Some(b) {
+        jo_set(mut o, key, json_bool(b))
+    }
+}
+
+priv fn jo_some_u16(mut o: JsonObj, key: str, val: Option<u16>) {
+    if val is .Some(n) {
+        jo_set(mut o, key, json_u64(n.to_u64()))
+    }
+}
+
+priv fn jo_some_u32(mut o: JsonObj, key: str, val: Option<u32>) {
+    if val is .Some(n) {
+        jo_set(mut o, key, json_u64(n.to_u64()))
+    }
+}
+
+priv fn jo_some_u64(mut o: JsonObj, key: str, val: Option<u64>) {
+    if val is .Some(n) {
+        jo_set(mut o, key, json_u64(n))
+    }
+}
+
+priv fn jo_some_i32(mut o: JsonObj, key: str, val: Option<i32>) {
+    if val is .Some(n) {
+        jo_set(mut o, key, json_i64(n.to_i64()))
+    }
+}
+
+priv fn jo_some_i64(mut o: JsonObj, key: str, val: Option<i64>) {
+    if val is .Some(n) {
+        jo_set(mut o, key, json_i64(n))
+    }
+}
+
+priv fn jo_finish(move o: JsonObj) -> std.json.Value {
+    std.json.Value.Object { keys: o.keys.items, values: o.values.items }
+}
+
+/// Encodes a `std.json.Value` as pretty-printed UTF-8 JSON.
+priv fn encode_value_pretty(v: std.json.Value) -> str {
+    let compact = v.encode()
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+/// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
+priv fn strip_utf8_bom(text: str) -> str {
+    if text.len() >= 3u64
+        && text.byte(0u64) == 0xEFu8
+        && text.byte(1u64) == 0xBBu8
+        && text.byte(2u64) == 0xBFu8
+    {
+        return text[3u64..text.len()].clone()
+    }
+    text.clone()
+}
+
+/// ASCII case-folding helper for collision-free VM function name registration.
+priv fn fold_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Encodes a finite `f64` as exact text via `std.json.Value.from_f64`.
+priv fn format_finite_f64(n: f64) -> str {
+    let v = std.json.Value.from_f64(n)
+    v.encode()
+}

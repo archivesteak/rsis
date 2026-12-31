@@ -1,0 +1,9 @@
+/// `rsis`: pure-Blood SDK for building, validating, and inspecting RSIS Windows installers
+/// over the versioned `rsis-sdk/v1` protocol. Zero FFI, zero `unsafe`, zero third-party deps.
+Package {
+    name: "rsis"
+    version: "0.1.0"
+    src: "."
+    caps: [.Process, .Env, .Fs]
+    test_caps: [.Process, .Env, .Fs, .Stdio]
+}

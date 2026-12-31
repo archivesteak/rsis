@@ -4,6 +4,8 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
     kotlin("jvm") version "2.3.20" apply false
+    id("com.vanniktech.maven.publish") version "0.34.0" apply false
+    id("com.gradle.plugin-publish") version "1.3.1" apply false
 }
 
 allprojects {

@@ -1,0 +1,261 @@
+namespace rsis
+
+test "request envelope matches rsis-sdk/v1 contract" {
+    let inst = rsis.installer("Acme App")
+    inst.id("com.acme.app")
+    inst.version("1.2.3")
+    inst.publisher("Acme Corp")
+    inst.out_file("acme-setup.exe")
+    inst.arch(.X64)
+    inst.install_dir(r#"$LOCALAPPDATA\Acme App"#)
+    inst.auto_uninstall(true)
+    inst.variable("CHANNEL", "stable")
+    inst.lang_string("WELCOME_MSG", LANG_ENGLISH_US, "Welcome to Acme")
+    inst.compression(Compression {
+        codec: .Some(.Zstd),
+        solid: .Some(true),
+        level: .Some(6u32),
+        dict_size_mb: .Some(8u32),
+    })
+    inst.section("Core") { mut s =>
+        s.read_only(true)
+        s.file_text("hello world\n", r#"$INSTDIR\README.txt"#)
+        s.file_bytes([0x4Du8, 0x5Au8], r#"$INSTDIR\stub.bin"#)
+        s.steps { mut ctx =>
+            ctx.detail_print(Expr.template(r#"Installing to $INSTDIR"#))
+            ctx.if_else(
+                Expr.is_admin(),
+                { mut t => t.reg_write(.Hklm, Expr.str_val("Software\\Acme"), Expr.str_val("Channel"), .Sz, Expr.var("CHANNEL")) },
+                { mut e => e.ini_write(Expr.template(r#"$INSTDIR\config.ini"#), Expr.str_val("App"), Expr.str_val("Channel"), Expr.var("CHANNEL")) },
+            )
+        }
+    }
+
+    let raw = inst.to_request_json(RunOptions {
+        reproducible: true,
+        warnings_as_errors: true,
+    })
+    let dom = std.json.Value.parse(raw)?
+    assert dom.get("protocol")?.as_str() == .Some("rsis-sdk/v1")
+    let sdk = dom.get("sdk")?
+    assert sdk.get("language")?.as_str() == .Some("blood")
+    assert sdk.get("version")?.as_str() == .Some(SDK_VERSION)
+
+    let opts = dom.get("options")?
+    assert opts.get("reproducible")?.as_bool() == .Some(true)
+    assert opts.get("warningsAsErrors")?.as_bool() == .Some(true)
+
+    let spec = dom.get("spec")?
+    assert spec.get("schemaVersion")?.as_u64() == .Some(1u64)
+    assert spec.get("name")?.as_str() == .Some("Acme App")
+    assert spec.get("id")?.as_str() == .Some("com.acme.app")
+    assert spec.get("arch")?.as_str() == .Some("x64")
+    assert spec.get("langStrings")?.get("WELCOME_MSG")?.get("1033")?.as_str() == .Some("Welcome to Acme")
+
+    let core = spec.get("sections")?.at(0u64)?
+    assert core.get("name")?.as_str() == .Some("Core")
+    assert core.get("readOnly")?.as_bool() == .Some(true)
+    assert core.get("files")?.at(0u64)?.get("inlineText")?.as_str() == .Some("hello world\n")
+    assert core.get("files")?.at(1u64)?.get("inlineBytes")?.at(0u64)?.as_u64() == .Some(77u64)
+    assert core.get("files")?.at(1u64)?.get("inlineBytes")?.at(1u64)?.as_u64() == .Some(90u64)
+}
+
+test "float-as-string rule encodes whole ints, fractionals, and rejects NaN/Inf" {
+    let whole = Expr.from_f64(42.0)?
+    let w_dom = std.json.Value.parse(whole.to_json())?
+    assert w_dom.get("type")?.as_str() == .Some("int")
+    assert w_dom.get("value")?.as_i64() == .Some(42i64)
+
+    let frac = Expr.from_f64(1.5)?
+    let f_dom = std.json.Value.parse(frac.to_json())?
+    assert f_dom.get("type")?.as_str() == .Some("str")
+    assert f_dom.get("value")?.as_str() == .Some("1.5")
+
+    let nan_res = try Expr.from_f64(std.f64.NAN)
+    assert nan_res.is_err()
+    let inf_res = try Expr.from_f64(std.f64.INFINITY)
+    assert inf_res.is_err()
+}
+
+test "ui layout, canvas, portable $script, and callback synthesis" {
+    let inst = rsis.installer("Custom UI App")
+    inst.ui { mut u =>
+        u.theme(.Mui2)
+        u.color_scheme(.Dark)
+        u.backdrop(.Mica)
+        u.corner_preference(.Round)
+        u.screen(.NativeCustom) { mut sc =>
+            sc.header("Configure", "Pick your options")
+            sc.on_show { mut ctx =>
+                ctx.canvas_id("hero") { mut c =>
+                    c.clear(0x1E1E2Eu32, 1.0)
+                    c.fill_rect(10.0, 12.5, 120.0, 40.0, 0x3B82F6u32, 6.0, 0.9)
+                    c.flush()
+                }
+            }
+            sc.layout(.Column) { mut col =>
+                col.gap(8i16)
+                col.padding(Edges.pair(12i16, 16i16))
+                col.control("hero", .Canvas) { mut c =>
+                    c.bounds(0i16, 0i16, 200i16, 60i16)
+                }
+                col.control("btn_test", .Button) { mut b =>
+                    b.text("Check")
+                    b.on_click { mut ctx =>
+                        ctx.ui_run_background(
+                            { mut bg => bg.sleep(Expr.int_val(10i64)) },
+                            { mut done => done.ui_set_text(Expr.str_val("btn_test"), Expr.str_val("Done")) },
+                        )
+                    }
+                }
+            }
+        }
+        u.page(.InstFiles)
+    }
+    inst.run_script(
+        rsis.script_block(r#"ctx.ui.detailPrint(`Hello ${NAME}`);"#)
+            .with_str_binding("NAME", "Blood"),
+    )
+
+    let raw = inst.to_request_json(RunOptions.default())
+    let dom = std.json.Value.parse(raw)?
+    let spec = dom.get("spec")?
+    let pages = spec.get("ui")?.get("pages")?
+    assert pages.len() == 2u64
+    assert pages.at(0u64)?.get("kind")?.as_str() == .Some("nativeCustom")
+    assert pages.at(0u64)?.get("showFunc")?.as_str() == .Some("__rsis_screen_show_1")
+    assert pages.at(0u64)?.get("layout")?.get("type")?.as_str() == .Some("column")
+    assert pages.at(0u64)?.get("layout")?.get("padding")?.at(0u64)?.as_i64() == .Some(12i64)
+    assert pages.at(0u64)?.get("layout")?.get("padding")?.at(1u64)?.as_i64() == .Some(16i64)
+    assert spec.get("run")?.get("$$script")?.as_str() == .Some(r#"ctx.ui.detailPrint(`Hello ${NAME}`);"#)
+    assert spec.get("run")?.get("bindings")?.get("NAME")?.as_str() == .Some("Blood")
+    // Synthesized functions: screen_show, bg_task, bg_done, ctrl_click
+    assert spec.get("functions")?.len() == 4u64
+}
+
+test "duplicate user function names are rejected case-insensitively" {
+    let inst = rsis.installer("Dup Check")
+    inst.function("DoWork", []) { mut ctx =>
+        ctx.detail_print(Expr.str_val("first"))
+    }?
+    let dup = try inst.function("dowork", []) { mut ctx =>
+        ctx.detail_print(Expr.str_val("second"))
+    }
+    assert dup.is_err()
+}
+
+test "polymorphic spec values encode exact serde wire format" {
+    let ic_win = InstallColors.Windows.to_json_value().encode()
+    assert ic_win == "\"windows\""
+    let ic_custom = std.json.Value.parse(InstallColors.Custom { foreground_rgb: 1u32, background_rgb: 2u32 }.to_json_value().encode())?
+    assert ic_custom.get("custom")?.get("foregroundRgb")?.as_u64() == .Some(1u64)
+
+    let lb_rgb = std.json.Value.parse(LicenseBg.Rgb { rgb: 0xFFFFFFu32 }.to_json_value().encode())?
+    assert lb_rgb.get("rgb")?.as_u64() == .Some(0xFFFFFFu64)
+
+    let st_dis = SpaceTexts.Disabled.to_json_value().encode()
+    assert st_dis == "\"disabled\""
+
+    let lfs = std.json.Value.parse(LicenseForceSelection.Checkbox { accept_text: "I agree" }.to_json_value().encode())?
+    assert lfs.get("checkbox")?.get("acceptText")?.as_str() == .Some("I agree")
+
+    let sos = std.json.Value.parse(SupportedOs.Explicit { os_list: ["win10", "win11"] }.to_json_value().encode())?
+    assert sos.get("explicit")?.at(1u64)?.as_str() == .Some("win11")
+}
+
+test "resolve_executable obeys PROTOCOL.md priority under mocked Env and MemFs" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("RSIS_EXECUTABLE", "/env/fallback/rsis")
+        assert resolve_executable("")? == "/env/fallback/rsis"
+
+        std.sys.Env.Test.set("RSIS_BIN", "/env/primary/rsis")
+        assert resolve_executable("")? == "/env/primary/rsis"
+
+        assert resolve_executable("/explicit/rsis")? == "/explicit/rsis"
+    }
+}
+
+test "live integration against rsis CLI when available" {
+    provide { std.sys.Host } {
+        let candidates = [
+            std.sys.Env.var_non_empty("RSIS_BIN") ?? "",
+            "..\\..\\target\\debug\\rsis.exe",
+            "..\\..\\target\\release\\rsis.exe",
+            "../../target/debug/rsis",
+            "../../target/release/rsis",
+        ]
+        let found = ""
+        for cand in candidates {
+            if !cand.is_empty() && (try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }) {
+                found = cand.clone()
+                break
+            }
+        }
+        if found.is_empty() {
+            return
+        }
+
+        let doc = doctor(RunOptions { rsis_path: found.clone() })?
+        assert doc.ok
+        assert doc.protocol == "rsis-sdk/v1"
+
+        let inst = rsis.installer("Blood SDK E2E")
+        inst.id("com.example.blood-e2e")
+        inst.version("0.1.0")
+        inst.publisher("RSIS Tests")
+        inst.out_file("blood-e2e-setup.exe")
+        inst.arch(.X64)
+        inst.install_dir(r#"$LOCALAPPDATA\BloodE2E"#)
+        inst.auto_uninstall(true)
+        inst.section("Core") { mut s =>
+            s.read_only(true)
+            s.file_text("Hello from Blood SDK!\n", r#"$INSTDIR\hello.txt"#)
+            s.steps { mut ctx =>
+                ctx.detail_print(Expr.template(r#"Installed to $INSTDIR"#))
+            }
+        }
+
+        let val = inst.validate(RunOptions { rsis_path: found.clone() })?
+        assert val.ok
+        assert val.diagnostics.is_empty()
+
+        // Invalid spec must return structured diagnostics without throwing
+        let bad = rsis.installer("")
+        let bad_val = bad.validate(RunOptions { rsis_path: found.clone() })?
+        assert !bad_val.ok
+        assert !bad_val.diagnostics.is_empty()
+
+        let ir = inst.dump_ir(RunOptions { rsis_path: found.clone() })?
+        assert ir.protocol == "rsis-sdk/v1"
+        assert ir.frontend == "sdk:blood"
+
+        let disasm = inst.dump_ir_disasm(RunOptions { rsis_path: found.clone() })?
+        assert !disasm.is_empty()
+
+        // Full end-to-end build when stubs are available
+        if !doc.available_stubs.is_empty() {
+            let tmp = std.r#test.TempDir.with_prefix("rsis-blood-e2e")?
+            let out_res = try tmp.join("blood-e2e-setup.exe")
+            match out_res {
+                .Err(err) => {
+                    std.r#test.TempDir.close(move tmp)?
+                    fail err
+                }
+                .Ok(out_exe) => {
+                    let res = try inst.build(RunOptions {
+                        rsis_path: found.clone(),
+                        out: out_exe.clone(),
+                        reproducible: true,
+                    })
+                    let exists = try { std.sys.Fs.exists(out_exe)? } catch { std.sys.IoError { .. } => false }
+                    std.r#test.TempDir.close(move tmp)?
+                    let rep = res?
+                    assert rep.ok
+                    assert rep.frontend == "sdk:blood"
+                    assert rep.total_size > 0u64
+                    assert exists
+                }
+            }
+        }
+    }
+}

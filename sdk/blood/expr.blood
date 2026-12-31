@@ -1,0 +1,436 @@
+namespace rsis
+
+/// Typed RSIS VM expression AST node (`PROTOCOL.md` Section 6).
+///
+/// Serializes as an internally tagged JSON object with a `"type"` field.
+@derive(Eq)
+pub struct Expr {
+    priv raw: std.json.Value,
+}
+
+/// Options for Authenticode code-signature verification expressions.
+@derive(Eq)
+pub struct VerifySignatureOptions {
+    pub match_self: bool = false,
+    pub spki_sha256: Vec<Expr> = [],
+    pub thumbprints: Vec<Expr> = [],
+    pub require_timestamp: bool = false,
+}
+
+pub fn VerifySignatureOptions.default() -> VerifySignatureOptions {
+    VerifySignatureOptions {}
+}
+
+priv fn expr_of(move raw: std.json.Value) -> Expr {
+    Expr { raw: move raw }
+}
+
+priv fn expr_tag(typ: str) -> JsonObj {
+    let obj = json_obj()
+    jo_str(mut obj, "type", typ)
+    obj
+}
+
+priv fn expr_list_vals(items: Vec<Expr>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for item in items {
+        vals.push(item.raw.clone())
+    }
+    json_arr(move vals)
+}
+
+/// Returns the underlying JSON value representation of this expression.
+pub fn Expr.to_json_value(e: Expr) -> std.json.Value {
+    e.raw.clone()
+}
+
+/// Encodes this expression to compact JSON text.
+pub fn Expr.to_json(e: Expr) -> str {
+    e.raw.encode()
+}
+
+// --- Literals & References ---
+
+/// VM `null` literal expression.
+pub fn Expr.null_val() -> Expr {
+    let obj = expr_tag("null")
+    expr_of(jo_finish(move obj))
+}
+
+/// VM boolean literal expression.
+pub fn Expr.bool_val(value: bool) -> Expr {
+    let obj = expr_tag("bool")
+    jo_bool(mut obj, "value", value)
+    expr_of(jo_finish(move obj))
+}
+
+/// VM 64-bit signed integer literal expression.
+pub fn Expr.int_val(value: i64) -> Expr {
+    let obj = expr_tag("int")
+    jo_i64(mut obj, "value", value)
+    expr_of(jo_finish(move obj))
+}
+
+/// Encodes a finite `f64` using the RSIS float-as-string rule (`PROTOCOL.md` Section 7):
+/// exact whole numbers within `[-2^53, 2^53]` encode as `{"type":"int","value":N}`,
+/// fractional finite floats encode as `{"type":"str","value":"..."}`, and non-finite
+/// values fail `Error` (`ErrorKind.InvalidInput`).
+pub fn Expr.from_f64(value: f64) -> Expr fails { Error } {
+    if !std.f64.is_finite(value) {
+        fail Error.invalid_input("non-finite float cannot be encoded as an RSIS Expr")
+    }
+    if value == 0.0 {
+        return Expr.int_val(0i64)
+    }
+    let max_exact = 9007199254740992.0
+    if std.f64.trunc(value) == value && value >= -max_exact && value <= max_exact {
+        return Expr.int_val(value.to_i64())
+    }
+    Expr.str_val(format_finite_f64(value))
+}
+
+/// Infallible float-as-string encoder for finite numbers; non-finite values fall back to `0`.
+pub fn Expr.float_val(value: f64) -> Expr {
+    try { Expr.from_f64(value)? } catch { Error { .. } => Expr.int_val(0i64) }
+}
+
+/// VM string literal expression.
+pub fn Expr.str_val(value: str) -> Expr {
+    let obj = expr_tag("str")
+    jo_str(mut obj, "value", value)
+    expr_of(jo_finish(move obj))
+}
+
+/// Interpolated template string expression (for example `r#"$INSTDIR\app.exe"#`).
+pub fn Expr.template(value: str) -> Expr {
+    let obj = expr_tag("template")
+    jo_str(mut obj, "value", value)
+    expr_of(jo_finish(move obj))
+}
+
+/// Returns a template expression when `text` contains `"$"`, or a plain string literal otherwise.
+pub fn Expr.path_expr(text: str) -> Expr {
+    if text.contains("$") {
+        Expr.template(text)
+    } else {
+        Expr.str_val(text)
+    }
+}
+
+/// References a declared global or local VM variable.
+pub fn Expr.var(name: str) -> Expr {
+    let obj = expr_tag("var")
+    jo_str(mut obj, "name", name)
+    expr_of(jo_finish(move obj))
+}
+
+/// References a built-in installer VM variable.
+pub fn Expr.builtin(id: BuiltinVar) -> Expr {
+    let obj = expr_tag("builtin")
+    jo_str(mut obj, "id", id.wire())
+    expr_of(jo_finish(move obj))
+}
+
+/// References a Windows known folder path.
+pub fn Expr.known_folder(id: KnownFolder) -> Expr {
+    let obj = expr_tag("knownFolder")
+    jo_str(mut obj, "id", id.wire())
+    expr_of(jo_finish(move obj))
+}
+
+/// References a localized language string by key name.
+pub fn Expr.lang_str(name: str) -> Expr {
+    let obj = expr_tag("langStr")
+    jo_str(mut obj, "name", name)
+    expr_of(jo_finish(move obj))
+}
+
+/// Constructs a VM list expression.
+pub fn Expr.list(items: Vec<Expr>) -> Expr {
+    let obj = expr_tag("list")
+    jo_set(mut obj, "items", expr_list_vals(items))
+    expr_of(jo_finish(move obj))
+}
+
+/// Constructs a VM map expression.
+pub fn Expr.map_expr(entries: Map<str, Expr>) -> Expr {
+    let inner = json_obj()
+    entries.for_each { k, v =>
+        jo_set(mut inner, k, v.raw.clone())
+    }
+    let obj = expr_tag("map")
+    jo_set(mut obj, "entries", jo_finish(move inner))
+    expr_of(jo_finish(move obj))
+}
+
+/// Invokes a named VM function as an expression.
+pub fn Expr.call(func: str, args: Vec<Expr>) -> Expr {
+    let obj = expr_tag("call")
+    jo_str(mut obj, "func", func)
+    jo_set(mut obj, "args", expr_list_vals(args))
+    expr_of(jo_finish(move obj))
+}
+
+// --- Unary & Binary Combinators ---
+
+pub fn Expr.unary(op: UnaryOp, expr: Expr) -> Expr {
+    let obj = expr_tag("unary")
+    jo_str(mut obj, "op", op.wire())
+    jo_set(mut obj, "expr", expr.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.neg(expr: Expr) -> Expr { Expr.unary(.Neg, expr) }
+pub fn Expr.not(expr: Expr) -> Expr { Expr.unary(.Not, expr) }
+pub fn Expr.bit_not(expr: Expr) -> Expr { Expr.unary(.BitNot, expr) }
+pub fn Expr.to_int(expr: Expr) -> Expr { Expr.unary(.ToInt, expr) }
+pub fn Expr.to_str(expr: Expr) -> Expr { Expr.unary(.ToStr, expr) }
+
+pub fn Expr.binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Expr {
+    let obj = expr_tag("binary")
+    jo_str(mut obj, "op", op.wire())
+    jo_set(mut obj, "lhs", lhs.raw.clone())
+    jo_set(mut obj, "rhs", rhs.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.add(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Add, lhs, rhs) }
+pub fn Expr.sub(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Sub, lhs, rhs) }
+pub fn Expr.mul(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Mul, lhs, rhs) }
+pub fn Expr.div(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Div, lhs, rhs) }
+pub fn Expr.mod_op(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Mod, lhs, rhs) }
+pub fn Expr.bit_and(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.BitAnd, lhs, rhs) }
+pub fn Expr.bit_or(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.BitOr, lhs, rhs) }
+pub fn Expr.bit_xor(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.BitXor, lhs, rhs) }
+pub fn Expr.shl(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Shl, lhs, rhs) }
+pub fn Expr.sar(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Sar, lhs, rhs) }
+pub fn Expr.shr(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Shr, lhs, rhs) }
+pub fn Expr.eq(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Eq, lhs, rhs) }
+pub fn Expr.ne(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Ne, lhs, rhs) }
+pub fn Expr.lt(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Lt, lhs, rhs) }
+pub fn Expr.le(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Le, lhs, rhs) }
+pub fn Expr.gt(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Gt, lhs, rhs) }
+pub fn Expr.ge(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Ge, lhs, rhs) }
+pub fn Expr.str_eq(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.StrEq, lhs, rhs) }
+pub fn Expr.str_ne(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.StrNe, lhs, rhs) }
+pub fn Expr.str_eq_ci(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.StrEqCi, lhs, rhs) }
+pub fn Expr.str_ne_ci(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.StrNeCi, lhs, rhs) }
+pub fn Expr.and_op(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.And, lhs, rhs) }
+pub fn Expr.or_op(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Or, lhs, rhs) }
+pub fn Expr.concat(lhs: Expr, rhs: Expr) -> Expr { Expr.binary(.Concat, lhs, rhs) }
+
+/// Indexes into a VM list or map expression.
+pub fn Expr.index(target: Expr, index: Expr) -> Expr {
+    let obj = expr_tag("index")
+    jo_set(mut obj, "target", target.raw.clone())
+    jo_set(mut obj, "index", index.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+// --- String & List/Map Operations ---
+
+pub fn Expr.str_op(op: StrOpKind, args: Vec<Expr>) -> Expr {
+    let obj = expr_tag("strOp")
+    jo_str(mut obj, "op", op.wire())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.str_len(s: Expr) -> Expr { Expr.str_op(.Len, [s.clone()]) }
+pub fn Expr.str_slice(s: Expr, start: Expr, end: Expr) -> Expr { Expr.str_op(.Slice, [s.clone(), start.clone(), end.clone()]) }
+pub fn Expr.str_lower(s: Expr) -> Expr { Expr.str_op(.Lower, [s.clone()]) }
+pub fn Expr.str_upper(s: Expr) -> Expr { Expr.str_op(.Upper, [s.clone()]) }
+pub fn Expr.str_trim(s: Expr) -> Expr { Expr.str_op(.Trim, [s.clone()]) }
+pub fn Expr.str_contains(s: Expr, substr: Expr) -> Expr { Expr.str_op(.Contains, [s.clone(), substr.clone()]) }
+pub fn Expr.str_starts_with(s: Expr, prefix: Expr) -> Expr { Expr.str_op(.StartsWith, [s.clone(), prefix.clone()]) }
+pub fn Expr.str_ends_with(s: Expr, suffix: Expr) -> Expr { Expr.str_op(.EndsWith, [s.clone(), suffix.clone()]) }
+pub fn Expr.str_replace(s: Expr, old: Expr, replacement: Expr) -> Expr { Expr.str_op(.Replace, [s.clone(), old.clone(), replacement.clone()]) }
+pub fn Expr.str_split(s: Expr, sep: Expr) -> Expr { Expr.str_op(.Split, [s.clone(), sep.clone()]) }
+pub fn Expr.str_index_of(s: Expr, substr: Expr) -> Expr { Expr.str_op(.IndexOf, [s.clone(), substr.clone()]) }
+
+pub fn Expr.list_op(op: ListOpKind, args: Vec<Expr>) -> Expr {
+    let obj = expr_tag("listOp")
+    jo_str(mut obj, "op", op.wire())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.list_len(items: Expr) -> Expr { Expr.list_op(.Len, [items.clone()]) }
+pub fn Expr.list_push(items: Expr, item: Expr) -> Expr { Expr.list_op(.Push, [items.clone(), item.clone()]) }
+pub fn Expr.list_pop(items: Expr) -> Expr { Expr.list_op(.Pop, [items.clone()]) }
+pub fn Expr.list_join(items: Expr, sep: Expr) -> Expr { Expr.list_op(.Join, [items.clone(), sep.clone()]) }
+pub fn Expr.list_contains(items: Expr, item: Expr) -> Expr { Expr.list_op(.Contains, [items.clone(), item.clone()]) }
+pub fn Expr.map_keys(m: Expr) -> Expr { Expr.list_op(.MapKeys, [m.clone()]) }
+pub fn Expr.map_has(m: Expr, key: Expr) -> Expr { Expr.list_op(.MapHas, [m.clone(), key.clone()]) }
+pub fn Expr.map_delete(m: Expr, key: Expr) -> Expr { Expr.list_op(.MapDelete, [m.clone(), key.clone()]) }
+
+// --- Filesystem, Registry, INI, System & Process Queries ---
+
+pub fn Expr.file_exists(path: Expr) -> Expr {
+    let obj = expr_tag("fileExists")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.dir_exists(path: Expr) -> Expr {
+    let obj = expr_tag("dirExists")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.file_size(path: Expr) -> Expr {
+    let obj = expr_tag("getFileSize")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.full_path(path: Expr, short_name: bool) -> Expr {
+    let obj = expr_tag("getFullPath")
+    jo_set(mut obj, "path", path.raw.clone())
+    jo_bool(mut obj, "short_name", short_name)
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.read_text_file(path: Expr) -> Expr {
+    let obj = expr_tag("readTextFile")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.read_dir(path: Expr) -> Expr {
+    let obj = expr_tag("readDir")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.get_env(name: Expr) -> Expr {
+    let obj = expr_tag("getEnv")
+    jo_set(mut obj, "name", name.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.expand_env(input: Expr) -> Expr {
+    let obj = expr_tag("expandEnv")
+    jo_set(mut obj, "input", input.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.reg_read_str(root: RegRoot, subkey: Expr, name: Expr) -> Expr {
+    let obj = expr_tag("regRead")
+    jo_str(mut obj, "root", root.wire())
+    jo_set(mut obj, "subkey", subkey.raw.clone())
+    jo_set(mut obj, "name", name.raw.clone())
+    jo_bool(mut obj, "as_dword", false)
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.reg_read_dword(root: RegRoot, subkey: Expr, name: Expr) -> Expr {
+    let obj = expr_tag("regRead")
+    jo_str(mut obj, "root", root.wire())
+    jo_set(mut obj, "subkey", subkey.raw.clone())
+    jo_set(mut obj, "name", name.raw.clone())
+    jo_bool(mut obj, "as_dword", true)
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.ini_read(file: Expr, section: Expr, key: Expr) -> Expr {
+    let obj = expr_tag("iniRead")
+    jo_set(mut obj, "file", file.raw.clone())
+    jo_set(mut obj, "section", section.raw.clone())
+    jo_set(mut obj, "key", key.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.is_admin() -> Expr {
+    let obj = expr_tag("isAdmin")
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.is_wow64() -> Expr {
+    let obj = expr_tag("isWow64")
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.win_ver(field: WinVerField) -> Expr {
+    let obj = expr_tag("getWinVer")
+    jo_str(mut obj, "field", field.wire())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.os_version() -> Expr {
+    let obj = expr_tag("getOsVersion")
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.process_running(name: Expr) -> Expr {
+    let obj = expr_tag("processRunning")
+    jo_set(mut obj, "name", name.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+// --- Code-Signing & Authenticode Queries ---
+
+pub fn Expr.verify_signature(path: Expr, options: VerifySignatureOptions) -> Expr {
+    let obj = expr_tag("verifySignature")
+    jo_set(mut obj, "path", path.raw.clone())
+    jo_bool(mut obj, "match_self", options.match_self)
+    jo_set(mut obj, "spki_sha256", expr_list_vals(options.spki_sha256))
+    jo_set(mut obj, "thumbprints", expr_list_vals(options.thumbprints))
+    jo_bool(mut obj, "require_timestamp", options.require_timestamp)
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.signer_spki(path: Expr) -> Expr {
+    let obj = expr_tag("getSignerPublicKeyHash")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.signer_thumbprint(path: Expr) -> Expr {
+    let obj = expr_tag("getSignerThumbprint")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.installer_identity(path: Expr) -> Expr {
+    let obj = expr_tag("getInstallerIdentity")
+    jo_set(mut obj, "path", path.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+// --- UI Expression Queries ---
+
+pub fn Expr.ui_get_control(id: Expr) -> Expr {
+    let obj = expr_tag("uiGetControl")
+    jo_set(mut obj, "id", id.raw.clone())
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.ui_control_state(target: Expr, action: u8, args: Vec<Expr>) -> Expr {
+    let obj = expr_tag("uiControlState")
+    jo_set(mut obj, "target", target.raw.clone())
+    jo_u64(mut obj, "action", action.to_u64())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    expr_of(jo_finish(move obj))
+}
+
+pub fn Expr.ui_get_state(target: Expr) -> Expr {
+    Expr.ui_control_state(target, UI_ACTION_GET_STATE, [])
+}
+
+pub fn Expr.ui_get_selection(target: Expr) -> Expr {
+    Expr.ui_control_state(target, UI_ACTION_GET_SELECTION, [])
+}
+
+pub fn Expr.ui_get_text(target: Expr) -> Expr {
+    Expr.ui_control_state(target, UI_ACTION_GET_TEXT, [])
+}
+
+pub fn Expr.ui_send_message(target: Expr, msg: Expr, w_param: Expr, l_param: Expr) -> Expr {
+    let obj = expr_tag("uiSendMessage")
+    jo_set(mut obj, "target", target.raw.clone())
+    jo_set(mut obj, "msg", msg.raw.clone())
+    jo_set(mut obj, "w_param", w_param.raw.clone())
+    jo_set(mut obj, "l_param", l_param.raw.clone())
+    expr_of(jo_finish(move obj))
+}

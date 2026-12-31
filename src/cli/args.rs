@@ -198,6 +198,8 @@ pub enum InitTemplateArg {
     Kotlin,
     /// Gradle Kotlin DSL plugin starter (`build.gradle.kts` + `settings.gradle.kts`).
     Gradle,
+    /// Blood SDK starter (`package.blood` + `main.blood`).
+    Blood,
 }
 
 impl InitTemplateArg {
@@ -214,6 +216,7 @@ impl InitTemplateArg {
             Self::Python => "python",
             Self::Kotlin => "kotlin",
             Self::Gradle => "gradle",
+            Self::Blood => "blood",
         }
     }
 
@@ -230,6 +233,7 @@ impl InitTemplateArg {
             Self::Python => "Python",
             Self::Kotlin => "Kotlin",
             Self::Gradle => "Gradle",
+            Self::Blood => "Blood",
         }
     }
 }

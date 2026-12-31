@@ -1,0 +1,1141 @@
+namespace rsis
+
+/// Typed RSIS VM statement AST node (`PROTOCOL.md` Section 6).
+@derive(Eq)
+pub struct Stmt {
+    priv raw: std.json.Value,
+}
+
+priv fn stmt_of(move raw: std.json.Value) -> Stmt {
+    Stmt { raw: move raw }
+}
+
+priv fn stmt_tag(typ: str) -> JsonObj {
+    let obj = json_obj()
+    jo_str(mut obj, "type", typ)
+    obj
+}
+
+priv fn stmt_list_vals(stmts: Vec<Stmt>) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for s in stmts {
+        vals.push(s.raw.clone())
+    }
+    json_arr(move vals)
+}
+
+/// Returns the underlying JSON value representation of this statement.
+pub fn Stmt.to_json_value(s: Stmt) -> std.json.Value {
+    s.raw.clone()
+}
+
+/// Encodes this statement to compact JSON text.
+pub fn Stmt.to_json(s: Stmt) -> str {
+    s.raw.encode()
+}
+
+/// Portable `$script` block compiled by `rsis sdk` during request preprocessing.
+@derive(Eq)
+pub struct ScriptBlock {
+    pub code: str,
+    pub params: Vec<str> = [],
+    pub bindings: Map<str, std.json.Value> = Map.new(),
+}
+
+pub fn ScriptBlock.new(code: str) -> ScriptBlock {
+    ScriptBlock { code: code.clone() }
+}
+
+pub fn ScriptBlock.with_params(move s: ScriptBlock, move params: Vec<str>) -> ScriptBlock {
+    ScriptBlock { params: move params, ..move s }
+}
+
+pub fn ScriptBlock.with_binding(move s: ScriptBlock, name: str, move value: std.json.Value) -> ScriptBlock {
+    let b = s.bindings
+    b.insert(name.clone(), move value)
+    ScriptBlock { code: s.code, params: s.params, bindings: b }
+}
+
+pub fn ScriptBlock.with_str_binding(move s: ScriptBlock, name: str, value: str) -> ScriptBlock {
+    s.with_binding(name, json_str(value))
+}
+
+pub fn ScriptBlock.with_int_binding(move s: ScriptBlock, name: str, value: i64) -> ScriptBlock {
+    s.with_binding(name, json_i64(value))
+}
+
+pub fn ScriptBlock.with_bool_binding(move s: ScriptBlock, name: str, value: bool) -> ScriptBlock {
+    s.with_binding(name, json_bool(value))
+}
+
+pub fn ScriptBlock.to_json_value(s: ScriptBlock) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "$$script", s.code)
+    if !s.params.is_empty() {
+        jo_set(mut obj, "params", json_str_arr(s.params))
+    }
+    if s.bindings.len() > 0u64 {
+        jo_set(mut obj, "bindings", json_val_map(s.bindings))
+    }
+    jo_finish(move obj)
+}
+
+/// Holds either native VM statements (`Stmts`) or a portable `$script` block (`Script`).
+@derive(Eq)
+pub enum StepList {
+    Stmts { items: Vec<Stmt> },
+    Script { block: ScriptBlock },
+}
+
+pub fn StepList.from_stmts(move items: Vec<Stmt>) -> StepList {
+    StepList.Stmts { items: move items }
+}
+
+pub fn StepList.from_script(move block: ScriptBlock) -> StepList {
+    StepList.Script { block: move block }
+}
+
+pub fn StepList.to_json_value(s: StepList) -> std.json.Value {
+    match s {
+        .Stmts { items } => stmt_list_vals(items)
+        .Script { block } => block.to_json_value()
+    }
+}
+
+/// Represents a callback hook: function name, inline VM statements, or a portable `$script` block.
+@derive(Eq)
+pub enum CallbackAction {
+    Func { name: str },
+    Stmts { items: Vec<Stmt> },
+    Script { block: ScriptBlock },
+}
+
+pub fn CallbackAction.func(name: str) -> CallbackAction {
+    CallbackAction.Func { name: name.clone() }
+}
+
+pub fn CallbackAction.from_stmts(move items: Vec<Stmt>) -> CallbackAction {
+    CallbackAction.Stmts { items: move items }
+}
+
+pub fn CallbackAction.from_script(move block: ScriptBlock) -> CallbackAction {
+    CallbackAction.Script { block: move block }
+}
+
+pub fn CallbackAction.to_json_value(c: CallbackAction) -> std.json.Value {
+    match c {
+        .Func { name } => json_str(name)
+        .Stmts { items } => stmt_list_vals(items)
+        .Script { block } => block.to_json_value()
+    }
+}
+
+/// Named VM function declared inside `functions` or `uninstallFunctions`.
+@derive(Eq)
+pub struct SpecFunction {
+    pub name: str,
+    pub params: Vec<str> = [],
+    pub body: StepList,
+}
+
+pub fn SpecFunction.to_json_value(f: SpecFunction) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "name", f.name)
+    if !f.params.is_empty() {
+        jo_set(mut obj, "params", json_str_arr(f.params))
+    }
+    jo_set(mut obj, "body", f.body.to_json_value())
+    jo_finish(move obj)
+}
+
+/// Allocates collision-free ASCII case-insensitive names for synthesized inline callbacks.
+pub struct FuncPool {
+    pub functions: Vec<SpecFunction> = [],
+    priv counters: Map<str, u64> = Map.new(),
+    priv used: Set<str> = Set.new(),
+}
+
+pub fn FuncPool.new() -> FuncPool {
+    FuncPool {}
+}
+
+pub fn FuncPool.reserve(mut pool: FuncPool, name: str) {
+    if !name.is_empty() {
+        let _ = pool.used.insert(fold_ascii_lower(name))
+    }
+}
+
+pub fn FuncPool.add_user(mut pool: FuncPool, move func: SpecFunction) fails { Error } {
+    let key = fold_ascii_lower(func.name)
+    if pool.used.contains(key) {
+        fail Error.invalid_input("duplicate function name '${func.name}' (names are ASCII case-insensitive)")
+    }
+    let _ = pool.used.insert(move key)
+    pool.functions.push(move func)
+}
+
+pub fn FuncPool.synthesize(mut pool: FuncPool, prefix: str, move params: Vec<str>, move body: StepList) -> str {
+    let count = (pool.counters.get_cloned(prefix) ?? 0u64)
+    loop (n: u64 = count + 1u64) {
+        let candidate = "__rsis_${prefix}_${n}"
+        let key = fold_ascii_lower(candidate)
+        if !pool.used.contains(key) {
+            pool.counters.insert(prefix.clone(), n)
+            let _ = pool.used.insert(move key)
+            pool.functions.push(SpecFunction {
+                name: candidate.clone(),
+                params: move params,
+                body: move body,
+            })
+            break candidate
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Options for `ScriptBuilder.extract_file`.
+@derive(Copy, Eq)
+pub struct ExtractFileOptions {
+    pub overwrite: OverwriteMode = OverwriteMode.On,
+    pub reserve: bool = false,
+    pub no_compress: bool = false,
+}
+
+pub fn ExtractFileOptions.default() -> ExtractFileOptions {
+    ExtractFileOptions {}
+}
+
+/// Options for `ScriptBuilder.rm_dir`.
+@derive(Copy, Eq)
+pub struct RmDirOptions {
+    pub recursive: bool = false,
+    pub reboot_ok: bool = false,
+}
+
+pub fn RmDirOptions.default() -> RmDirOptions {
+    RmDirOptions {}
+}
+
+/// Options for `ScriptBuilder.copy_files`.
+@derive(Copy, Eq)
+pub struct CopyFilesOptions {
+    pub silent: bool = false,
+    pub files_only: bool = false,
+}
+
+pub fn CopyFilesOptions.default() -> CopyFilesOptions {
+    CopyFilesOptions {}
+}
+
+/// Options for `ScriptBuilder.message_box`.
+@derive(Eq)
+pub struct MessageBoxOptions {
+    pub silent_default: Option<i32> = .None,
+    pub result_var: str = "",
+}
+
+pub fn MessageBoxOptions.default() -> MessageBoxOptions {
+    MessageBoxOptions {}
+}
+
+/// Fluent builder for typed RSIS VM statement sequences (`PROTOCOL.md` Section 6).
+pub struct ScriptBuilder {
+    pub stmts: Vec<Stmt> = [],
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn ScriptBuilder.new() -> ScriptBuilder {
+    ScriptBuilder {}
+}
+
+pub fn ScriptBuilder.finish(move b: ScriptBuilder) -> Vec<Stmt> {
+    b.stmts
+}
+
+pub fn ScriptBuilder.into_parts(move b: ScriptBuilder) -> (Vec<Stmt>, Vec<SpecFunction>) {
+    (b.stmts, b.synthesized.functions)
+}
+
+pub fn ScriptBuilder.emit(mut b: ScriptBuilder, move stmt: Stmt) {
+    b.stmts.push(move stmt)
+}
+
+priv fn ScriptBuilder.merge_child(mut b: ScriptBuilder, move child: ScriptBuilder) -> Vec<Stmt> {
+    for f in move child.synthesized.functions {
+        b.synthesized.reserve(f.name)
+        b.synthesized.functions.push(move f)
+    }
+    child.stmts
+}
+
+// --- Variables & Control Flow ---
+
+pub fn ScriptBuilder.let_var(mut b: ScriptBuilder, name: str, value: Expr) {
+    let obj = stmt_tag("let")
+    jo_str(mut obj, "name", name)
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.set_var(mut b: ScriptBuilder, name: str, value: Expr) {
+    let obj = stmt_tag("set")
+    jo_str(mut obj, "name", name)
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.expr_stmt(mut b: ScriptBuilder, expr: Expr) {
+    let obj = stmt_tag("expr")
+    jo_set(mut obj, "expr", expr.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.if_then(mut b: ScriptBuilder, cond: Expr, then_fn: (mut ScriptBuilder) -> ()) {
+    let then_sub = ScriptBuilder.new()
+    then_fn(mut then_sub)
+    let then_stmts = b.merge_child(move then_sub)
+    let obj = stmt_tag("if")
+    jo_set(mut obj, "cond", cond.to_json_value())
+    jo_set(mut obj, "then_body", stmt_list_vals(then_stmts))
+    jo_set(mut obj, "else_body", stmt_list_vals([]))
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.if_else(
+    mut b: ScriptBuilder,
+    cond: Expr,
+    then_fn: (mut ScriptBuilder) -> (),
+    else_fn: (mut ScriptBuilder) -> (),
+) {
+    let then_sub = ScriptBuilder.new()
+    then_fn(mut then_sub)
+    let then_stmts = b.merge_child(move then_sub)
+    let else_sub = ScriptBuilder.new()
+    else_fn(mut else_sub)
+    let else_stmts = b.merge_child(move else_sub)
+    let obj = stmt_tag("if")
+    jo_set(mut obj, "cond", cond.to_json_value())
+    jo_set(mut obj, "then_body", stmt_list_vals(then_stmts))
+    jo_set(mut obj, "else_body", stmt_list_vals(else_stmts))
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.for_each(mut b: ScriptBuilder, item_var: str, iterable: Expr, body_fn: (mut ScriptBuilder) -> ()) {
+    let sub = ScriptBuilder.new()
+    body_fn(mut sub)
+    let body_stmts = b.merge_child(move sub)
+    let obj = stmt_tag("forEach")
+    jo_str(mut obj, "item_var", item_var)
+    jo_set(mut obj, "iterable", iterable.to_json_value())
+    jo_set(mut obj, "body", stmt_list_vals(body_stmts))
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.while_loop(mut b: ScriptBuilder, cond: Expr, body_fn: (mut ScriptBuilder) -> ()) {
+    let sub = ScriptBuilder.new()
+    body_fn(mut sub)
+    let body_stmts = b.merge_child(move sub)
+    let obj = stmt_tag("while")
+    jo_set(mut obj, "cond", cond.to_json_value())
+    jo_set(mut obj, "body", stmt_list_vals(body_stmts))
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.try_catch(
+    mut b: ScriptBuilder,
+    catch_var: str,
+    try_fn: (mut ScriptBuilder) -> (),
+    catch_fn: (mut ScriptBuilder) -> (),
+) {
+    let try_sub = ScriptBuilder.new()
+    try_fn(mut try_sub)
+    let try_stmts = b.merge_child(move try_sub)
+    let catch_sub = ScriptBuilder.new()
+    catch_fn(mut catch_sub)
+    let catch_stmts = b.merge_child(move catch_sub)
+    let obj = stmt_tag("try")
+    jo_set(mut obj, "try_body", stmt_list_vals(try_stmts))
+    jo_non_empty(mut obj, "catch_var", catch_var)
+    jo_set(mut obj, "catch_body", stmt_list_vals(catch_stmts))
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.throw_err(mut b: ScriptBuilder, value: Expr) {
+    let obj = stmt_tag("throw")
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.return_void(mut b: ScriptBuilder) {
+    let obj = stmt_tag("return")
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.return_val(mut b: ScriptBuilder, value: Expr) {
+    let obj = stmt_tag("return")
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.break_loop(mut b: ScriptBuilder) {
+    let obj = stmt_tag("break")
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.continue_loop(mut b: ScriptBuilder) {
+    let obj = stmt_tag("continue")
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Files & Directories ---
+
+pub fn ScriptBuilder.set_out_dir(mut b: ScriptBuilder, path: Expr) {
+    let obj = stmt_tag("setOutDir")
+    jo_set(mut obj, "path", path.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.create_dir(mut b: ScriptBuilder, path: Expr) {
+    let obj = stmt_tag("createDir")
+    jo_set(mut obj, "path", path.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.extract_file(mut b: ScriptBuilder, source: str, dest: Expr, options: ExtractFileOptions) {
+    let obj = stmt_tag("extractFile")
+    jo_str(mut obj, "source", source)
+    jo_set(mut obj, "dest", dest.to_json_value())
+    jo_str(mut obj, "overwrite", options.overwrite.wire())
+    jo_bool(mut obj, "reserve", options.reserve)
+    jo_bool(mut obj, "no_compress", options.no_compress)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.delete_file(mut b: ScriptBuilder, path: Expr, reboot_ok: bool) {
+    let obj = stmt_tag("deleteFile")
+    jo_set(mut obj, "path", path.to_json_value())
+    jo_bool(mut obj, "reboot_ok", reboot_ok)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.rm_dir(mut b: ScriptBuilder, path: Expr, options: RmDirOptions) {
+    let obj = stmt_tag("rmDir")
+    jo_set(mut obj, "path", path.to_json_value())
+    jo_bool(mut obj, "recursive", options.recursive)
+    jo_bool(mut obj, "reboot_ok", options.reboot_ok)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.rename(mut b: ScriptBuilder, source: Expr, dest: Expr, reboot_ok: bool) {
+    let obj = stmt_tag("rename")
+    jo_set(mut obj, "source", source.to_json_value())
+    jo_set(mut obj, "dest", dest.to_json_value())
+    jo_bool(mut obj, "reboot_ok", reboot_ok)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.copy_files(mut b: ScriptBuilder, source: Expr, dest: Expr, options: CopyFilesOptions) {
+    let obj = stmt_tag("copyFiles")
+    jo_set(mut obj, "source", source.to_json_value())
+    jo_set(mut obj, "dest", dest.to_json_value())
+    jo_bool(mut obj, "silent", options.silent)
+    jo_bool(mut obj, "files_only", options.files_only)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.set_file_attributes(mut b: ScriptBuilder, path: Expr, attributes: u32) {
+    let obj = stmt_tag("setFileAttributes")
+    jo_set(mut obj, "path", path.to_json_value())
+    jo_u64(mut obj, "attributes", attributes.to_u64())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.write_text_file(mut b: ScriptBuilder, path: Expr, content: Expr) {
+    let obj = stmt_tag("writeTextFile")
+    jo_set(mut obj, "path", path.to_json_value())
+    jo_set(mut obj, "content", content.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Registry ---
+
+pub fn ScriptBuilder.reg_write(
+    mut b: ScriptBuilder,
+    root: RegRoot,
+    subkey: Expr,
+    name: Expr,
+    kind: RegValueKind,
+    value: Expr,
+) {
+    let obj = stmt_tag("regWrite")
+    jo_str(mut obj, "root", root.wire())
+    jo_set(mut obj, "subkey", subkey.to_json_value())
+    jo_set(mut obj, "name", name.to_json_value())
+    jo_str(mut obj, "kind", kind.wire())
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.reg_delete_value(mut b: ScriptBuilder, root: RegRoot, subkey: Expr, name: Expr) {
+    let obj = stmt_tag("regDeleteValue")
+    jo_str(mut obj, "root", root.wire())
+    jo_set(mut obj, "subkey", subkey.to_json_value())
+    jo_set(mut obj, "name", name.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.reg_delete_key(mut b: ScriptBuilder, root: RegRoot, subkey: Expr, only_if_empty: bool) {
+    let obj = stmt_tag("regDeleteKey")
+    jo_str(mut obj, "root", root.wire())
+    jo_set(mut obj, "subkey", subkey.to_json_value())
+    jo_bool(mut obj, "only_if_empty", only_if_empty)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- INI ---
+
+pub fn ScriptBuilder.ini_write(mut b: ScriptBuilder, file: Expr, section: Expr, key: Expr, value: Expr) {
+    let obj = stmt_tag("iniWrite")
+    jo_set(mut obj, "file", file.to_json_value())
+    jo_set(mut obj, "section", section.to_json_value())
+    jo_set(mut obj, "key", key.to_json_value())
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ini_delete_key(mut b: ScriptBuilder, file: Expr, section: Expr, key: Expr) {
+    let obj = stmt_tag("iniDeleteKey")
+    jo_set(mut obj, "file", file.to_json_value())
+    jo_set(mut obj, "section", section.to_json_value())
+    jo_set(mut obj, "key", key.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ini_delete_section(mut b: ScriptBuilder, file: Expr, section: Expr) {
+    let obj = stmt_tag("iniDeleteSection")
+    jo_set(mut obj, "file", file.to_json_value())
+    jo_set(mut obj, "section", section.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ini_flush(mut b: ScriptBuilder, file: Expr) {
+    let obj = stmt_tag("iniFlush")
+    jo_set(mut obj, "file", file.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Shortcuts & Environment Variables ---
+
+pub fn ScriptBuilder.create_shortcut(mut b: ScriptBuilder, shortcut: Shortcut) {
+    let obj = stmt_tag("createShortcut")
+    jo_set(mut obj, "shortcut", shortcut.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.env_set(mut b: ScriptBuilder, scope: EnvScope, name: Expr, value: Expr) {
+    let obj = stmt_tag("envSet")
+    jo_str(mut obj, "scope", scope.wire())
+    jo_set(mut obj, "name", name.to_json_value())
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.env_delete(mut b: ScriptBuilder, scope: EnvScope, name: Expr) {
+    let obj = stmt_tag("envDelete")
+    jo_str(mut obj, "scope", scope.wire())
+    jo_set(mut obj, "name", name.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.env_path_add(mut b: ScriptBuilder, scope: EnvScope, dir: Expr, prepend: bool) {
+    let obj = stmt_tag("envPathAdd")
+    jo_str(mut obj, "scope", scope.wire())
+    jo_set(mut obj, "dir", dir.to_json_value())
+    jo_bool(mut obj, "prepend", prepend)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.env_path_remove(mut b: ScriptBuilder, scope: EnvScope, dir: Expr) {
+    let obj = stmt_tag("envPathRemove")
+    jo_str(mut obj, "scope", scope.wire())
+    jo_set(mut obj, "dir", dir.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Process Execution & System ---
+
+pub fn ScriptBuilder.exec(mut b: ScriptBuilder, command: Expr, wait: bool, exit_code_var: str) {
+    let obj = stmt_tag("exec")
+    jo_set(mut obj, "command", command.to_json_value())
+    jo_bool(mut obj, "wait", wait)
+    jo_non_empty(mut obj, "exit_code_var", exit_code_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.shell_exec(
+    mut b: ScriptBuilder,
+    verb: Expr,
+    file: Expr,
+    params: Option<Expr>,
+    show_cmd: ShowWindowCmd,
+    wait: bool,
+) {
+    let obj = stmt_tag("shellExec")
+    jo_set(mut obj, "verb", verb.to_json_value())
+    jo_set(mut obj, "file", file.to_json_value())
+    if params is .Some(p) {
+        jo_set(mut obj, "params", p.to_json_value())
+    }
+    jo_str(mut obj, "show_cmd", show_cmd.wire())
+    jo_bool(mut obj, "wait", wait)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.process_kill(mut b: ScriptBuilder, name: Expr) {
+    let obj = stmt_tag("processKill")
+    jo_set(mut obj, "name", name.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.reg_dll(mut b: ScriptBuilder, path: Expr, unregister: bool) {
+    let obj = stmt_tag("regDll")
+    jo_set(mut obj, "path", path.to_json_value())
+    jo_bool(mut obj, "unregister", unregister)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.sleep(mut b: ScriptBuilder, ms: Expr) {
+    let obj = stmt_tag("sleep")
+    jo_set(mut obj, "ms", ms.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- UI, Wizard & Messaging ---
+
+pub fn ScriptBuilder.detail_print(mut b: ScriptBuilder, text: Expr) {
+    let obj = stmt_tag("detailPrint")
+    jo_set(mut obj, "text", text.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.message_box(mut b: ScriptBuilder, flags: u32, text: Expr, options: MessageBoxOptions) {
+    let obj = stmt_tag("messageBox")
+    jo_u64(mut obj, "flags", flags.to_u64())
+    jo_set(mut obj, "text", text.to_json_value())
+    jo_some_i32(mut obj, "silent_default", options.silent_default)
+    jo_non_empty(mut obj, "result_var", options.result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_set_control(mut b: ScriptBuilder, id: Expr, value: Expr) {
+    let obj = stmt_tag("uiSetControl")
+    jo_set(mut obj, "id", id.to_json_value())
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_set_next_enabled(mut b: ScriptBuilder, enabled: Expr) {
+    let obj = stmt_tag("uiSetNextEnabled")
+    jo_set(mut obj, "enabled", enabled.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_set_header(mut b: ScriptBuilder, title: Expr, subtitle: Expr) {
+    let obj = stmt_tag("uiSetHeader")
+    jo_set(mut obj, "title", title.to_json_value())
+    jo_set(mut obj, "subtitle", subtitle.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_control_state(
+    mut b: ScriptBuilder,
+    target: Expr,
+    action: u8,
+    args: Vec<Expr>,
+    result_var: str,
+) {
+    let obj = stmt_tag("uiControlState")
+    jo_set(mut obj, "target", target.to_json_value())
+    jo_u64(mut obj, "action", action.to_u64())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_set_enabled(mut b: ScriptBuilder, target: Expr, enabled: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_ENABLED, [enabled.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_visible(mut b: ScriptBuilder, target: Expr, visible: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_VISIBLE, [visible.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_get_state(mut b: ScriptBuilder, target: Expr, result_var: str) {
+    b.ui_control_state(target, UI_ACTION_GET_STATE, [], result_var)
+}
+
+pub fn ScriptBuilder.ui_set_state(mut b: ScriptBuilder, target: Expr, checked: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_STATE, [checked.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_colors(mut b: ScriptBuilder, target: Expr, fg_rgb: Expr, bg_rgb: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_COLORS, [fg_rgb.clone(), bg_rgb.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_font(mut b: ScriptBuilder, target: Expr, face: Expr, size_pt: Expr, weight: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_FONT, [face.clone(), size_pt.clone(), weight.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_add_item(mut b: ScriptBuilder, target: Expr, text: Expr) {
+    b.ui_control_state(target, UI_ACTION_ADD_ITEM, [text.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_get_selection(mut b: ScriptBuilder, target: Expr, result_var: str) {
+    b.ui_control_state(target, UI_ACTION_GET_SELECTION, [], result_var)
+}
+
+pub fn ScriptBuilder.ui_set_image(mut b: ScriptBuilder, target: Expr, resource_or_path: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_IMAGE, [resource_or_path.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_get_text(mut b: ScriptBuilder, target: Expr, result_var: str) {
+    b.ui_control_state(target, UI_ACTION_GET_TEXT, [], result_var)
+}
+
+pub fn ScriptBuilder.ui_set_text(mut b: ScriptBuilder, target: Expr, text: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_TEXT, [text.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_bounds(
+    mut b: ScriptBuilder,
+    target: Expr,
+    x: Expr,
+    y: Expr,
+    w: Expr,
+    h: Expr,
+    raw_px: Expr,
+) {
+    b.ui_control_state(target, UI_ACTION_SET_BOUNDS, [x.clone(), y.clone(), w.clone(), h.clone(), raw_px.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_placeholder(mut b: ScriptBuilder, target: Expr, text: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_PLACEHOLDER, [text.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_progress(mut b: ScriptBuilder, target: Expr, value: Expr, max: Option<Expr>) {
+    let args: Vec<Expr> = [value.clone()]
+    if max is .Some(m) {
+        args.push(m.clone())
+    }
+    b.ui_control_state(target, UI_ACTION_SET_PROGRESS, args, "")
+}
+
+pub fn ScriptBuilder.ui_set_marquee(mut b: ScriptBuilder, target: Expr, enabled: Expr, speed_ms: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_MARQUEE, [enabled.clone(), speed_ms.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_set_tooltip(mut b: ScriptBuilder, target: Expr, text: Expr) {
+    b.ui_control_state(target, UI_ACTION_SET_TOOLTIP, [text.clone()], "")
+}
+
+pub fn ScriptBuilder.ui_wizard_button(mut b: ScriptBuilder, which: u8, action: u8, value: Expr) {
+    let obj = stmt_tag("uiWizardButton")
+    jo_u64(mut obj, "which", which.to_u64())
+    jo_u64(mut obj, "action", action.to_u64())
+    jo_set(mut obj, "value", value.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_set_next_visible(mut b: ScriptBuilder, visible: Expr) {
+    b.ui_wizard_button(UI_BUTTON_NEXT, UI_BUTTON_ACTION_VISIBLE, visible)
+}
+
+pub fn ScriptBuilder.ui_set_next_text(mut b: ScriptBuilder, text: Expr) {
+    b.ui_wizard_button(UI_BUTTON_NEXT, UI_BUTTON_ACTION_TEXT, text)
+}
+
+pub fn ScriptBuilder.ui_set_back_enabled(mut b: ScriptBuilder, enabled: Expr) {
+    b.ui_wizard_button(UI_BUTTON_BACK, UI_BUTTON_ACTION_ENABLED, enabled)
+}
+
+pub fn ScriptBuilder.ui_set_back_visible(mut b: ScriptBuilder, visible: Expr) {
+    b.ui_wizard_button(UI_BUTTON_BACK, UI_BUTTON_ACTION_VISIBLE, visible)
+}
+
+pub fn ScriptBuilder.ui_set_back_text(mut b: ScriptBuilder, text: Expr) {
+    b.ui_wizard_button(UI_BUTTON_BACK, UI_BUTTON_ACTION_TEXT, text)
+}
+
+pub fn ScriptBuilder.ui_set_cancel_enabled(mut b: ScriptBuilder, enabled: Expr) {
+    b.ui_wizard_button(UI_BUTTON_CANCEL, UI_BUTTON_ACTION_ENABLED, enabled)
+}
+
+pub fn ScriptBuilder.ui_set_cancel_visible(mut b: ScriptBuilder, visible: Expr) {
+    b.ui_wizard_button(UI_BUTTON_CANCEL, UI_BUTTON_ACTION_VISIBLE, visible)
+}
+
+pub fn ScriptBuilder.ui_set_cancel_text(mut b: ScriptBuilder, text: Expr) {
+    b.ui_wizard_button(UI_BUTTON_CANCEL, UI_BUTTON_ACTION_TEXT, text)
+}
+
+pub fn ScriptBuilder.ui_set_theme(
+    mut b: ScriptBuilder,
+    color_scheme: Expr,
+    backdrop: Expr,
+    corner: Expr,
+    accent_color: Expr,
+) {
+    let obj = stmt_tag("uiSetTheme")
+    jo_set(mut obj, "color_scheme", color_scheme.to_json_value())
+    jo_set(mut obj, "backdrop", backdrop.to_json_value())
+    jo_set(mut obj, "corner", corner.to_json_value())
+    jo_set(mut obj, "accent_color", accent_color.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_send_message(
+    mut b: ScriptBuilder,
+    target: Expr,
+    msg: Expr,
+    w_param: Expr,
+    l_param: Expr,
+    result_var: str,
+) {
+    let obj = stmt_tag("uiSendMessage")
+    jo_set(mut obj, "target", target.to_json_value())
+    jo_set(mut obj, "msg", msg.to_json_value())
+    jo_set(mut obj, "w_param", w_param.to_json_value())
+    jo_set(mut obj, "l_param", l_param.to_json_value())
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.ui_run_async(mut b: ScriptBuilder, task_func: str, on_done_func: str) {
+    let obj = stmt_tag("uiRunAsync")
+    jo_str(mut obj, "task_func", task_func)
+    jo_non_empty(mut obj, "on_done_func", on_done_func)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+/// Synthesizes a background worker function and optional completion callback, then emits `uiRunAsync`.
+pub fn ScriptBuilder.ui_run_background(
+    mut b: ScriptBuilder,
+    task_fn: (mut ScriptBuilder) -> (),
+    on_done_fn: (mut ScriptBuilder) -> (),
+) {
+    let task_sub = ScriptBuilder.new()
+    task_fn(mut task_sub)
+    let task_stmts = b.merge_child(move task_sub)
+    let task_name = b.synthesized.synthesize("bg_task", [], StepList.from_stmts(move task_stmts))
+
+    let done_sub = ScriptBuilder.new()
+    on_done_fn(mut done_sub)
+    let done_stmts = b.merge_child(move done_sub)
+    let done_name = if done_stmts.is_empty() {
+        ""
+    } else {
+        b.synthesized.synthesize("bg_done", [], StepList.from_stmts(move done_stmts))
+    }
+    b.ui_run_async(task_name, done_name)
+}
+
+pub fn ScriptBuilder.set_branding_text(mut b: ScriptBuilder, text: Expr) {
+    let obj = stmt_tag("setBrandingText")
+    jo_set(mut obj, "text", text.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.set_window_title(mut b: ScriptBuilder, title: Expr) {
+    let obj = stmt_tag("setWindowTitle")
+    jo_set(mut obj, "title", title.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Direct2D Canvas (opt-in custom controls) ---
+
+pub struct CanvasBuilder {
+    priv target: Expr,
+    priv stmts: Vec<Stmt> = [],
+}
+
+pub fn CanvasBuilder.raw_op(mut c: CanvasBuilder, op: u8, args: Vec<Expr>) {
+    let obj = stmt_tag("uiCanvas")
+    jo_set(mut obj, "target", c.target.to_json_value())
+    jo_u64(mut obj, "op", op.to_u64())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    c.stmts.push(stmt_of(jo_finish(move obj)))
+}
+
+pub fn CanvasBuilder.clear(mut c: CanvasBuilder, color: u32, alpha: f64) {
+    c.raw_op(CANVAS_OP_CLEAR, [Expr.int_val(color.to_i64()), Expr.float_val(alpha)])
+}
+
+pub fn CanvasBuilder.fill_rect(
+    mut c: CanvasBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    radius: f64,
+    alpha: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_FILL_RECT,
+        [
+            Expr.float_val(x),
+            Expr.float_val(y),
+            Expr.float_val(w),
+            Expr.float_val(h),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(radius),
+            Expr.float_val(alpha),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.stroke_rect(
+    mut c: CanvasBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    stroke_width: f64,
+    radius: f64,
+    alpha: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_STROKE_RECT,
+        [
+            Expr.float_val(x),
+            Expr.float_val(y),
+            Expr.float_val(w),
+            Expr.float_val(h),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(stroke_width),
+            Expr.float_val(radius),
+            Expr.float_val(alpha),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.fill_gradient(
+    mut c: CanvasBuilder,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    from_color: u32,
+    to_color: u32,
+    angle_deg: f64,
+    radius: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_FILL_GRADIENT,
+        [
+            Expr.float_val(x),
+            Expr.float_val(y),
+            Expr.float_val(w),
+            Expr.float_val(h),
+            Expr.int_val(from_color.to_i64()),
+            Expr.int_val(to_color.to_i64()),
+            Expr.float_val(angle_deg),
+            Expr.float_val(radius),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.fill_circle(mut c: CanvasBuilder, cx: f64, cy: f64, r: f64, color: u32, alpha: f64) {
+    c.raw_op(
+        CANVAS_OP_FILL_CIRCLE,
+        [
+            Expr.float_val(cx),
+            Expr.float_val(cy),
+            Expr.float_val(r),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(alpha),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.stroke_circle(
+    mut c: CanvasBuilder,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    color: u32,
+    stroke_width: f64,
+    alpha: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_STROKE_CIRCLE,
+        [
+            Expr.float_val(cx),
+            Expr.float_val(cy),
+            Expr.float_val(r),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(stroke_width),
+            Expr.float_val(alpha),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.draw_line(
+    mut c: CanvasBuilder,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    color: u32,
+    stroke_width: f64,
+    alpha: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_DRAW_LINE,
+        [
+            Expr.float_val(x1),
+            Expr.float_val(y1),
+            Expr.float_val(x2),
+            Expr.float_val(y2),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(stroke_width),
+            Expr.float_val(alpha),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.draw_text(
+    mut c: CanvasBuilder,
+    text: str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: u32,
+    font_size: f64,
+    bold: bool,
+    font_name: str,
+    align: str,
+) {
+    let f = if font_name.is_empty() { "Segoe UI" } else { font_name.clone() }
+    let a = if align.is_empty() { "left" } else { align.clone() }
+    c.raw_op(
+        CANVAS_OP_DRAW_TEXT,
+        [
+            Expr.str_val(text),
+            Expr.float_val(x),
+            Expr.float_val(y),
+            Expr.float_val(w),
+            Expr.float_val(h),
+            Expr.int_val(color.to_i64()),
+            Expr.float_val(font_size),
+            Expr.bool_val(bold),
+            Expr.str_val(f),
+            Expr.str_val(a),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.draw_image(
+    mut c: CanvasBuilder,
+    src: str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    opacity: f64,
+) {
+    c.raw_op(
+        CANVAS_OP_DRAW_IMAGE,
+        [
+            Expr.str_val(src),
+            Expr.float_val(x),
+            Expr.float_val(y),
+            Expr.float_val(w),
+            Expr.float_val(h),
+            Expr.float_val(opacity),
+        ],
+    )
+}
+
+pub fn CanvasBuilder.flush(mut c: CanvasBuilder) {
+    c.raw_op(CANVAS_OP_FLUSH, [])
+}
+
+pub fn ScriptBuilder.canvas(mut b: ScriptBuilder, target: Expr, draw_fn: (mut CanvasBuilder) -> ()) {
+    let cb = CanvasBuilder { target: target.clone() }
+    draw_fn(mut cb)
+    for st in move cb.stmts {
+        b.emit(move st)
+    }
+}
+
+pub fn ScriptBuilder.canvas_id(mut b: ScriptBuilder, control_id: str, draw_fn: (mut CanvasBuilder) -> ()) {
+    b.canvas(Expr.str_val(control_id), draw_fn)
+}
+
+// --- Built-in Plugins: nsDialogs, StartMenu, LangDialog, UserInfo ---
+
+pub fn ScriptBuilder.ns_dialog(mut b: ScriptBuilder, op: NsDialogOp, args: Vec<Expr>, result_var: str) {
+    let obj = stmt_tag("nsDialog")
+    jo_str(mut obj, "dialog_op", op.wire())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.start_menu(mut b: ScriptBuilder, op: StartMenuOp, args: Vec<Expr>, result_var: str) {
+    let obj = stmt_tag("startMenu")
+    jo_str(mut obj, "menu_op", op.wire())
+    jo_set(mut obj, "args", expr_list_vals(args))
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.lang_dialog(mut b: ScriptBuilder, args: Vec<Expr>, result_var: str) {
+    let obj = stmt_tag("langDialog")
+    jo_set(mut obj, "args", expr_list_vals(args))
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.user_info(mut b: ScriptBuilder, op: UserInfoOp, result_var: str) {
+    let obj = stmt_tag("userInfo")
+    jo_str(mut obj, "info_op", op.wire())
+    jo_non_empty(mut obj, "result_var", result_var)
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+// --- Lifecycle & Assertions ---
+
+pub fn ScriptBuilder.abort(mut b: ScriptBuilder, message: Option<Expr>) {
+    let obj = stmt_tag("abort")
+    if message is .Some(m) {
+        jo_set(mut obj, "message", m.to_json_value())
+    }
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.quit(mut b: ScriptBuilder) {
+    let obj = stmt_tag("quit")
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.reboot(mut b: ScriptBuilder) {
+    let obj = stmt_tag("reboot")
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.write_uninstaller(mut b: ScriptBuilder, path: Expr) {
+    let obj = stmt_tag("writeUninstaller")
+    jo_set(mut obj, "path", path.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}
+
+pub fn ScriptBuilder.assert_cond(mut b: ScriptBuilder, cond: Expr, message: Expr) {
+    let obj = stmt_tag("assert")
+    jo_set(mut obj, "cond", cond.to_json_value())
+    jo_set(mut obj, "message", message.to_json_value())
+    b.emit(stmt_of(jo_finish(move obj)))
+}

@@ -1,0 +1,17 @@
+/// RSIS pure-Blood SDK (`rsis-sdk/v1`).
+///
+/// Build, validate, and inspect native Windows installers from Blood with zero FFI and zero
+/// third-party dependencies. Spec construction and JSON request encoding are pure (no `needs`);
+/// CLI invocation (`build`, `validate`, `dump_ir`, `doctor`, `schema`) tracks host effects via
+/// `needs { std.sys.Process, std.sys.Env, std.sys.Fs }`.
+namespace rsis
+
+/// Convenience entry point returning a new fluent `Installer` builder.
+pub fn installer(name: str) -> Installer {
+    Installer.new(name)
+}
+
+/// Convenience constructor for a portable `$script` block.
+pub fn script_block(code: str) -> ScriptBlock {
+    ScriptBlock.new(code)
+}

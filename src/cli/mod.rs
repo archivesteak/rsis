@@ -473,6 +473,14 @@ mod tests {
         let cmake_files = plan_init_files(InitTemplateArg::Cmake, "Demo App").expect("plan cmake");
         assert_eq!(cmake_files.len(), 3);
         assert!(cmake_files[0].content.contains("rsis_add_installer"));
+
+        // Blood template
+        let blood_files = plan_init_files(InitTemplateArg::Blood, "Demo App").expect("plan blood");
+        assert_eq!(blood_files.len(), 2);
+        assert_eq!(blood_files[0].relative_path, "package.blood");
+        assert!(blood_files[0].content.contains(r#"path: "sdk/blood""#));
+        assert_eq!(blood_files[1].relative_path, "main.blood");
+        assert!(blood_files[1].content.contains(r#"rsis.installer("Demo App")"#));
     }
 
     #[test]

@@ -1,0 +1,2003 @@
+namespace rsis
+
+// --- Polymorphic / Untagged Spec Value Types ---
+
+/// Padding or margin insets in Win32 dialog units (DLUs).
+/// Serializes as scalar `i16`, 2-tuple `[v, h]`, or 4-tuple `[t, r, b, l]`.
+@derive(Copy, Eq, Show)
+pub enum Edges {
+    All { value: i16 },
+    Pair { vertical: i16, horizontal: i16 },
+    Quad { top: i16, right: i16, bottom: i16, left: i16 },
+}
+
+pub fn Edges.all(value: i16) -> Edges { Edges.All { value } }
+pub fn Edges.pair(vertical: i16, horizontal: i16) -> Edges { Edges.Pair { vertical, horizontal } }
+pub fn Edges.quad(top: i16, right: i16, bottom: i16, left: i16) -> Edges { Edges.Quad { top, right, bottom, left } }
+
+pub fn Edges.to_json_value(e: Edges) -> std.json.Value {
+    match e {
+        .All { value } => json_i64(value.to_i64())
+        .Pair { vertical, horizontal } => json_arr([json_i64(vertical.to_i64()), json_i64(horizontal.to_i64())])
+        .Quad { top, right, bottom, left } => json_arr([
+            json_i64(top.to_i64()),
+            json_i64(right.to_i64()),
+            json_i64(bottom.to_i64()),
+            json_i64(left.to_i64()),
+        ])
+    }
+}
+
+/// Installation log listbox colors.
+@derive(Copy, Eq, Show)
+pub enum InstallColors {
+    Windows,
+    Custom { foreground_rgb: u32, background_rgb: u32 },
+}
+
+pub fn InstallColors.to_json_value(c: InstallColors) -> std.json.Value {
+    match c {
+        .Windows => json_str("windows")
+        .Custom { foreground_rgb, background_rgb } => {
+            let inner = json_obj()
+            jo_u64(mut inner, "foregroundRgb", foreground_rgb.to_u64())
+            jo_u64(mut inner, "backgroundRgb", background_rgb.to_u64())
+            let outer = json_obj()
+            jo_set(mut outer, "custom", jo_finish(move inner))
+            jo_finish(move outer)
+        }
+    }
+}
+
+/// License RichEdit control background.
+@derive(Copy, Eq, Show)
+pub enum LicenseBg {
+    Gray,
+    Windows,
+    Rgb { rgb: u32 },
+}
+
+pub fn LicenseBg.to_json_value(b: LicenseBg) -> std.json.Value {
+    match b {
+        .Gray => json_str("gray")
+        .Windows => json_str("windows")
+        .Rgb { rgb } => {
+            let obj = json_obj()
+            jo_u64(mut obj, "rgb", rgb.to_u64())
+            jo_finish(move obj)
+        }
+    }
+}
+
+/// Disk space label overrides.
+@derive(Eq, Show)
+pub enum SpaceTexts {
+    Disabled,
+    Custom { required: str = "", available: str = "" },
+}
+
+pub fn SpaceTexts.to_json_value(s: SpaceTexts) -> std.json.Value {
+    match s {
+        .Disabled => json_str("disabled")
+        .Custom { required, available } => {
+            let inner = json_obj()
+            jo_non_empty(mut inner, "required", required)
+            jo_non_empty(mut inner, "available", available)
+            let outer = json_obj()
+            jo_set(mut outer, "custom", jo_finish(move inner))
+            jo_finish(move outer)
+        }
+    }
+}
+
+/// License acceptance enforcement mode.
+@derive(Eq, Show)
+pub enum LicenseForceSelection {
+    Off,
+    Checkbox { accept_text: str = "" },
+    RadioButtons { accept_text: str = "", decline_text: str = "" },
+}
+
+pub fn LicenseForceSelection.to_json_value(l: LicenseForceSelection) -> std.json.Value {
+    match l {
+        .Off => json_str("off")
+        .Checkbox { accept_text } => {
+            let inner = json_obj()
+            jo_non_empty(mut inner, "acceptText", accept_text)
+            let outer = json_obj()
+            jo_set(mut outer, "checkbox", jo_finish(move inner))
+            jo_finish(move outer)
+        }
+        .RadioButtons { accept_text, decline_text } => {
+            let inner = json_obj()
+            jo_non_empty(mut inner, "acceptText", accept_text)
+            jo_non_empty(mut inner, "declineText", decline_text)
+            let outer = json_obj()
+            jo_set(mut outer, "radioButtons", jo_finish(move inner))
+            jo_finish(move outer)
+        }
+    }
+}
+
+/// PE manifest `supportedOS` entries.
+@derive(Eq, Show)
+pub enum SupportedOs {
+    Default,
+    None,
+    All,
+    Explicit { os_list: Vec<str> },
+}
+
+pub fn SupportedOs.to_json_value(s: SupportedOs) -> std.json.Value {
+    match s {
+        .Default => json_str("default")
+        .None => json_str("none")
+        .All => json_str("all")
+        .Explicit { os_list } => {
+            let obj = json_obj()
+            jo_set(mut obj, "explicit", json_str_arr(os_list))
+            jo_finish(move obj)
+        }
+    }
+}
+
+// --- Core Declarative Spec Structs ---
+
+@derive(Eq)
+pub struct InstallDirRegKey {
+    pub root: RegRoot,
+    pub subkey: str,
+    pub value_name: str,
+    pub auto_write: Option<bool> = .None,
+}
+
+pub fn InstallDirRegKey.to_json_value(k: InstallDirRegKey) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "root", k.root.wire())
+    jo_str(mut obj, "subkey", k.subkey)
+    jo_str(mut obj, "valueName", k.value_name)
+    jo_some_bool(mut obj, "autoWrite", k.auto_write)
+    jo_finish(move obj)
+}
+
+@derive(Copy, Eq)
+pub struct Compression {
+    pub codec: Option<Codec> = .None,
+    pub solid: Option<bool> = .None,
+    pub mode: Option<CompressMode> = .None,
+    pub level: Option<u32> = .None,
+    pub dict_size_mb: Option<u32> = .None,
+    pub datablock_optimize: Option<bool> = .None,
+}
+
+pub fn Compression.default() -> Compression { Compression {} }
+
+pub fn Compression.to_json_value(c: Compression) -> std.json.Value {
+    let obj = json_obj()
+    if c.codec is .Some(v) { jo_str(mut obj, "codec", v.wire()) }
+    jo_some_bool(mut obj, "solid", c.solid)
+    if c.mode is .Some(v) { jo_str(mut obj, "mode", v.wire()) }
+    jo_some_u32(mut obj, "level", c.level)
+    jo_some_u32(mut obj, "dictSizeMb", c.dict_size_mb)
+    jo_some_bool(mut obj, "datablockOptimize", c.datablock_optimize)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct ManifestAppend {
+    pub xpath: str,
+    pub xml: str,
+}
+
+pub fn ManifestAppend.to_json_value(m: ManifestAppend) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "xpath", m.xpath)
+    jo_str(mut obj, "xml", m.xml)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct VersionInfo {
+    pub product_version: str = "",
+    pub file_version: str = "",
+    pub file_description: str = "",
+    pub company_name: str = "",
+    pub legal_copyright: str = "",
+    pub original_filename: str = "",
+    pub product_name: str = "",
+    pub comments: str = "",
+    pub extra_keys: Map<str, str> = Map.new(),
+}
+
+pub fn VersionInfo.default() -> VersionInfo { VersionInfo {} }
+
+pub fn VersionInfo.to_json_value(v: VersionInfo) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "productVersion", v.product_version)
+    jo_non_empty(mut obj, "fileVersion", v.file_version)
+    jo_non_empty(mut obj, "fileDescription", v.file_description)
+    jo_non_empty(mut obj, "companyName", v.company_name)
+    jo_non_empty(mut obj, "legalCopyright", v.legal_copyright)
+    jo_non_empty(mut obj, "originalFilename", v.original_filename)
+    jo_non_empty(mut obj, "productName", v.product_name)
+    jo_non_empty(mut obj, "comments", v.comments)
+    if v.extra_keys.len() > 0u64 {
+        jo_set(mut obj, "extraKeys", json_str_map(v.extra_keys))
+    }
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct ExtraIcon {
+    pub resource_id: u16,
+    pub path: str,
+    pub lang_id: Option<u16> = .None,
+}
+
+pub fn ExtraIcon.to_json_value(i: ExtraIcon) -> std.json.Value {
+    let obj = json_obj()
+    jo_u64(mut obj, "resourceId", i.resource_id.to_u64())
+    jo_str(mut obj, "path", i.path)
+    jo_some_u16(mut obj, "langId", i.lang_id)
+    jo_finish(move obj)
+}
+
+@derive(Copy, Eq)
+pub struct BrandingImage {
+    pub position: BrandingPosition,
+    pub size: u16,
+    pub padding: Option<u16> = .None,
+    pub dialog_units: Option<bool> = .None,
+}
+
+pub fn BrandingImage.to_json_value(b: BrandingImage) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "position", b.position.wire())
+    jo_u64(mut obj, "size", b.size.to_u64())
+    jo_some_u16(mut obj, "padding", b.padding)
+    jo_some_bool(mut obj, "dialogUnits", b.dialog_units)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Branding {
+    pub text: str = "",
+    pub trim: Option<BrandingTrim> = .None,
+    pub images: Vec<BrandingImage> = [],
+}
+
+pub fn Branding.default() -> Branding { Branding {} }
+
+pub fn Branding.to_json_value(b: Branding) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "text", b.text)
+    if b.trim is .Some(t) { jo_str(mut obj, "trim", t.wire()) }
+    if !b.images.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for img in b.images { arr.push(img.to_json_value()) }
+        jo_set(mut obj, "images", json_arr(move arr))
+    }
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Pe {
+    pub request_execution_level: Option<ExecutionLevel> = .None,
+    pub xp_style: Option<bool> = .None,
+    pub dpi_aware: Option<DpiAware> = .None,
+    pub dpi_awareness: str = "",
+    pub long_path_aware: Option<LongPathAware> = .None,
+    pub supported_os: Option<SupportedOs> = .None,
+    pub max_version_tested: str = "",
+    pub gdi_scaling: Option<bool> = .None,
+    pub disable_window_filtering: Option<bool> = .None,
+    pub segment_heap: Option<bool> = .None,
+    pub active_code_page: str = "",
+    pub custom_manifest_appends: Vec<ManifestAppend> = [],
+    pub version_info: Option<VersionInfo> = .None,
+    pub icon: str = "",
+    pub uninstall_icon: str = "",
+    pub extra_icons: Vec<ExtraIcon> = [],
+    pub branding: Option<Branding> = .None,
+    pub crc_check: Option<CrcCheck> = .None,
+    pub allow_skip_files: Option<bool> = .None,
+    pub dll_characteristics_add: u16 = 0u16,
+    pub dll_characteristics_remove: u16 = 0u16,
+    pub subsystem_version: Option<(u16, u16)> = .None,
+}
+
+pub fn Pe.default() -> Pe { Pe {} }
+
+pub fn Pe.to_json_value(p: Pe) -> std.json.Value {
+    let obj = json_obj()
+    if p.request_execution_level is .Some(v) { jo_str(mut obj, "requestExecutionLevel", v.wire()) }
+    jo_some_bool(mut obj, "xpStyle", p.xp_style)
+    if p.dpi_aware is .Some(v) { jo_str(mut obj, "dpiAware", v.wire()) }
+    jo_non_empty(mut obj, "dpiAwareness", p.dpi_awareness)
+    if p.long_path_aware is .Some(v) { jo_str(mut obj, "longPathAware", v.wire()) }
+    if p.supported_os is .Some(v) { jo_set(mut obj, "supportedOs", v.to_json_value()) }
+    jo_non_empty(mut obj, "maxVersionTested", p.max_version_tested)
+    jo_some_bool(mut obj, "gdiScaling", p.gdi_scaling)
+    jo_some_bool(mut obj, "disableWindowFiltering", p.disable_window_filtering)
+    jo_some_bool(mut obj, "segmentHeap", p.segment_heap)
+    jo_non_empty(mut obj, "activeCodePage", p.active_code_page)
+    if !p.custom_manifest_appends.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for a in p.custom_manifest_appends { arr.push(a.to_json_value()) }
+        jo_set(mut obj, "customManifestAppends", json_arr(move arr))
+    }
+    if p.version_info is .Some(v) { jo_set(mut obj, "versionInfo", v.to_json_value()) }
+    jo_non_empty(mut obj, "icon", p.icon)
+    jo_non_empty(mut obj, "uninstallIcon", p.uninstall_icon)
+    if !p.extra_icons.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for i in p.extra_icons { arr.push(i.to_json_value()) }
+        jo_set(mut obj, "extraIcons", json_arr(move arr))
+    }
+    if p.branding is .Some(b) { jo_set(mut obj, "branding", b.to_json_value()) }
+    if p.crc_check is .Some(v) { jo_str(mut obj, "crcCheck", v.wire()) }
+    jo_some_bool(mut obj, "allowSkipFiles", p.allow_skip_files)
+    if p.dll_characteristics_add != 0u16 {
+        jo_u64(mut obj, "dllCharacteristicsAdd", p.dll_characteristics_add.to_u64())
+    }
+    if p.dll_characteristics_remove != 0u16 {
+        jo_u64(mut obj, "dllCharacteristicsRemove", p.dll_characteristics_remove.to_u64())
+    }
+    if p.subsystem_version is .Some((maj, min)) {
+        jo_set(mut obj, "subsystemVersion", json_arr([json_u64(maj.to_u64()), json_u64(min.to_u64())]))
+    }
+    jo_finish(move obj)
+}
+
+// --- UI Spec Structs ---
+
+@derive(Copy, Eq)
+pub struct WindowSize {
+    pub width: i16,
+    pub height: i16,
+}
+
+pub fn WindowSize.to_json_value(w: WindowSize) -> std.json.Value {
+    let obj = json_obj()
+    jo_i64(mut obj, "width", w.width.to_i64())
+    jo_i64(mut obj, "height", w.height.to_i64())
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Font {
+    pub face_name: str,
+    pub size: u32,
+}
+
+pub fn Font.to_json_value(f: Font) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "faceName", f.face_name)
+    jo_u64(mut obj, "size", f.size.to_u64())
+    jo_finish(move obj)
+}
+
+@derive(Copy, Eq)
+pub struct BgGradient {
+    pub top_rgb: u32,
+    pub bottom_rgb: u32,
+    pub text_rgb: Option<u32> = .None,
+}
+
+pub fn BgGradient.to_json_value(g: BgGradient) -> std.json.Value {
+    let obj = json_obj()
+    jo_u64(mut obj, "topRgb", g.top_rgb.to_u64())
+    jo_u64(mut obj, "bottomRgb", g.bottom_rgb.to_u64())
+    jo_some_u32(mut obj, "textRgb", g.text_rgb)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct BgFont {
+    pub face_name: str,
+    pub height: Option<i32> = .None,
+    pub weight: Option<i32> = .None,
+    pub italic: Option<bool> = .None,
+    pub underline: Option<bool> = .None,
+    pub strike_out: Option<bool> = .None,
+}
+
+pub fn BgFont.to_json_value(f: BgFont) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "faceName", f.face_name)
+    jo_some_i32(mut obj, "height", f.height)
+    jo_some_i32(mut obj, "weight", f.weight)
+    jo_some_bool(mut obj, "italic", f.italic)
+    jo_some_bool(mut obj, "underline", f.underline)
+    jo_some_bool(mut obj, "strikeOut", f.strike_out)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct ButtonTexts {
+    pub back: str = "",
+    pub next: str = "",
+    pub cancel: str = "",
+    pub close: str = "",
+    pub install: str = "",
+    pub uninstall: str = "",
+    pub details: str = "",
+}
+
+pub fn ButtonTexts.default() -> ButtonTexts { ButtonTexts {} }
+
+pub fn ButtonTexts.to_json_value(b: ButtonTexts) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "back", b.back)
+    jo_non_empty(mut obj, "next", b.next)
+    jo_non_empty(mut obj, "cancel", b.cancel)
+    jo_non_empty(mut obj, "close", b.close)
+    jo_non_empty(mut obj, "install", b.install)
+    jo_non_empty(mut obj, "uninstall", b.uninstall)
+    jo_non_empty(mut obj, "details", b.details)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct FileErrorText {
+    pub with_ignore: str = "",
+    pub without_ignore: str = "",
+}
+
+pub fn FileErrorText.to_json_value(f: FileErrorText) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "withIgnore", f.with_ignore)
+    jo_non_empty(mut obj, "withoutIgnore", f.without_ignore)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct WelcomePage {
+    pub title: str = "",
+    pub text: str = "",
+    pub next_button_text: str = "",
+}
+
+pub fn WelcomePage.default() -> WelcomePage { WelcomePage {} }
+
+pub fn WelcomePage.to_json_value(w: WelcomePage) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "title", w.title)
+    jo_non_empty(mut obj, "text", w.text)
+    jo_non_empty(mut obj, "nextButtonText", w.next_button_text)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct LicensePage {
+    pub file: str = "",
+    pub text: str = "",
+    pub rtf: str = "",
+    pub lang_string: str = "",
+    pub force_selection: Option<LicenseForceSelection> = .None,
+    pub header_text: str = "",
+    pub button_text: str = "",
+}
+
+pub fn LicensePage.default() -> LicensePage { LicensePage {} }
+
+pub fn LicensePage.to_json_value(l: LicensePage) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "file", l.file)
+    jo_non_empty(mut obj, "text", l.text)
+    jo_non_empty(mut obj, "rtf", l.rtf)
+    jo_non_empty(mut obj, "langString", l.lang_string)
+    if l.force_selection is .Some(fs) { jo_set(mut obj, "forceSelection", fs.to_json_value()) }
+    jo_non_empty(mut obj, "headerText", l.header_text)
+    jo_non_empty(mut obj, "buttonText", l.button_text)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct StartMenu {
+    pub default_folder: str = "",
+    pub registry_root: Option<RegRoot> = .None,
+    pub registry_key: str = "",
+    pub registry_value: str = "",
+    pub disable_checkbox: Option<bool> = .None,
+    pub var_name: str = "",
+}
+
+pub fn StartMenu.default() -> StartMenu { StartMenu {} }
+
+pub fn StartMenu.to_json_value(s: StartMenu) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "defaultFolder", s.default_folder)
+    if s.registry_root is .Some(r) { jo_str(mut obj, "registryRoot", r.wire()) }
+    jo_non_empty(mut obj, "registryKey", s.registry_key)
+    jo_non_empty(mut obj, "registryValue", s.registry_value)
+    jo_some_bool(mut obj, "disableCheckbox", s.disable_checkbox)
+    jo_non_empty(mut obj, "varName", s.var_name)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct FinishPage {
+    pub title: str = "",
+    pub text: str = "",
+    pub run: str = "",
+    pub run_parameters: str = "",
+    pub run_text: str = "",
+    pub run_checked: Option<bool> = .None,
+    pub show_readme: str = "",
+    pub show_readme_text: str = "",
+    pub show_readme_checked: Option<bool> = .None,
+    pub link_text: str = "",
+    pub link_location: str = "",
+    pub reboot_support: Option<bool> = .None,
+}
+
+pub fn FinishPage.default() -> FinishPage { FinishPage {} }
+
+pub fn FinishPage.to_json_value(f: FinishPage) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "title", f.title)
+    jo_non_empty(mut obj, "text", f.text)
+    jo_non_empty(mut obj, "run", f.run)
+    jo_non_empty(mut obj, "runParameters", f.run_parameters)
+    jo_non_empty(mut obj, "runText", f.run_text)
+    jo_some_bool(mut obj, "runChecked", f.run_checked)
+    jo_non_empty(mut obj, "showReadme", f.show_readme)
+    jo_non_empty(mut obj, "showReadmeText", f.show_readme_text)
+    jo_some_bool(mut obj, "showReadmeChecked", f.show_readme_checked)
+    jo_non_empty(mut obj, "linkText", f.link_text)
+    jo_non_empty(mut obj, "linkLocation", f.link_location)
+    jo_some_bool(mut obj, "rebootSupport", f.reboot_support)
+    jo_finish(move obj)
+}
+
+/// Native custom control inside a `nativeCustom` page or auto-layout container.
+@derive(Eq)
+pub struct CustomControl {
+    pub id: str,
+    pub kind: ControlKind,
+    pub x: i16 = 0i16,
+    pub y: i16 = 0i16,
+    pub width: i16 = 0i16,
+    pub height: i16 = 0i16,
+    pub text: str = "",
+    pub bind_var: str = "",
+    pub options: Vec<str> = [],
+    pub checked: Option<bool> = .None,
+    pub flags: u32 = 0u32,
+    pub on_change: Option<CallbackAction> = .None,
+    pub on_click: Option<CallbackAction> = .None,
+    pub font_name: str = "",
+    pub font_size: u16 = 0u16,
+    pub bold: Option<bool> = .None,
+    pub color: Option<u32> = .None,
+    pub bg_color: Option<u32> = .None,
+    pub bg_transparent: Option<bool> = .None,
+    pub placeholder: str = "",
+    pub tooltip: str = "",
+    pub border_radius: u16 = 0u16,
+    pub border_color: Option<u32> = .None,
+    pub gradient_to: Option<u32> = .None,
+    pub gradient_angle: u16 = 0u16,
+    pub src: str = "",
+    pub fit: Option<ImageFit> = .None,
+    pub value: i32 = 0i32,
+    pub min: i32 = 0i32,
+    pub max: i32 = 0i32,
+    pub marquee: Option<bool> = .None,
+    pub disabled: Option<bool> = .None,
+    pub hidden: Option<bool> = .None,
+    pub flex: u16 = 0u16,
+    pub min_width: i16 = 0i16,
+    pub min_height: i16 = 0i16,
+    pub max_width: i16 = 0i16,
+    pub max_height: i16 = 0i16,
+    pub col_span: u8 = 0u8,
+    pub margin: Option<Edges> = .None,
+}
+
+pub fn CustomControl.new(id: str, kind: ControlKind) -> CustomControl {
+    CustomControl { id: id.clone(), kind }
+}
+
+pub fn CustomControl.to_json_value(c: CustomControl) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "id", c.id)
+    jo_str(mut obj, "kind", c.kind.wire())
+    if c.x != 0i16 { jo_i64(mut obj, "x", c.x.to_i64()) }
+    if c.y != 0i16 { jo_i64(mut obj, "y", c.y.to_i64()) }
+    if c.width != 0i16 { jo_i64(mut obj, "width", c.width.to_i64()) }
+    if c.height != 0i16 { jo_i64(mut obj, "height", c.height.to_i64()) }
+    jo_non_empty(mut obj, "text", c.text)
+    jo_non_empty(mut obj, "bindVar", c.bind_var)
+    if !c.options.is_empty() { jo_set(mut obj, "options", json_str_arr(c.options)) }
+    jo_some_bool(mut obj, "checked", c.checked)
+    if c.flags != 0u32 { jo_u64(mut obj, "flags", c.flags.to_u64()) }
+    if c.on_change is .Some(a) { jo_set(mut obj, "onChange", a.to_json_value()) }
+    if c.on_click is .Some(a) { jo_set(mut obj, "onClick", a.to_json_value()) }
+    jo_non_empty(mut obj, "fontName", c.font_name)
+    if c.font_size != 0u16 { jo_u64(mut obj, "fontSize", c.font_size.to_u64()) }
+    jo_some_bool(mut obj, "bold", c.bold)
+    jo_some_u32(mut obj, "color", c.color)
+    jo_some_u32(mut obj, "bgColor", c.bg_color)
+    jo_some_bool(mut obj, "bgTransparent", c.bg_transparent)
+    jo_non_empty(mut obj, "placeholder", c.placeholder)
+    jo_non_empty(mut obj, "tooltip", c.tooltip)
+    if c.border_radius != 0u16 { jo_u64(mut obj, "borderRadius", c.border_radius.to_u64()) }
+    jo_some_u32(mut obj, "borderColor", c.border_color)
+    jo_some_u32(mut obj, "gradientTo", c.gradient_to)
+    if c.gradient_angle != 0u16 { jo_u64(mut obj, "gradientAngle", c.gradient_angle.to_u64()) }
+    jo_non_empty(mut obj, "src", c.src)
+    if c.fit is .Some(f) { jo_str(mut obj, "fit", f.wire()) }
+    if c.value != 0i32 { jo_i64(mut obj, "value", c.value.to_i64()) }
+    if c.min != 0i32 { jo_i64(mut obj, "min", c.min.to_i64()) }
+    if c.max != 0i32 { jo_i64(mut obj, "max", c.max.to_i64()) }
+    jo_some_bool(mut obj, "marquee", c.marquee)
+    jo_some_bool(mut obj, "disabled", c.disabled)
+    jo_some_bool(mut obj, "hidden", c.hidden)
+    if c.flex != 0u16 { jo_u64(mut obj, "flex", c.flex.to_u64()) }
+    if c.min_width != 0i16 { jo_i64(mut obj, "minWidth", c.min_width.to_i64()) }
+    if c.min_height != 0i16 { jo_i64(mut obj, "minHeight", c.min_height.to_i64()) }
+    if c.max_width != 0i16 { jo_i64(mut obj, "maxWidth", c.max_width.to_i64()) }
+    if c.max_height != 0i16 { jo_i64(mut obj, "maxHeight", c.max_height.to_i64()) }
+    if c.col_span != 0u8 { jo_u64(mut obj, "colSpan", c.col_span.to_u64()) }
+    if c.margin is .Some(m) { jo_set(mut obj, "margin", m.to_json_value()) }
+    jo_finish(move obj)
+}
+
+/// Declarative auto-layout container node.
+@derive(Eq)
+pub struct LayoutContainer {
+    pub kind: LayoutKind,
+    pub id: str = "",
+    pub gap: i16 = 0i16,
+    pub padding: Option<Edges> = .None,
+    pub margin: Option<Edges> = .None,
+    pub align: Option<LayoutAlign> = .None,
+    pub justify: Option<LayoutJustify> = .None,
+    pub columns: u8 = 0u8,
+    pub flex: u16 = 0u16,
+    pub width: i16 = 0i16,
+    pub height: i16 = 0i16,
+    pub min_width: i16 = 0i16,
+    pub min_height: i16 = 0i16,
+    pub max_width: i16 = 0i16,
+    pub max_height: i16 = 0i16,
+    pub col_span: u8 = 0u8,
+    pub bg_color: Option<u32> = .None,
+    pub border_color: Option<u32> = .None,
+    pub border_radius: u16 = 0u16,
+    pub gradient_to: Option<u32> = .None,
+    pub gradient_angle: u16 = 0u16,
+    pub children: Vec<LayoutNode> = [],
+}
+
+/// Untagged union of a `LayoutContainer` or a leaf `CustomControl`.
+@derive(Eq)
+pub enum LayoutNode {
+    Container { container: LayoutContainer },
+    Control { control: CustomControl },
+}
+
+pub fn LayoutNode.from_container(move container: LayoutContainer) -> LayoutNode {
+    LayoutNode.Container { container: move container }
+}
+
+pub fn LayoutNode.from_control(move control: CustomControl) -> LayoutNode {
+    LayoutNode.Control { control: move control }
+}
+
+pub fn LayoutContainer.to_json_value(l: LayoutContainer) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "type", l.kind.wire())
+    jo_non_empty(mut obj, "id", l.id)
+    if l.gap != 0i16 { jo_i64(mut obj, "gap", l.gap.to_i64()) }
+    if l.padding is .Some(p) { jo_set(mut obj, "padding", p.to_json_value()) }
+    if l.margin is .Some(m) { jo_set(mut obj, "margin", m.to_json_value()) }
+    if l.align is .Some(a) { jo_str(mut obj, "align", a.wire()) }
+    if l.justify is .Some(j) { jo_str(mut obj, "justify", j.wire()) }
+    if l.columns != 0u8 { jo_u64(mut obj, "columns", l.columns.to_u64()) }
+    if l.flex != 0u16 { jo_u64(mut obj, "flex", l.flex.to_u64()) }
+    if l.width != 0i16 { jo_i64(mut obj, "width", l.width.to_i64()) }
+    if l.height != 0i16 { jo_i64(mut obj, "height", l.height.to_i64()) }
+    if l.min_width != 0i16 { jo_i64(mut obj, "minWidth", l.min_width.to_i64()) }
+    if l.min_height != 0i16 { jo_i64(mut obj, "minHeight", l.min_height.to_i64()) }
+    if l.max_width != 0i16 { jo_i64(mut obj, "maxWidth", l.max_width.to_i64()) }
+    if l.max_height != 0i16 { jo_i64(mut obj, "maxHeight", l.max_height.to_i64()) }
+    if l.col_span != 0u8 { jo_u64(mut obj, "colSpan", l.col_span.to_u64()) }
+    jo_some_u32(mut obj, "bgColor", l.bg_color)
+    jo_some_u32(mut obj, "borderColor", l.border_color)
+    if l.border_radius != 0u16 { jo_u64(mut obj, "borderRadius", l.border_radius.to_u64()) }
+    jo_some_u32(mut obj, "gradientTo", l.gradient_to)
+    if l.gradient_angle != 0u16 { jo_u64(mut obj, "gradientAngle", l.gradient_angle.to_u64()) }
+    if !l.children.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for ch in l.children {
+            arr.push(ch.to_json_value())
+        }
+        jo_set(mut obj, "children", json_arr(move arr))
+    }
+    jo_finish(move obj)
+}
+
+pub fn LayoutNode.to_json_value(n: LayoutNode) -> std.json.Value {
+    match n {
+        .Container { container } => container.to_json_value()
+        .Control { control } => control.to_json_value()
+    }
+}
+
+/// Wizard page or custom screen definition.
+@derive(Eq)
+pub struct Page {
+    pub kind: Option<PageKind> = .None,
+    pub dlg_id: Option<i32> = .None,
+    pub pre_func: str = "",
+    pub show_func: str = "",
+    pub leave_func: str = "",
+    pub on_create: Option<StepList> = .None,
+    pub on_show: Option<CallbackAction> = .None,
+    pub on_leave: Option<StepList> = .None,
+    pub caption: str = "",
+    pub header_title: str = "",
+    pub header_subtitle: str = "",
+    pub full_window: Option<bool> = .None,
+    pub finish_run_checked: Option<bool> = .None,
+    pub finish_readme_checked: Option<bool> = .None,
+    pub finish_link_url: str = "",
+    pub back_text: str = "",
+    pub next_text: str = "",
+    pub click_next_text: str = "",
+    pub cancel_text: str = "",
+    pub dir_var: str = "",
+    pub license: Option<LicensePage> = .None,
+    pub flags: u32 = 0u32,
+    pub parms: Vec<str> = [],
+    pub controls: Vec<CustomControl> = [],
+    pub layout: Option<LayoutNode> = .None,
+}
+
+pub fn Page.of_kind(kind: PageKind) -> Page {
+    Page { kind: .Some(kind) }
+}
+
+pub fn Page.to_json_value(p: Page) -> std.json.Value {
+    let obj = json_obj()
+    let resolved_kind = match p.kind {
+        .Some(k) => Option<PageKind>.Some(k)
+        .None => {
+            if !p.controls.is_empty() || p.layout is .Some(_) {
+                Option<PageKind>.Some(PageKind.NativeCustom)
+            } else if p.on_create is .Some(_) {
+                Option<PageKind>.Some(PageKind.Custom)
+            } else {
+                Option<PageKind>.None
+            }
+        }
+    }
+    if resolved_kind is .Some(k) { jo_str(mut obj, "kind", k.wire()) }
+    jo_some_i32(mut obj, "dlgId", p.dlg_id)
+    jo_non_empty(mut obj, "preFunc", p.pre_func)
+    jo_non_empty(mut obj, "showFunc", p.show_func)
+    jo_non_empty(mut obj, "leaveFunc", p.leave_func)
+    if p.on_create is .Some(s) { jo_set(mut obj, "onCreate", s.to_json_value()) }
+    if p.on_show is .Some(a) { jo_set(mut obj, "onShow", a.to_json_value()) }
+    if p.on_leave is .Some(s) { jo_set(mut obj, "onLeave", s.to_json_value()) }
+    jo_non_empty(mut obj, "caption", p.caption)
+    jo_non_empty(mut obj, "headerTitle", p.header_title)
+    jo_non_empty(mut obj, "headerSubtitle", p.header_subtitle)
+    jo_some_bool(mut obj, "fullWindow", p.full_window)
+    jo_some_bool(mut obj, "finishRunChecked", p.finish_run_checked)
+    jo_some_bool(mut obj, "finishReadmeChecked", p.finish_readme_checked)
+    jo_non_empty(mut obj, "finishLinkUrl", p.finish_link_url)
+    jo_non_empty(mut obj, "backText", p.back_text)
+    jo_non_empty(mut obj, "nextText", p.next_text)
+    jo_non_empty(mut obj, "clickNextText", p.click_next_text)
+    jo_non_empty(mut obj, "cancelText", p.cancel_text)
+    jo_non_empty(mut obj, "dirVar", p.dir_var)
+    if p.license is .Some(l) { jo_set(mut obj, "license", l.to_json_value()) }
+    if p.flags != 0u32 { jo_u64(mut obj, "flags", p.flags.to_u64()) }
+    if !p.parms.is_empty() { jo_set(mut obj, "parms", json_str_arr(p.parms)) }
+    if !p.controls.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for ctrl in p.controls { arr.push(ctrl.to_json_value()) }
+        jo_set(mut obj, "controls", json_arr(move arr))
+    }
+    if p.layout is .Some(l) { jo_set(mut obj, "layout", l.to_json_value()) }
+    jo_finish(move obj)
+}
+
+/// Installer wizard UI configuration.
+@derive(Eq)
+pub struct Ui {
+    pub theme: Option<UiTheme> = .None,
+    pub ui_file: str = "",
+    pub check_bitmap: str = "",
+    pub window_icon: Option<bool> = .None,
+    pub header_bitmap: str = "",
+    pub header_bitmap_right: Option<bool> = .None,
+    pub welcome_bitmap: str = "",
+    pub unwelcome_bitmap: str = "",
+    pub bg_color: Option<u32> = .None,
+    pub text_color: Option<u32> = .None,
+    pub header_transparent_text: Option<bool> = .None,
+    pub window_size: Option<WindowSize> = .None,
+    pub resizable: Option<bool> = .None,
+    pub color_scheme: Option<ColorScheme> = .None,
+    pub backdrop: Option<Backdrop> = .None,
+    pub corner_preference: Option<CornerPreference> = .None,
+    pub accent_color: Option<u32> = .None,
+    pub font: Option<Font> = .None,
+    pub bg_gradient: Option<BgGradient> = .None,
+    pub bg_font: Option<BgFont> = .None,
+    pub install_colors: Option<InstallColors> = .None,
+    pub license_bg: Option<LicenseBg> = .None,
+    pub progress_smooth: Option<bool> = .None,
+    pub progress_colored: Option<bool> = .None,
+    pub caption: str = "",
+    pub uninstall_caption: str = "",
+    pub completed_text: str = "",
+    pub button_texts: Option<ButtonTexts> = .None,
+    pub space_texts: Option<SpaceTexts> = .None,
+    pub file_error_text: Option<FileErrorText> = .None,
+    pub welcome: Option<WelcomePage> = .None,
+    pub license: Option<LicensePage> = .None,
+    pub start_menu: Option<StartMenu> = .None,
+    pub finish: Option<FinishPage> = .None,
+    pub pages: Vec<Page> = [],
+    pub enable_last_page_cancel: Option<bool> = .None,
+    pub uninst_enable_last_page_cancel: Option<bool> = .None,
+}
+
+pub fn Ui.default() -> Ui { Ui {} }
+
+pub fn Ui.to_json_value(u: Ui) -> std.json.Value {
+    let obj = json_obj()
+    if u.theme is .Some(v) { jo_str(mut obj, "theme", v.wire()) }
+    jo_non_empty(mut obj, "uiFile", u.ui_file)
+    jo_non_empty(mut obj, "checkBitmap", u.check_bitmap)
+    jo_some_bool(mut obj, "windowIcon", u.window_icon)
+    jo_non_empty(mut obj, "headerBitmap", u.header_bitmap)
+    jo_some_bool(mut obj, "headerBitmapRight", u.header_bitmap_right)
+    jo_non_empty(mut obj, "welcomeBitmap", u.welcome_bitmap)
+    jo_non_empty(mut obj, "unwelcomeBitmap", u.unwelcome_bitmap)
+    jo_some_u32(mut obj, "bgColor", u.bg_color)
+    jo_some_u32(mut obj, "textColor", u.text_color)
+    jo_some_bool(mut obj, "headerTransparentText", u.header_transparent_text)
+    if u.window_size is .Some(w) { jo_set(mut obj, "windowSize", w.to_json_value()) }
+    jo_some_bool(mut obj, "resizable", u.resizable)
+    if u.color_scheme is .Some(c) { jo_str(mut obj, "colorScheme", c.wire()) }
+    if u.backdrop is .Some(b) { jo_str(mut obj, "backdrop", b.wire()) }
+    if u.corner_preference is .Some(c) { jo_str(mut obj, "cornerPreference", c.wire()) }
+    jo_some_u32(mut obj, "accentColor", u.accent_color)
+    if u.font is .Some(f) { jo_set(mut obj, "font", f.to_json_value()) }
+    if u.bg_gradient is .Some(g) { jo_set(mut obj, "bgGradient", g.to_json_value()) }
+    if u.bg_font is .Some(f) { jo_set(mut obj, "bgFont", f.to_json_value()) }
+    if u.install_colors is .Some(c) { jo_set(mut obj, "installColors", c.to_json_value()) }
+    if u.license_bg is .Some(l) { jo_set(mut obj, "licenseBg", l.to_json_value()) }
+    jo_some_bool(mut obj, "progressSmooth", u.progress_smooth)
+    jo_some_bool(mut obj, "progressColored", u.progress_colored)
+    jo_non_empty(mut obj, "caption", u.caption)
+    jo_non_empty(mut obj, "uninstallCaption", u.uninstall_caption)
+    jo_non_empty(mut obj, "completedText", u.completed_text)
+    if u.button_texts is .Some(b) { jo_set(mut obj, "buttonTexts", b.to_json_value()) }
+    if u.space_texts is .Some(s) { jo_set(mut obj, "spaceTexts", s.to_json_value()) }
+    if u.file_error_text is .Some(f) { jo_set(mut obj, "fileErrorText", f.to_json_value()) }
+    if u.welcome is .Some(w) { jo_set(mut obj, "welcome", w.to_json_value()) }
+    if u.license is .Some(l) { jo_set(mut obj, "license", l.to_json_value()) }
+    if u.start_menu is .Some(s) { jo_set(mut obj, "startMenu", s.to_json_value()) }
+    if u.finish is .Some(f) { jo_set(mut obj, "finish", f.to_json_value()) }
+    if !u.pages.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for p in u.pages { arr.push(p.to_json_value()) }
+        jo_set(mut obj, "pages", json_arr(move arr))
+    }
+    jo_some_bool(mut obj, "enableLastPageCancel", u.enable_last_page_cancel)
+    jo_some_bool(mut obj, "uninstEnableLastPageCancel", u.uninst_enable_last_page_cancel)
+    jo_finish(move obj)
+}
+
+// --- Payload, Registry, INI, Shortcut, Env, ARP, Upgrade, Uninstall ---
+
+/// A file packed from disk, raw bytes, or inline UTF-8 text.
+@derive(Eq)
+pub struct FileEntry {
+    pub source: str = "",
+    pub inline_bytes: Option<Vec<u8>> = .None,
+    pub inline_text: Option<str> = .None,
+    pub dest: str,
+    pub overwrite: Option<OverwriteMode> = .None,
+    pub reserve: Option<bool> = .None,
+    pub no_compress: Option<bool> = .None,
+    pub compress_level: Option<u32> = .None,
+    pub attributes: Option<u32> = .None,
+}
+
+pub fn FileEntry.from_source(source: str, dest: str) -> FileEntry {
+    FileEntry { source: source.clone(), dest: dest.clone() }
+}
+
+pub fn FileEntry.from_text(text: str, dest: str) -> FileEntry {
+    FileEntry { inline_text: .Some(text.clone()), dest: dest.clone() }
+}
+
+pub fn FileEntry.from_bytes(move bytes: Vec<u8>, dest: str) -> FileEntry {
+    FileEntry { inline_bytes: .Some(move bytes), dest: dest.clone() }
+}
+
+pub fn FileEntry.to_json_value(f: FileEntry) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "source", f.source)
+    if f.inline_bytes is .Some(bytes) { jo_set(mut obj, "inlineBytes", json_u8_arr(bytes)) }
+    jo_some_str(mut obj, "inlineText", f.inline_text)
+    jo_str(mut obj, "dest", f.dest)
+    if f.overwrite is .Some(o) { jo_str(mut obj, "overwrite", o.wire()) }
+    jo_some_bool(mut obj, "reserve", f.reserve)
+    jo_some_bool(mut obj, "noCompress", f.no_compress)
+    jo_some_u32(mut obj, "compressLevel", f.compress_level)
+    jo_some_u32(mut obj, "attributes", f.attributes)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct FileGlob {
+    pub base_dir: str,
+    pub include: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub dest_dir: str = "",
+    pub preserve_structure: Option<bool> = .None,
+    pub fail_if_empty: Option<bool> = .None,
+    pub overwrite: Option<OverwriteMode> = .None,
+    pub reserve: Option<bool> = .None,
+    pub no_compress: Option<bool> = .None,
+}
+
+pub fn FileGlob.to_json_value(g: FileGlob) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "baseDir", g.base_dir)
+    if !g.include.is_empty() { jo_set(mut obj, "include", json_str_arr(g.include)) }
+    if !g.exclude.is_empty() { jo_set(mut obj, "exclude", json_str_arr(g.exclude)) }
+    jo_non_empty(mut obj, "destDir", g.dest_dir)
+    jo_some_bool(mut obj, "preserveStructure", g.preserve_structure)
+    jo_some_bool(mut obj, "failIfEmpty", g.fail_if_empty)
+    if g.overwrite is .Some(o) { jo_str(mut obj, "overwrite", o.wire()) }
+    jo_some_bool(mut obj, "reserve", g.reserve)
+    jo_some_bool(mut obj, "noCompress", g.no_compress)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct RegEntry {
+    pub root: RegRoot,
+    pub subkey: str,
+    pub name: str,
+    pub kind: Option<RegValueKind> = .None,
+    pub value: str,
+    pub remove_on_uninstall: Option<bool> = .None,
+}
+
+pub fn RegEntry.to_json_value(r: RegEntry) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "root", r.root.wire())
+    jo_str(mut obj, "subkey", r.subkey)
+    jo_str(mut obj, "name", r.name)
+    if r.kind is .Some(k) { jo_str(mut obj, "kind", k.wire()) }
+    jo_str(mut obj, "value", r.value)
+    jo_some_bool(mut obj, "removeOnUninstall", r.remove_on_uninstall)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct IniEntry {
+    pub file: str,
+    pub section: str,
+    pub key: str,
+    pub value: str,
+    pub remove_on_uninstall: Option<bool> = .None,
+}
+
+pub fn IniEntry.to_json_value(i: IniEntry) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "file", i.file)
+    jo_str(mut obj, "section", i.section)
+    jo_str(mut obj, "key", i.key)
+    jo_str(mut obj, "value", i.value)
+    jo_some_bool(mut obj, "removeOnUninstall", i.remove_on_uninstall)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Shortcut {
+    pub link: str,
+    pub target: str,
+    pub parameters: str = "",
+    pub icon_file: str = "",
+    pub icon_index: u16 = 0u16,
+    pub show_cmd: Option<ShowWindowCmd> = .None,
+    pub hotkey: u16 = 0u16,
+    pub description: str = "",
+    pub no_working_dir: Option<bool> = .None,
+    pub remove_on_uninstall: Option<bool> = .None,
+}
+
+pub fn Shortcut.new(link: str, target: str) -> Shortcut {
+    Shortcut { link: link.clone(), target: target.clone() }
+}
+
+pub fn Shortcut.to_json_value(s: Shortcut) -> std.json.Value {
+    let obj = json_obj()
+    jo_str(mut obj, "link", s.link)
+    jo_str(mut obj, "target", s.target)
+    jo_non_empty(mut obj, "parameters", s.parameters)
+    jo_non_empty(mut obj, "iconFile", s.icon_file)
+    if s.icon_index != 0u16 { jo_u64(mut obj, "iconIndex", s.icon_index.to_u64()) }
+    if s.show_cmd is .Some(c) { jo_str(mut obj, "showCmd", c.wire()) }
+    if s.hotkey != 0u16 { jo_u64(mut obj, "hotkey", s.hotkey.to_u64()) }
+    jo_non_empty(mut obj, "description", s.description)
+    jo_some_bool(mut obj, "noWorkingDir", s.no_working_dir)
+    jo_some_bool(mut obj, "removeOnUninstall", s.remove_on_uninstall)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct EnvVar {
+    pub scope: Option<EnvScope> = .None,
+    pub name: str,
+    pub value: str,
+    pub append_path: Option<bool> = .None,
+    pub prepend_path: Option<bool> = .None,
+    pub remove_on_uninstall: Option<bool> = .None,
+}
+
+pub fn EnvVar.to_json_value(e: EnvVar) -> std.json.Value {
+    let obj = json_obj()
+    if e.scope is .Some(s) { jo_str(mut obj, "scope", s.wire()) }
+    jo_str(mut obj, "name", e.name)
+    jo_str(mut obj, "value", e.value)
+    jo_some_bool(mut obj, "appendPath", e.append_path)
+    jo_some_bool(mut obj, "prependPath", e.prepend_path)
+    jo_some_bool(mut obj, "removeOnUninstall", e.remove_on_uninstall)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Arp {
+    pub enabled: Option<bool> = .None,
+    pub registry_root: Option<RegRoot> = .None,
+    pub registry_key: str = "",
+    pub display_name: str = "",
+    pub display_version: str = "",
+    pub publisher: str = "",
+    pub display_icon: str = "",
+    pub install_location: str = "",
+    pub uninstall_string: str = "",
+    pub quiet_uninstall_string: str = "",
+    pub url_info_about: str = "",
+    pub help_link: str = "",
+    pub url_update_info: str = "",
+    pub contact: str = "",
+    pub comments: str = "",
+    pub estimated_size_kb: Option<u64> = .None,
+    pub no_modify: Option<bool> = .None,
+    pub no_repair: Option<bool> = .None,
+}
+
+pub fn Arp.default() -> Arp { Arp {} }
+
+pub fn Arp.to_json_value(a: Arp) -> std.json.Value {
+    let obj = json_obj()
+    jo_some_bool(mut obj, "enabled", a.enabled)
+    if a.registry_root is .Some(r) { jo_str(mut obj, "registryRoot", r.wire()) }
+    jo_non_empty(mut obj, "registryKey", a.registry_key)
+    jo_non_empty(mut obj, "displayName", a.display_name)
+    jo_non_empty(mut obj, "displayVersion", a.display_version)
+    jo_non_empty(mut obj, "publisher", a.publisher)
+    jo_non_empty(mut obj, "displayIcon", a.display_icon)
+    jo_non_empty(mut obj, "installLocation", a.install_location)
+    jo_non_empty(mut obj, "uninstallString", a.uninstall_string)
+    jo_non_empty(mut obj, "quietUninstallString", a.quiet_uninstall_string)
+    jo_non_empty(mut obj, "urlInfoAbout", a.url_info_about)
+    jo_non_empty(mut obj, "helpLink", a.help_link)
+    jo_non_empty(mut obj, "urlUpdateInfo", a.url_update_info)
+    jo_non_empty(mut obj, "contact", a.contact)
+    jo_non_empty(mut obj, "comments", a.comments)
+    jo_some_u64(mut obj, "estimatedSizeKb", a.estimated_size_kb)
+    jo_some_bool(mut obj, "noModify", a.no_modify)
+    jo_some_bool(mut obj, "noRepair", a.no_repair)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Upgrade {
+    pub mode: Option<UpgradeMode> = .None,
+    pub on_failure: Option<UpgradeFailurePolicy> = .None,
+    pub verify_publisher: Option<bool> = .None,
+    pub authorized_keys: Vec<str> = [],
+    pub allow_downgrade: Option<bool> = .None,
+    pub min_upgrade_version: str = "",
+    pub legacy_migration: Option<LegacyMigrationPolicy> = .None,
+    pub verify_target: str = "",
+    pub close_processes: Vec<str> = [],
+    pub registry_root: Option<RegRoot> = .None,
+    pub registry_key: str = "",
+    pub failure_prompt: str = "",
+    pub process_close_timeout_ms: Option<u32> = .None,
+}
+
+pub fn Upgrade.default() -> Upgrade { Upgrade {} }
+
+pub fn Upgrade.to_json_value(u: Upgrade) -> std.json.Value {
+    let obj = json_obj()
+    if u.mode is .Some(m) { jo_str(mut obj, "mode", m.wire()) }
+    if u.on_failure is .Some(f) { jo_str(mut obj, "onFailure", f.wire()) }
+    jo_some_bool(mut obj, "verifyPublisher", u.verify_publisher)
+    if !u.authorized_keys.is_empty() { jo_set(mut obj, "authorizedKeys", json_str_arr(u.authorized_keys)) }
+    jo_some_bool(mut obj, "allowDowngrade", u.allow_downgrade)
+    jo_non_empty(mut obj, "minUpgradeVersion", u.min_upgrade_version)
+    if u.legacy_migration is .Some(l) { jo_str(mut obj, "legacyMigration", l.wire()) }
+    jo_non_empty(mut obj, "verifyTarget", u.verify_target)
+    if !u.close_processes.is_empty() { jo_set(mut obj, "closeProcesses", json_str_arr(u.close_processes)) }
+    if u.registry_root is .Some(r) { jo_str(mut obj, "registryRoot", r.wire()) }
+    jo_non_empty(mut obj, "registryKey", u.registry_key)
+    jo_non_empty(mut obj, "failurePrompt", u.failure_prompt)
+    jo_some_u32(mut obj, "processCloseTimeoutMs", u.process_close_timeout_ms)
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Section {
+    pub id: str = "",
+    pub name: str,
+    pub description: str = "",
+    pub selected: Option<bool> = .None,
+    pub read_only: Option<bool> = .None,
+    pub bold: Option<bool> = .None,
+    pub hidden: Option<bool> = .None,
+    pub expanded: Option<bool> = .None,
+    pub group: Option<bool> = .None,
+    pub children: Vec<Section> = [],
+    pub install_types: Vec<u64> = [],
+    pub extra_size_kb: i64 = 0i64,
+    pub files: Vec<FileEntry> = [],
+    pub files_glob: Vec<FileGlob> = [],
+    pub dirs: Vec<str> = [],
+    pub registry: Vec<RegEntry> = [],
+    pub ini: Vec<IniEntry> = [],
+    pub shortcuts: Vec<Shortcut> = [],
+    pub env_vars: Vec<EnvVar> = [],
+    pub steps: Option<StepList> = .None,
+    pub run: Option<StepList> = .None,
+}
+
+pub fn Section.new(name: str) -> Section {
+    Section { name: name.clone() }
+}
+
+pub fn Section.to_json_value(s: Section) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "id", s.id)
+    jo_str(mut obj, "name", s.name)
+    jo_non_empty(mut obj, "description", s.description)
+    jo_some_bool(mut obj, "selected", s.selected)
+    jo_some_bool(mut obj, "readOnly", s.read_only)
+    jo_some_bool(mut obj, "bold", s.bold)
+    jo_some_bool(mut obj, "hidden", s.hidden)
+    jo_some_bool(mut obj, "expanded", s.expanded)
+    jo_some_bool(mut obj, "group", s.group)
+    if !s.children.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for ch in s.children { arr.push(ch.to_json_value()) }
+        jo_set(mut obj, "children", json_arr(move arr))
+    }
+    if !s.install_types.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for it in s.install_types { arr.push(json_u64(it)) }
+        jo_set(mut obj, "installTypes", json_arr(move arr))
+    }
+    if s.extra_size_kb != 0i64 { jo_i64(mut obj, "extraSizeKb", s.extra_size_kb) }
+    if !s.files.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for f in s.files { arr.push(f.to_json_value()) }
+        jo_set(mut obj, "files", json_arr(move arr))
+    }
+    if !s.files_glob.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for g in s.files_glob { arr.push(g.to_json_value()) }
+        jo_set(mut obj, "filesGlob", json_arr(move arr))
+    }
+    if !s.dirs.is_empty() { jo_set(mut obj, "dirs", json_str_arr(s.dirs)) }
+    if !s.registry.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for r in s.registry { arr.push(r.to_json_value()) }
+        jo_set(mut obj, "registry", json_arr(move arr))
+    }
+    if !s.ini.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for i in s.ini { arr.push(i.to_json_value()) }
+        jo_set(mut obj, "ini", json_arr(move arr))
+    }
+    if !s.shortcuts.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for sc in s.shortcuts { arr.push(sc.to_json_value()) }
+        jo_set(mut obj, "shortcuts", json_arr(move arr))
+    }
+    if !s.env_vars.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for e in s.env_vars { arr.push(e.to_json_value()) }
+        jo_set(mut obj, "envVars", json_arr(move arr))
+    }
+    if s.steps is .Some(st) { jo_set(mut obj, "steps", st.to_json_value()) }
+    if s.run is .Some(rn) { jo_set(mut obj, "run", rn.to_json_value()) }
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Uninstall {
+    pub enabled: Option<bool> = .None,
+    pub auto_uninstall: Option<bool> = .None,
+    pub filename: str = "",
+    pub payload: Option<UninstallerPayload> = .None,
+    pub delete_install_dir: Option<bool> = .None,
+    pub steps: Option<StepList> = .None,
+    pub run: Option<StepList> = .None,
+    pub sections: Vec<Section> = [],
+    pub pages: Vec<Page> = [],
+}
+
+pub fn Uninstall.default() -> Uninstall { Uninstall {} }
+
+pub fn Uninstall.to_json_value(u: Uninstall) -> std.json.Value {
+    let obj = json_obj()
+    jo_some_bool(mut obj, "enabled", u.enabled)
+    jo_some_bool(mut obj, "autoUninstall", u.auto_uninstall)
+    jo_non_empty(mut obj, "filename", u.filename)
+    if u.payload is .Some(p) { jo_str(mut obj, "payload", p.wire()) }
+    jo_some_bool(mut obj, "deleteInstallDir", u.delete_install_dir)
+    if u.steps is .Some(st) { jo_set(mut obj, "steps", st.to_json_value()) }
+    if u.run is .Some(rn) { jo_set(mut obj, "run", rn.to_json_value()) }
+    if !u.sections.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for s in u.sections { arr.push(s.to_json_value()) }
+        jo_set(mut obj, "sections", json_arr(move arr))
+    }
+    if !u.pages.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for p in u.pages { arr.push(p.to_json_value()) }
+        jo_set(mut obj, "pages", json_arr(move arr))
+    }
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Language {
+    pub lang_id: u16,
+    pub name: str = "",
+    pub font_name: str = "",
+    pub font_size: Option<u32> = .None,
+    pub rtl: Option<bool> = .None,
+    pub file: str = "",
+    pub strings: Map<str, str> = Map.new(),
+}
+
+pub fn Language.new(lang_id: u16) -> Language {
+    Language { lang_id }
+}
+
+pub fn Language.to_json_value(l: Language) -> std.json.Value {
+    let obj = json_obj()
+    jo_u64(mut obj, "langId", l.lang_id.to_u64())
+    jo_non_empty(mut obj, "name", l.name)
+    jo_non_empty(mut obj, "fontName", l.font_name)
+    jo_some_u32(mut obj, "fontSize", l.font_size)
+    jo_some_bool(mut obj, "rtl", l.rtl)
+    jo_non_empty(mut obj, "file", l.file)
+    if l.strings.len() > 0u64 { jo_set(mut obj, "strings", json_str_map(l.strings)) }
+    jo_finish(move obj)
+}
+
+@derive(Eq)
+pub struct Callbacks {
+    pub on_init: Option<CallbackAction> = .None,
+    pub on_inst_success: Option<CallbackAction> = .None,
+    pub on_inst_failed: Option<CallbackAction> = .None,
+    pub on_user_abort: Option<CallbackAction> = .None,
+    pub on_gui_init: Option<CallbackAction> = .None,
+    pub on_gui_end: Option<CallbackAction> = .None,
+    pub on_mouse_over_section: Option<CallbackAction> = .None,
+    pub on_verify_inst_dir: Option<CallbackAction> = .None,
+    pub on_sel_change: Option<CallbackAction> = .None,
+    pub on_reboot_failed: Option<CallbackAction> = .None,
+}
+
+pub fn Callbacks.default() -> Callbacks { Callbacks {} }
+
+pub fn Callbacks.to_json_value(c: Callbacks) -> std.json.Value {
+    let obj = json_obj()
+    if c.on_init is .Some(a) { jo_set(mut obj, "onInit", a.to_json_value()) }
+    if c.on_inst_success is .Some(a) { jo_set(mut obj, "onInstSuccess", a.to_json_value()) }
+    if c.on_inst_failed is .Some(a) { jo_set(mut obj, "onInstFailed", a.to_json_value()) }
+    if c.on_user_abort is .Some(a) { jo_set(mut obj, "onUserAbort", a.to_json_value()) }
+    if c.on_gui_init is .Some(a) { jo_set(mut obj, "onGuiInit", a.to_json_value()) }
+    if c.on_gui_end is .Some(a) { jo_set(mut obj, "onGuiEnd", a.to_json_value()) }
+    if c.on_mouse_over_section is .Some(a) { jo_set(mut obj, "onMouseOverSection", a.to_json_value()) }
+    if c.on_verify_inst_dir is .Some(a) { jo_set(mut obj, "onVerifyInstDir", a.to_json_value()) }
+    if c.on_sel_change is .Some(a) { jo_set(mut obj, "onSelChange", a.to_json_value()) }
+    if c.on_reboot_failed is .Some(a) { jo_set(mut obj, "onRebootFailed", a.to_json_value()) }
+    jo_finish(move obj)
+}
+
+/// Canonical RSIS declarative installer specification (`schemaVersion: 1`).
+@derive(Eq)
+pub struct InstallerSpec {
+    pub schema_version: u32 = 1u32,
+    pub id: str = "",
+    pub name: str,
+    pub name_da: str = "",
+    pub version: str = "",
+    pub publisher: str = "",
+    pub description: str = "",
+    pub out_file: str = "",
+    pub arch: Option<Arch> = .None,
+    pub install_dir: str = "",
+    pub install_dir_auto_append: str = "",
+    pub install_dir_reg_key: Option<InstallDirRegKey> = .None,
+    pub source_date_epoch: Option<i64> = .None,
+    pub base_dir: str = "",
+    pub silent_install: Option<SilentInstall> = .None,
+    pub silent_uninstall: Option<SilentUninstall> = .None,
+    pub auto_close: Option<bool> = .None,
+    pub show_inst_details: Option<ShowDetails> = .None,
+    pub show_uninst_details: Option<ShowDetails> = .None,
+    pub allow_root_dir: Option<bool> = .None,
+    pub file_buf_size_mb: Option<u32> = .None,
+    pub compression: Option<Compression> = .None,
+    pub pe: Option<Pe> = .None,
+    pub ui: Option<Ui> = .None,
+    pub languages: Vec<Language> = [],
+    pub lang_strings: Map<str, Map<str, str>> = Map.new(),
+    pub license_lang_strings: Map<str, Map<str, str>> = Map.new(),
+    pub install_types: Vec<str> = [],
+    pub custom_install_type_text: str = "",
+    pub no_custom_install_type: Option<bool> = .None,
+    pub components_only_on_custom: Option<bool> = .None,
+    pub sections: Vec<Section> = [],
+    pub files: Vec<FileEntry> = [],
+    pub files_glob: Vec<FileGlob> = [],
+    pub dirs: Vec<str> = [],
+    pub registry: Vec<RegEntry> = [],
+    pub ini: Vec<IniEntry> = [],
+    pub shortcuts: Vec<Shortcut> = [],
+    pub env_vars: Vec<EnvVar> = [],
+    pub steps: Option<StepList> = .None,
+    pub run: Option<StepList> = .None,
+    pub arp: Option<Arp> = .None,
+    pub upgrade: Option<Upgrade> = .None,
+    pub uninstall: Option<Uninstall> = .None,
+    pub auto_uninstall: Option<bool> = .None,
+    pub variables: Map<str, str> = Map.new(),
+    pub functions: Vec<SpecFunction> = [],
+    pub uninstall_functions: Vec<SpecFunction> = [],
+    pub callbacks: Option<Callbacks> = .None,
+    pub uninstall_callbacks: Option<Callbacks> = .None,
+}
+
+pub fn InstallerSpec.new(name: str) -> InstallerSpec {
+    InstallerSpec { name: name.clone() }
+}
+
+priv fn json_nested_lang_map(outer: Map<str, Map<str, str>>) -> std.json.Value {
+    let obj = json_obj()
+    outer.for_each { key, inner =>
+        jo_set(mut obj, key, json_str_map(inner))
+    }
+    jo_finish(move obj)
+}
+
+pub fn InstallerSpec.to_json_value(s: InstallerSpec) -> std.json.Value {
+    let obj = json_obj()
+    if s.schema_version != 0u32 { jo_u64(mut obj, "schemaVersion", s.schema_version.to_u64()) }
+    jo_non_empty(mut obj, "id", s.id)
+    jo_str(mut obj, "name", s.name)
+    jo_non_empty(mut obj, "nameDa", s.name_da)
+    jo_non_empty(mut obj, "version", s.version)
+    jo_non_empty(mut obj, "publisher", s.publisher)
+    jo_non_empty(mut obj, "description", s.description)
+    jo_non_empty(mut obj, "outFile", s.out_file)
+    if s.arch is .Some(a) { jo_str(mut obj, "arch", a.wire()) }
+    jo_non_empty(mut obj, "installDir", s.install_dir)
+    jo_non_empty(mut obj, "installDirAutoAppend", s.install_dir_auto_append)
+    if s.install_dir_reg_key is .Some(k) { jo_set(mut obj, "installDirRegKey", k.to_json_value()) }
+    jo_some_i64(mut obj, "sourceDateEpoch", s.source_date_epoch)
+    jo_non_empty(mut obj, "baseDir", s.base_dir)
+    if s.silent_install is .Some(m) { jo_str(mut obj, "silentInstall", m.wire()) }
+    if s.silent_uninstall is .Some(m) { jo_str(mut obj, "silentUninstall", m.wire()) }
+    jo_some_bool(mut obj, "autoClose", s.auto_close)
+    if s.show_inst_details is .Some(d) { jo_str(mut obj, "showInstDetails", d.wire()) }
+    if s.show_uninst_details is .Some(d) { jo_str(mut obj, "showUninstDetails", d.wire()) }
+    jo_some_bool(mut obj, "allowRootDir", s.allow_root_dir)
+    jo_some_u32(mut obj, "fileBufSizeMb", s.file_buf_size_mb)
+    if s.compression is .Some(c) { jo_set(mut obj, "compression", c.to_json_value()) }
+    if s.pe is .Some(p) { jo_set(mut obj, "pe", p.to_json_value()) }
+    if s.ui is .Some(u) { jo_set(mut obj, "ui", u.to_json_value()) }
+    if !s.languages.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for l in s.languages { arr.push(l.to_json_value()) }
+        jo_set(mut obj, "languages", json_arr(move arr))
+    }
+    if s.lang_strings.len() > 0u64 {
+        jo_set(mut obj, "langStrings", json_nested_lang_map(s.lang_strings))
+    }
+    if s.license_lang_strings.len() > 0u64 {
+        jo_set(mut obj, "licenseLangStrings", json_nested_lang_map(s.license_lang_strings))
+    }
+    if !s.install_types.is_empty() { jo_set(mut obj, "installTypes", json_str_arr(s.install_types)) }
+    jo_non_empty(mut obj, "customInstallTypeText", s.custom_install_type_text)
+    jo_some_bool(mut obj, "noCustomInstallType", s.no_custom_install_type)
+    jo_some_bool(mut obj, "componentsOnlyOnCustom", s.components_only_on_custom)
+    if !s.sections.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for sec in s.sections { arr.push(sec.to_json_value()) }
+        jo_set(mut obj, "sections", json_arr(move arr))
+    }
+    if !s.files.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for f in s.files { arr.push(f.to_json_value()) }
+        jo_set(mut obj, "files", json_arr(move arr))
+    }
+    if !s.files_glob.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for g in s.files_glob { arr.push(g.to_json_value()) }
+        jo_set(mut obj, "filesGlob", json_arr(move arr))
+    }
+    if !s.dirs.is_empty() { jo_set(mut obj, "dirs", json_str_arr(s.dirs)) }
+    if !s.registry.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for r in s.registry { arr.push(r.to_json_value()) }
+        jo_set(mut obj, "registry", json_arr(move arr))
+    }
+    if !s.ini.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for i in s.ini { arr.push(i.to_json_value()) }
+        jo_set(mut obj, "ini", json_arr(move arr))
+    }
+    if !s.shortcuts.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for sc in s.shortcuts { arr.push(sc.to_json_value()) }
+        jo_set(mut obj, "shortcuts", json_arr(move arr))
+    }
+    if !s.env_vars.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for e in s.env_vars { arr.push(e.to_json_value()) }
+        jo_set(mut obj, "envVars", json_arr(move arr))
+    }
+    if s.steps is .Some(st) { jo_set(mut obj, "steps", st.to_json_value()) }
+    if s.run is .Some(rn) { jo_set(mut obj, "run", rn.to_json_value()) }
+    if s.arp is .Some(a) { jo_set(mut obj, "arp", a.to_json_value()) }
+    if s.upgrade is .Some(u) { jo_set(mut obj, "upgrade", u.to_json_value()) }
+    if s.uninstall is .Some(u) { jo_set(mut obj, "uninstall", u.to_json_value()) }
+    jo_some_bool(mut obj, "autoUninstall", s.auto_uninstall)
+    if s.variables.len() > 0u64 { jo_set(mut obj, "variables", json_str_map(s.variables)) }
+    if !s.functions.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for f in s.functions { arr.push(f.to_json_value()) }
+        jo_set(mut obj, "functions", json_arr(move arr))
+    }
+    if !s.uninstall_functions.is_empty() {
+        let arr: Vec<std.json.Value> = []
+        for f in s.uninstall_functions { arr.push(f.to_json_value()) }
+        jo_set(mut obj, "uninstallFunctions", json_arr(move arr))
+    }
+    if s.callbacks is .Some(c) { jo_set(mut obj, "callbacks", c.to_json_value()) }
+    if s.uninstall_callbacks is .Some(c) { jo_set(mut obj, "uninstallCallbacks", c.to_json_value()) }
+    jo_finish(move obj)
+}
+
+// --- Fluent Builders ---
+
+/// Fluent builder for a `CustomControl`.
+pub struct ControlBuilder {
+    pub control: CustomControl,
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn ControlBuilder.new(id: str, kind: ControlKind) -> ControlBuilder {
+    ControlBuilder { control: CustomControl.new(id, kind) }
+}
+
+pub fn ControlBuilder.bounds(mut c: ControlBuilder, x: i16, y: i16, width: i16, height: i16) {
+    c.control.x = x
+    c.control.y = y
+    c.control.width = width
+    c.control.height = height
+}
+
+pub fn ControlBuilder.text(mut c: ControlBuilder, text: str) { c.control.text = text.clone() }
+pub fn ControlBuilder.bind_var(mut c: ControlBuilder, var_name: str) { c.control.bind_var = var_name.clone() }
+pub fn ControlBuilder.checked(mut c: ControlBuilder, checked: bool) { c.control.checked = .Some(checked) }
+pub fn ControlBuilder.placeholder(mut c: ControlBuilder, text: str) { c.control.placeholder = text.clone() }
+pub fn ControlBuilder.tooltip(mut c: ControlBuilder, text: str) { c.control.tooltip = text.clone() }
+pub fn ControlBuilder.bold(mut c: ControlBuilder, bold: bool) { c.control.bold = .Some(bold) }
+pub fn ControlBuilder.color(mut c: ControlBuilder, rgb: u32) { c.control.color = .Some(rgb) }
+pub fn ControlBuilder.bg_color(mut c: ControlBuilder, rgb: u32) { c.control.bg_color = .Some(rgb) }
+pub fn ControlBuilder.flex(mut c: ControlBuilder, flex: u16) { c.control.flex = flex }
+pub fn ControlBuilder.options(mut c: ControlBuilder, move opts: Vec<str>) { c.control.options = move opts }
+
+pub fn ControlBuilder.on_click(mut c: ControlBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        c.synthesized.reserve(f.name)
+        c.synthesized.functions.push(move f)
+    }
+    let fn_name = c.synthesized.synthesize("ctrl_click", [], StepList.from_stmts(move stmts))
+    c.control.on_click = .Some(CallbackAction.func(fn_name))
+}
+
+pub fn ControlBuilder.on_click_script(mut c: ControlBuilder, move block: ScriptBlock) {
+    c.control.on_click = .Some(CallbackAction.from_script(move block))
+}
+
+pub fn ControlBuilder.on_change(mut c: ControlBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        c.synthesized.reserve(f.name)
+        c.synthesized.functions.push(move f)
+    }
+    let fn_name = c.synthesized.synthesize("ctrl_change", [], StepList.from_stmts(move stmts))
+    c.control.on_change = .Some(CallbackAction.func(fn_name))
+}
+
+pub fn ControlBuilder.on_change_script(mut c: ControlBuilder, move block: ScriptBlock) {
+    c.control.on_change = .Some(CallbackAction.from_script(move block))
+}
+
+/// Fluent builder for declarative auto-layout container trees.
+pub struct LayoutBuilder {
+    pub container: LayoutContainer,
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn LayoutBuilder.new(kind: LayoutKind) -> LayoutBuilder {
+    LayoutBuilder { container: LayoutContainer { kind } }
+}
+
+priv fn LayoutBuilder.absorb_pool(mut l: LayoutBuilder, move pool: FuncPool) {
+    for f in move pool.functions {
+        l.synthesized.reserve(f.name)
+        l.synthesized.functions.push(move f)
+    }
+}
+
+pub fn LayoutBuilder.id(mut l: LayoutBuilder, id: str) { l.container.id = id.clone() }
+pub fn LayoutBuilder.gap(mut l: LayoutBuilder, gap: i16) { l.container.gap = gap }
+pub fn LayoutBuilder.padding(mut l: LayoutBuilder, edges: Edges) { l.container.padding = .Some(edges) }
+pub fn LayoutBuilder.margin(mut l: LayoutBuilder, edges: Edges) { l.container.margin = .Some(edges) }
+pub fn LayoutBuilder.align(mut l: LayoutBuilder, align: LayoutAlign) { l.container.align = .Some(align) }
+pub fn LayoutBuilder.justify(mut l: LayoutBuilder, justify: LayoutJustify) { l.container.justify = .Some(justify) }
+pub fn LayoutBuilder.columns(mut l: LayoutBuilder, columns: u8) { l.container.columns = columns }
+pub fn LayoutBuilder.flex(mut l: LayoutBuilder, flex: u16) { l.container.flex = flex }
+pub fn LayoutBuilder.bg_color(mut l: LayoutBuilder, rgb: u32) { l.container.bg_color = .Some(rgb) }
+pub fn LayoutBuilder.border_color(mut l: LayoutBuilder, rgb: u32) { l.container.border_color = .Some(rgb) }
+pub fn LayoutBuilder.border_radius(mut l: LayoutBuilder, radius: u16) { l.container.border_radius = radius }
+
+pub fn LayoutBuilder.column(mut l: LayoutBuilder, build_fn: (mut LayoutBuilder) -> ()) {
+    let sub = LayoutBuilder.new(.Column)
+    build_fn(mut sub)
+    l.absorb_pool(move sub.synthesized)
+    l.container.children.push(LayoutNode.from_container(move sub.container))
+}
+
+pub fn LayoutBuilder.row(mut l: LayoutBuilder, build_fn: (mut LayoutBuilder) -> ()) {
+    let sub = LayoutBuilder.new(.Row)
+    build_fn(mut sub)
+    l.absorb_pool(move sub.synthesized)
+    l.container.children.push(LayoutNode.from_container(move sub.container))
+}
+
+pub fn LayoutBuilder.card(mut l: LayoutBuilder, build_fn: (mut LayoutBuilder) -> ()) {
+    let sub = LayoutBuilder.new(.Card)
+    build_fn(mut sub)
+    l.absorb_pool(move sub.synthesized)
+    l.container.children.push(LayoutNode.from_container(move sub.container))
+}
+
+pub fn LayoutBuilder.grid(mut l: LayoutBuilder, columns: u8, build_fn: (mut LayoutBuilder) -> ()) {
+    let sub = LayoutBuilder.new(.Grid)
+    sub.columns(columns)
+    build_fn(mut sub)
+    l.absorb_pool(move sub.synthesized)
+    l.container.children.push(LayoutNode.from_container(move sub.container))
+}
+
+pub fn LayoutBuilder.spacer(mut l: LayoutBuilder, flex: u16) {
+    let sub = LayoutBuilder.new(.Spacer)
+    sub.flex(flex)
+    l.container.children.push(LayoutNode.from_container(move sub.container))
+}
+
+pub fn LayoutBuilder.control(mut l: LayoutBuilder, id: str, kind: ControlKind, build_fn: (mut ControlBuilder) -> ()) {
+    let cb = ControlBuilder.new(id, kind)
+    build_fn(mut cb)
+    l.absorb_pool(move cb.synthesized)
+    l.container.children.push(LayoutNode.from_control(move cb.control))
+}
+
+/// Fluent builder for a `Page` (wizard page or `nativeCustom` screen).
+pub struct ScreenBuilder {
+    pub page: Page,
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn ScreenBuilder.new(kind: PageKind) -> ScreenBuilder {
+    ScreenBuilder { page: Page.of_kind(kind) }
+}
+
+priv fn ScreenBuilder.absorb_pool(mut s: ScreenBuilder, move pool: FuncPool) {
+    for f in move pool.functions {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+}
+
+pub fn ScreenBuilder.header(mut s: ScreenBuilder, title: str, subtitle: str) {
+    s.page.header_title = title.clone()
+    s.page.header_subtitle = subtitle.clone()
+}
+
+pub fn ScreenBuilder.caption(mut s: ScreenBuilder, caption: str) { s.page.caption = caption.clone() }
+pub fn ScreenBuilder.dir_var(mut s: ScreenBuilder, dir_var: str) { s.page.dir_var = dir_var.clone() }
+pub fn ScreenBuilder.full_window(mut s: ScreenBuilder, full: bool) { s.page.full_window = .Some(full) }
+
+pub fn ScreenBuilder.on_create(mut s: ScreenBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+    s.page.on_create = .Some(StepList.from_stmts(move stmts))
+}
+
+pub fn ScreenBuilder.on_create_script(mut s: ScreenBuilder, move block: ScriptBlock) {
+    s.page.on_create = .Some(StepList.from_script(move block))
+}
+
+pub fn ScreenBuilder.on_show(mut s: ScreenBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+    let fn_name = s.synthesized.synthesize("screen_show", [], StepList.from_stmts(move stmts))
+    s.page.show_func = fn_name
+}
+
+pub fn ScreenBuilder.on_show_script(mut s: ScreenBuilder, move block: ScriptBlock) {
+    s.page.on_show = .Some(CallbackAction.from_script(move block))
+}
+
+pub fn ScreenBuilder.on_leave(mut s: ScreenBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+    s.page.on_leave = .Some(StepList.from_stmts(move stmts))
+}
+
+pub fn ScreenBuilder.on_leave_script(mut s: ScreenBuilder, move block: ScriptBlock) {
+    s.page.on_leave = .Some(StepList.from_script(move block))
+}
+
+pub fn ScreenBuilder.control(mut s: ScreenBuilder, id: str, kind: ControlKind, build_fn: (mut ControlBuilder) -> ()) {
+    let cb = ControlBuilder.new(id, kind)
+    build_fn(mut cb)
+    s.absorb_pool(move cb.synthesized)
+    s.page.controls.push(move cb.control)
+}
+
+pub fn ScreenBuilder.layout(mut s: ScreenBuilder, kind: LayoutKind, build_fn: (mut LayoutBuilder) -> ()) {
+    let lb = LayoutBuilder.new(kind)
+    build_fn(mut lb)
+    s.absorb_pool(move lb.synthesized)
+    s.page.layout = .Some(LayoutNode.from_container(move lb.container))
+}
+
+/// Fluent builder for `Ui`.
+pub struct UiBuilder {
+    pub ui: Ui = Ui.default(),
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn UiBuilder.new() -> UiBuilder { UiBuilder {} }
+
+pub fn UiBuilder.theme(mut u: UiBuilder, theme: UiTheme) { u.ui.theme = .Some(theme) }
+pub fn UiBuilder.caption(mut u: UiBuilder, caption: str) { u.ui.caption = caption.clone() }
+pub fn UiBuilder.color_scheme(mut u: UiBuilder, scheme: ColorScheme) { u.ui.color_scheme = .Some(scheme) }
+pub fn UiBuilder.backdrop(mut u: UiBuilder, backdrop: Backdrop) { u.ui.backdrop = .Some(backdrop) }
+pub fn UiBuilder.corner_preference(mut u: UiBuilder, pref: CornerPreference) { u.ui.corner_preference = .Some(pref) }
+pub fn UiBuilder.accent_color(mut u: UiBuilder, rgb: u32) { u.ui.accent_color = .Some(rgb) }
+pub fn UiBuilder.window_size(mut u: UiBuilder, width: i16, height: i16) { u.ui.window_size = .Some(WindowSize { width, height }) }
+pub fn UiBuilder.resizable(mut u: UiBuilder, resizable: bool) { u.ui.resizable = .Some(resizable) }
+pub fn UiBuilder.welcome(mut u: UiBuilder, move w: WelcomePage) { u.ui.welcome = .Some(move w) }
+pub fn UiBuilder.license(mut u: UiBuilder, move l: LicensePage) { u.ui.license = .Some(move l) }
+pub fn UiBuilder.start_menu(mut u: UiBuilder, move sm: StartMenu) { u.ui.start_menu = .Some(move sm) }
+pub fn UiBuilder.finish_page(mut u: UiBuilder, move f: FinishPage) { u.ui.finish = .Some(move f) }
+
+pub fn UiBuilder.page(mut u: UiBuilder, kind: PageKind) {
+    u.ui.pages.push(Page.of_kind(kind))
+}
+
+pub fn UiBuilder.screen(mut u: UiBuilder, kind: PageKind, build_fn: (mut ScreenBuilder) -> ()) {
+    let sb = ScreenBuilder.new(kind)
+    build_fn(mut sb)
+    for f in move sb.synthesized.functions {
+        u.synthesized.reserve(f.name)
+        u.synthesized.functions.push(move f)
+    }
+    u.ui.pages.push(move sb.page)
+}
+
+/// Fluent builder for a `Section`.
+pub struct SectionBuilder {
+    pub section: Section,
+    pub synthesized: FuncPool = FuncPool.new(),
+}
+
+pub fn SectionBuilder.new(name: str) -> SectionBuilder {
+    SectionBuilder { section: Section.new(name) }
+}
+
+pub fn SectionBuilder.id(mut s: SectionBuilder, id: str) { s.section.id = id.clone() }
+pub fn SectionBuilder.description(mut s: SectionBuilder, description: str) { s.section.description = description.clone() }
+pub fn SectionBuilder.selected(mut s: SectionBuilder, selected: bool) { s.section.selected = .Some(selected) }
+pub fn SectionBuilder.read_only(mut s: SectionBuilder, read_only: bool) { s.section.read_only = .Some(read_only) }
+pub fn SectionBuilder.bold(mut s: SectionBuilder, bold: bool) { s.section.bold = .Some(bold) }
+pub fn SectionBuilder.hidden(mut s: SectionBuilder, hidden: bool) { s.section.hidden = .Some(hidden) }
+pub fn SectionBuilder.expanded(mut s: SectionBuilder, expanded: bool) { s.section.expanded = .Some(expanded) }
+pub fn SectionBuilder.group(mut s: SectionBuilder, group: bool) { s.section.group = .Some(group) }
+pub fn SectionBuilder.dir(mut s: SectionBuilder, path: str) { s.section.dirs.push(path.clone()) }
+
+pub fn SectionBuilder.file(mut s: SectionBuilder, source: str, dest: str) {
+    s.section.files.push(FileEntry.from_source(source, dest))
+}
+
+pub fn SectionBuilder.file_text(mut s: SectionBuilder, text: str, dest: str) {
+    s.section.files.push(FileEntry.from_text(text, dest))
+}
+
+pub fn SectionBuilder.file_bytes(mut s: SectionBuilder, move bytes: Vec<u8>, dest: str) {
+    s.section.files.push(FileEntry.from_bytes(move bytes, dest))
+}
+
+pub fn SectionBuilder.file_entry(mut s: SectionBuilder, move entry: FileEntry) {
+    s.section.files.push(move entry)
+}
+
+pub fn SectionBuilder.files_glob(mut s: SectionBuilder, move glob: FileGlob) {
+    s.section.files_glob.push(move glob)
+}
+
+pub fn SectionBuilder.registry(mut s: SectionBuilder, move entry: RegEntry) {
+    s.section.registry.push(move entry)
+}
+
+pub fn SectionBuilder.ini(mut s: SectionBuilder, move entry: IniEntry) {
+    s.section.ini.push(move entry)
+}
+
+pub fn SectionBuilder.shortcut(mut s: SectionBuilder, link: str, target: str) {
+    s.section.shortcuts.push(Shortcut.new(link, target))
+}
+
+pub fn SectionBuilder.shortcut_entry(mut s: SectionBuilder, move entry: Shortcut) {
+    s.section.shortcuts.push(move entry)
+}
+
+pub fn SectionBuilder.env_var(mut s: SectionBuilder, move entry: EnvVar) {
+    s.section.env_vars.push(move entry)
+}
+
+pub fn SectionBuilder.child_section(mut s: SectionBuilder, name: str, build_fn: (mut SectionBuilder) -> ()) {
+    let sub = SectionBuilder.new(name)
+    build_fn(mut sub)
+    for f in move sub.synthesized.functions {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+    s.section.children.push(move sub.section)
+}
+
+pub fn SectionBuilder.steps(mut s: SectionBuilder, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    for f in move extra {
+        s.synthesized.reserve(f.name)
+        s.synthesized.functions.push(move f)
+    }
+    s.section.steps = .Some(StepList.from_stmts(move stmts))
+}
+
+pub fn SectionBuilder.run_script(mut s: SectionBuilder, move block: ScriptBlock) {
+    s.section.run = .Some(StepList.from_script(move block))
+}
+
+/// Top-level fluent RSIS installer builder.
+pub struct Installer {
+    pub spec: InstallerSpec,
+    priv fn_pool: FuncPool = FuncPool.new(),
+    priv uninst_fn_pool: FuncPool = FuncPool.new(),
+}
+
+pub fn Installer.new(name: str) -> Installer {
+    Installer { spec: InstallerSpec.new(name) }
+}
+
+priv fn Installer.absorb_install_fns(mut inst: Installer, move fns: Vec<SpecFunction>) {
+    for f in move fns {
+        inst.fn_pool.reserve(f.name)
+        inst.spec.functions.push(move f)
+    }
+}
+
+priv fn Installer.absorb_uninstall_fns(mut inst: Installer, move fns: Vec<SpecFunction>) {
+    for f in move fns {
+        inst.uninst_fn_pool.reserve(f.name)
+        inst.spec.uninstall_functions.push(move f)
+    }
+}
+
+pub fn Installer.finish(move inst: Installer) -> InstallerSpec {
+    inst.spec
+}
+
+pub fn Installer.id(mut inst: Installer, id: str) { inst.spec.id = id.clone() }
+pub fn Installer.name_da(mut inst: Installer, name_da: str) { inst.spec.name_da = name_da.clone() }
+pub fn Installer.version(mut inst: Installer, version: str) { inst.spec.version = version.clone() }
+pub fn Installer.publisher(mut inst: Installer, publisher: str) { inst.spec.publisher = publisher.clone() }
+pub fn Installer.description(mut inst: Installer, description: str) { inst.spec.description = description.clone() }
+pub fn Installer.out_file(mut inst: Installer, out_file: str) { inst.spec.out_file = out_file.clone() }
+pub fn Installer.arch(mut inst: Installer, arch: Arch) { inst.spec.arch = .Some(arch) }
+pub fn Installer.install_dir(mut inst: Installer, dir: str) { inst.spec.install_dir = dir.clone() }
+pub fn Installer.install_dir_auto_append(mut inst: Installer, suffix: str) { inst.spec.install_dir_auto_append = suffix.clone() }
+pub fn Installer.install_dir_reg_key(mut inst: Installer, move key: InstallDirRegKey) { inst.spec.install_dir_reg_key = .Some(move key) }
+pub fn Installer.source_date_epoch(mut inst: Installer, epoch: i64) { inst.spec.source_date_epoch = .Some(epoch) }
+pub fn Installer.base_dir(mut inst: Installer, dir: str) { inst.spec.base_dir = dir.clone() }
+pub fn Installer.silent_install(mut inst: Installer, mode: SilentInstall) { inst.spec.silent_install = .Some(mode) }
+pub fn Installer.silent_uninstall(mut inst: Installer, mode: SilentUninstall) { inst.spec.silent_uninstall = .Some(mode) }
+pub fn Installer.auto_close(mut inst: Installer, v: bool) { inst.spec.auto_close = .Some(v) }
+pub fn Installer.show_inst_details(mut inst: Installer, mode: ShowDetails) { inst.spec.show_inst_details = .Some(mode) }
+pub fn Installer.show_uninst_details(mut inst: Installer, mode: ShowDetails) { inst.spec.show_uninst_details = .Some(mode) }
+pub fn Installer.allow_root_dir(mut inst: Installer, v: bool) { inst.spec.allow_root_dir = .Some(v) }
+pub fn Installer.file_buf_size_mb(mut inst: Installer, mb: u32) { inst.spec.file_buf_size_mb = .Some(mb) }
+pub fn Installer.auto_uninstall(mut inst: Installer, v: bool) { inst.spec.auto_uninstall = .Some(v) }
+pub fn Installer.compression(mut inst: Installer, comp: Compression) { inst.spec.compression = .Some(comp) }
+pub fn Installer.pe(mut inst: Installer, move pe: Pe) { inst.spec.pe = .Some(move pe) }
+pub fn Installer.arp(mut inst: Installer, move arp: Arp) { inst.spec.arp = .Some(move arp) }
+pub fn Installer.upgrade(mut inst: Installer, move upgrade: Upgrade) { inst.spec.upgrade = .Some(move upgrade) }
+pub fn Installer.uninstall(mut inst: Installer, move uninst: Uninstall) { inst.spec.uninstall = .Some(move uninst) }
+pub fn Installer.callbacks(mut inst: Installer, move cb: Callbacks) { inst.spec.callbacks = .Some(move cb) }
+pub fn Installer.uninstall_callbacks(mut inst: Installer, move cb: Callbacks) { inst.spec.uninstall_callbacks = .Some(move cb) }
+pub fn Installer.language(mut inst: Installer, move lang: Language) { inst.spec.languages.push(move lang) }
+pub fn Installer.install_type(mut inst: Installer, label: str) { inst.spec.install_types.push(label.clone()) }
+pub fn Installer.dir(mut inst: Installer, path: str) { inst.spec.dirs.push(path.clone()) }
+
+pub fn Installer.variable(mut inst: Installer, name: str, default_value: str) {
+    inst.spec.variables.insert(name.clone(), default_value.clone())
+}
+
+pub fn Installer.lang_string(mut inst: Installer, name: str, lang_id: u16, value: str) {
+    let key = "${lang_id}"
+    let inner = inst.spec.lang_strings.remove(name) ?? Map.new()
+    inner.insert(move key, value.clone())
+    inst.spec.lang_strings.insert(name.clone(), move inner)
+}
+
+pub fn Installer.license_lang_string(mut inst: Installer, name: str, lang_id: u16, value: str) {
+    let key = "${lang_id}"
+    let inner = inst.spec.license_lang_strings.remove(name) ?? Map.new()
+    inner.insert(move key, value.clone())
+    inst.spec.license_lang_strings.insert(name.clone(), move inner)
+}
+
+pub fn Installer.file(mut inst: Installer, source: str, dest: str) {
+    inst.spec.files.push(FileEntry.from_source(source, dest))
+}
+
+pub fn Installer.file_text(mut inst: Installer, text: str, dest: str) {
+    inst.spec.files.push(FileEntry.from_text(text, dest))
+}
+
+pub fn Installer.file_bytes(mut inst: Installer, move bytes: Vec<u8>, dest: str) {
+    inst.spec.files.push(FileEntry.from_bytes(move bytes, dest))
+}
+
+pub fn Installer.file_entry(mut inst: Installer, move entry: FileEntry) {
+    inst.spec.files.push(move entry)
+}
+
+pub fn Installer.files_glob(mut inst: Installer, move glob: FileGlob) {
+    inst.spec.files_glob.push(move glob)
+}
+
+pub fn Installer.registry(mut inst: Installer, move entry: RegEntry) {
+    inst.spec.registry.push(move entry)
+}
+
+pub fn Installer.ini(mut inst: Installer, move entry: IniEntry) {
+    inst.spec.ini.push(move entry)
+}
+
+pub fn Installer.shortcut(mut inst: Installer, link: str, target: str) {
+    inst.spec.shortcuts.push(Shortcut.new(link, target))
+}
+
+pub fn Installer.shortcut_entry(mut inst: Installer, move entry: Shortcut) {
+    inst.spec.shortcuts.push(move entry)
+}
+
+pub fn Installer.env_var(mut inst: Installer, move entry: EnvVar) {
+    inst.spec.env_vars.push(move entry)
+}
+
+pub fn Installer.ui(mut inst: Installer, build_fn: (mut UiBuilder) -> ()) {
+    let ub = UiBuilder.new()
+    build_fn(mut ub)
+    inst.absorb_install_fns(move ub.synthesized.functions)
+    inst.spec.ui = .Some(move ub.ui)
+}
+
+pub fn Installer.section(mut inst: Installer, name: str, build_fn: (mut SectionBuilder) -> ()) {
+    let sb = SectionBuilder.new(name)
+    build_fn(mut sb)
+    inst.absorb_install_fns(move sb.synthesized.functions)
+    inst.spec.sections.push(move sb.section)
+}
+
+pub fn Installer.steps(mut inst: Installer, body_fn: (mut ScriptBuilder) -> ()) {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    inst.absorb_install_fns(move extra)
+    inst.spec.steps = .Some(StepList.from_stmts(move stmts))
+}
+
+pub fn Installer.run_script(mut inst: Installer, move block: ScriptBlock) {
+    inst.spec.run = .Some(StepList.from_script(move block))
+}
+
+pub fn Installer.function(mut inst: Installer, name: str, move params: Vec<str>, body_fn: (mut ScriptBuilder) -> ()) fails { Error } {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    inst.absorb_install_fns(move extra)
+    let func = SpecFunction { name: name.clone(), params: move params, body: StepList.from_stmts(move stmts) }
+    inst.fn_pool.add_user(func.clone())?
+    inst.spec.functions.push(move func)
+}
+
+pub fn Installer.function_script(mut inst: Installer, name: str, move block: ScriptBlock) fails { Error } {
+    let params = block.params.clone()
+    let func = SpecFunction { name: name.clone(), params, body: StepList.from_script(move block) }
+    inst.fn_pool.add_user(func.clone())?
+    inst.spec.functions.push(move func)
+}
+
+pub fn Installer.uninstall_function(mut inst: Installer, name: str, move params: Vec<str>, body_fn: (mut ScriptBuilder) -> ()) fails { Error } {
+    let sb = ScriptBuilder.new()
+    body_fn(mut sb)
+    let (stmts, extra) = sb.into_parts()
+    inst.absorb_uninstall_fns(move extra)
+    let func = SpecFunction { name: name.clone(), params: move params, body: StepList.from_stmts(move stmts) }
+    inst.uninst_fn_pool.add_user(func.clone())?
+    inst.spec.uninstall_functions.push(move func)
+}

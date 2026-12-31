@@ -1,0 +1,1108 @@
+namespace rsis
+
+/// Canonical wire protocol identifier spoken by `rsis sdk` subcommands.
+pub const PROTOCOL_VERSION: str = "rsis-sdk/v1"
+
+/// Version of the Blood RSIS SDK reported inside `SdkRequest.sdk.version`.
+pub const SDK_VERSION: str = "0.1.0"
+
+/// Target Windows CPU architecture.
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    X86,
+    X64,
+    Arm64,
+}
+
+pub fn Arch.wire(a: Arch) -> str {
+    match a {
+        .X86 => "x86"
+        .X64 => "x64"
+        .Arm64 => "arm64"
+    }
+}
+
+/// Payload compression codec.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    None,
+    Zstd,
+    Lzma,
+}
+
+pub fn Codec.wire(c: Codec) -> str {
+    match c {
+        .None => "none"
+        .Zstd => "zstd"
+        .Lzma => "lzma"
+    }
+}
+
+/// Compression mode.
+@derive(Copy, Eq, Show)
+pub enum CompressMode {
+    Auto,
+    Force,
+    Off,
+}
+
+pub fn CompressMode.wire(m: CompressMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Force => "force"
+        .Off => "off"
+    }
+}
+
+/// Default installer silent behavior.
+@derive(Copy, Eq, Show)
+pub enum SilentInstall {
+    Normal,
+    Silent,
+    SilentLog,
+}
+
+pub fn SilentInstall.wire(m: SilentInstall) -> str {
+    match m {
+        .Normal => "normal"
+        .Silent => "silent"
+        .SilentLog => "silentLog"
+    }
+}
+
+/// Default uninstaller silent behavior.
+@derive(Copy, Eq, Show)
+pub enum SilentUninstall {
+    Normal,
+    Silent,
+}
+
+pub fn SilentUninstall.wire(m: SilentUninstall) -> str {
+    match m {
+        .Normal => "normal"
+        .Silent => "silent"
+    }
+}
+
+/// Installation/uninstallation detail log visibility.
+@derive(Copy, Eq, Show)
+pub enum ShowDetails {
+    Hide,
+    Show,
+    NeverShow,
+}
+
+pub fn ShowDetails.wire(m: ShowDetails) -> str {
+    match m {
+        .Hide => "hide"
+        .Show => "show"
+        .NeverShow => "neverShow"
+    }
+}
+
+/// UAC `requestedExecutionLevel` manifest entry.
+@derive(Copy, Eq, Show)
+pub enum ExecutionLevel {
+    None,
+    User,
+    Highest,
+    Admin,
+}
+
+pub fn ExecutionLevel.wire(e: ExecutionLevel) -> str {
+    match e {
+        .None => "none"
+        .User => "user"
+        .Highest => "highest"
+        .Admin => "admin"
+    }
+}
+
+/// PE manifest `dpiAware` setting.
+@derive(Copy, Eq, Show)
+pub enum DpiAware {
+    NotSet,
+    False,
+    True,
+    PerMonitor,
+    Explorer,
+}
+
+pub fn DpiAware.wire(d: DpiAware) -> str {
+    match d {
+        .NotSet => "notSet"
+        .False => "false"
+        .True => "true"
+        .PerMonitor => "perMonitor"
+        .Explorer => "explorer"
+    }
+}
+
+/// PE manifest `longPathAware` setting.
+@derive(Copy, Eq, Show)
+pub enum LongPathAware {
+    NotSet,
+    False,
+    True,
+}
+
+pub fn LongPathAware.wire(l: LongPathAware) -> str {
+    match l {
+        .NotSet => "notSet"
+        .False => "false"
+        .True => "true"
+    }
+}
+
+/// Installer integrity CRC check policy.
+@derive(Copy, Eq, Show)
+pub enum CrcCheck {
+    On,
+    Off,
+    Force,
+}
+
+pub fn CrcCheck.wire(c: CrcCheck) -> str {
+    match c {
+        .On => "on"
+        .Off => "off"
+        .Force => "force"
+    }
+}
+
+/// Branding text whitespace trimming mode.
+@derive(Copy, Eq, Show)
+pub enum BrandingTrim {
+    None,
+    Left,
+    Right,
+    Center,
+}
+
+pub fn BrandingTrim.wire(t: BrandingTrim) -> str {
+    match t {
+        .None => "none"
+        .Left => "left"
+        .Right => "right"
+        .Center => "center"
+    }
+}
+
+/// Outer-dialog branding image slot position.
+@derive(Copy, Eq, Show)
+pub enum BrandingPosition {
+    Top,
+    Left,
+    Bottom,
+    Right,
+}
+
+pub fn BrandingPosition.wire(p: BrandingPosition) -> str {
+    match p {
+        .Top => "top"
+        .Left => "left"
+        .Bottom => "bottom"
+        .Right => "right"
+    }
+}
+
+/// Installer UI theme.
+@derive(Copy, Eq, Show)
+pub enum UiTheme {
+    Classic,
+    Mui2,
+    Silent,
+}
+
+pub fn UiTheme.wire(t: UiTheme) -> str {
+    match t {
+        .Classic => "classic"
+        .Mui2 => "mui2"
+        .Silent => "silent"
+    }
+}
+
+/// Window light/dark color scheme.
+@derive(Copy, Eq, Show)
+pub enum ColorScheme {
+    Light,
+    Dark,
+    System,
+}
+
+pub fn ColorScheme.wire(c: ColorScheme) -> str {
+    match c {
+        .Light => "light"
+        .Dark => "dark"
+        .System => "system"
+    }
+}
+
+/// Windows 11 DWM backdrop material.
+@derive(Copy, Eq, Show)
+pub enum Backdrop {
+    None,
+    Mica,
+    MicaAlt,
+    Acrylic,
+}
+
+pub fn Backdrop.wire(b: Backdrop) -> str {
+    match b {
+        .None => "none"
+        .Mica => "mica"
+        .MicaAlt => "micaAlt"
+        .Acrylic => "acrylic"
+    }
+}
+
+/// Windows 11 DWM window corner rounding preference.
+@derive(Copy, Eq, Show)
+pub enum CornerPreference {
+    Default,
+    Round,
+    RoundSmall,
+    Square,
+}
+
+pub fn CornerPreference.wire(c: CornerPreference) -> str {
+    match c {
+        .Default => "default"
+        .Round => "round"
+        .RoundSmall => "roundSmall"
+        .Square => "square"
+    }
+}
+
+/// Wizard page or custom screen kind.
+@derive(Copy, Eq, Show)
+pub enum PageKind {
+    License,
+    Components,
+    Directory,
+    InstFiles,
+    UninstConfirm,
+    Completed,
+    Custom,
+    Welcome,
+    Finish,
+    NativeCustom,
+}
+
+pub fn PageKind.wire(k: PageKind) -> str {
+    match k {
+        .License => "license"
+        .Components => "components"
+        .Directory => "directory"
+        .InstFiles => "instFiles"
+        .UninstConfirm => "uninstConfirm"
+        .Completed => "completed"
+        .Custom => "custom"
+        .Welcome => "welcome"
+        .Finish => "finish"
+        .NativeCustom => "nativeCustom"
+    }
+}
+
+/// Declarative auto-layout container kind.
+@derive(Copy, Eq, Show)
+pub enum LayoutKind {
+    Column,
+    Row,
+    Grid,
+    Stack,
+    Spacer,
+    Card,
+}
+
+pub fn LayoutKind.wire(k: LayoutKind) -> str {
+    match k {
+        .Column => "column"
+        .Row => "row"
+        .Grid => "grid"
+        .Stack => "stack"
+        .Spacer => "spacer"
+        .Card => "card"
+    }
+}
+
+/// Cross-axis alignment inside a layout container.
+@derive(Copy, Eq, Show)
+pub enum LayoutAlign {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+pub fn LayoutAlign.wire(a: LayoutAlign) -> str {
+    match a {
+        .Start => "start"
+        .Center => "center"
+        .End => "end"
+        .Stretch => "stretch"
+    }
+}
+
+/// Main-axis justification inside a layout container.
+@derive(Copy, Eq, Show)
+pub enum LayoutJustify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+pub fn LayoutJustify.wire(j: LayoutJustify) -> str {
+    match j {
+        .Start => "start"
+        .Center => "center"
+        .End => "end"
+        .SpaceBetween => "spaceBetween"
+        .SpaceAround => "spaceAround"
+    }
+}
+
+/// Native custom dialog control kind.
+@derive(Copy, Eq, Show)
+pub enum ControlKind {
+    Label,
+    TextInput,
+    PasswordInput,
+    Checkbox,
+    RadioButton,
+    ComboBox,
+    DirPicker,
+    FilePicker,
+    GroupBox,
+    Button,
+    Link,
+    ProgressBar,
+    HLine,
+    VLine,
+    Bitmap,
+    Icon,
+    ListBox,
+    RichText,
+    Card,
+    AccentButton,
+    ModernProgress,
+    Image,
+    Canvas,
+    Slider,
+}
+
+pub fn ControlKind.wire(k: ControlKind) -> str {
+    match k {
+        .Label => "label"
+        .TextInput => "textInput"
+        .PasswordInput => "passwordInput"
+        .Checkbox => "checkbox"
+        .RadioButton => "radioButton"
+        .ComboBox => "comboBox"
+        .DirPicker => "dirPicker"
+        .FilePicker => "filePicker"
+        .GroupBox => "groupBox"
+        .Button => "button"
+        .Link => "link"
+        .ProgressBar => "progressBar"
+        .HLine => "hLine"
+        .VLine => "vLine"
+        .Bitmap => "bitmap"
+        .Icon => "icon"
+        .ListBox => "listBox"
+        .RichText => "richText"
+        .Card => "card"
+        .AccentButton => "accentButton"
+        .ModernProgress => "modernProgress"
+        .Image => "image"
+        .Canvas => "canvas"
+        .Slider => "slider"
+    }
+}
+
+/// Image scaling mode inside an `Image` control.
+@derive(Copy, Eq, Show)
+pub enum ImageFit {
+    Contain,
+    Cover,
+    Stretch,
+}
+
+pub fn ImageFit.wire(f: ImageFit) -> str {
+    match f {
+        .Contain => "contain"
+        .Cover => "cover"
+        .Stretch => "stretch"
+    }
+}
+
+/// File overwrite behavior during extraction.
+@derive(Copy, Eq, Show)
+pub enum OverwriteMode {
+    On,
+    Off,
+    Try,
+    IfNewer,
+    IfDiff,
+}
+
+pub fn OverwriteMode.wire(m: OverwriteMode) -> str {
+    match m {
+        .On => "on"
+        .Off => "off"
+        .Try => "try"
+        .IfNewer => "ifNewer"
+        .IfDiff => "ifDiff"
+    }
+}
+
+/// Windows registry hive (including 32/64/ANY WOW64 view variants).
+@derive(Copy, Eq, Show)
+pub enum RegRoot {
+    Hkcr,
+    Hkcu,
+    Hklm,
+    Hku,
+    Hkpd,
+    Hkcc,
+    Hkdd,
+    Shctx,
+    Hkcr32,
+    Hkcr64,
+    HkcrAny,
+    Hkcu32,
+    Hkcu64,
+    HkcuAny,
+    Hklm32,
+    Hklm64,
+    HklmAny,
+    Shctx32,
+    Shctx64,
+    ShctxAny,
+}
+
+pub fn RegRoot.wire(r: RegRoot) -> str {
+    match r {
+        .Hkcr => "HKCR"
+        .Hkcu => "HKCU"
+        .Hklm => "HKLM"
+        .Hku => "HKU"
+        .Hkpd => "HKPD"
+        .Hkcc => "HKCC"
+        .Hkdd => "HKDD"
+        .Shctx => "SHCTX"
+        .Hkcr32 => "HKCR32"
+        .Hkcr64 => "HKCR64"
+        .HkcrAny => "HKCRANY"
+        .Hkcu32 => "HKCU32"
+        .Hkcu64 => "HKCU64"
+        .HkcuAny => "HKCUANY"
+        .Hklm32 => "HKLM32"
+        .Hklm64 => "HKLM64"
+        .HklmAny => "HKLMANY"
+        .Shctx32 => "SHCTX32"
+        .Shctx64 => "SHCTX64"
+        .ShctxAny => "SHCTXANY"
+    }
+}
+
+/// Windows registry value type.
+@derive(Copy, Eq, Show)
+pub enum RegValueKind {
+    Sz,
+    ExpandSz,
+    Dword,
+    Qword,
+    Binary,
+    MultiSz,
+    None,
+}
+
+pub fn RegValueKind.wire(k: RegValueKind) -> str {
+    match k {
+        .Sz => "sz"
+        .ExpandSz => "expandSz"
+        .Dword => "dword"
+        .Qword => "qword"
+        .Binary => "binary"
+        .MultiSz => "multiSz"
+        .None => "none"
+    }
+}
+
+/// Win32 `ShowWindow` command for shortcuts and `shellExec`.
+@derive(Copy, Eq, Show)
+pub enum ShowWindowCmd {
+    Hide,
+    ShowNormal,
+    ShowMinimized,
+    ShowMaximized,
+    ShowNoActivate,
+    Show,
+    Minimize,
+    ShowMinNoActive,
+    ShowNa,
+    Restore,
+    ShowDefault,
+    ForceMinimize,
+}
+
+pub fn ShowWindowCmd.wire(c: ShowWindowCmd) -> str {
+    match c {
+        .Hide => "hide"
+        .ShowNormal => "showNormal"
+        .ShowMinimized => "showMinimized"
+        .ShowMaximized => "showMaximized"
+        .ShowNoActivate => "showNoActivate"
+        .Show => "show"
+        .Minimize => "minimize"
+        .ShowMinNoActive => "showMinNoActive"
+        .ShowNa => "showNa"
+        .Restore => "restore"
+        .ShowDefault => "showDefault"
+        .ForceMinimize => "forceMinimize"
+    }
+}
+
+/// Environment variable scope.
+@derive(Copy, Eq, Show)
+pub enum EnvScope {
+    User,
+    Machine,
+}
+
+pub fn EnvScope.wire(s: EnvScope) -> str {
+    match s {
+        .User => "user"
+        .Machine => "machine"
+    }
+}
+
+/// Declarative upgrade handling mode.
+@derive(Copy, Eq, Show)
+pub enum UpgradeMode {
+    None,
+    Reinstall,
+    InPlace,
+}
+
+pub fn UpgradeMode.wire(m: UpgradeMode) -> str {
+    match m {
+        .None => "none"
+        .Reinstall => "reinstall"
+        .InPlace => "inPlace"
+    }
+}
+
+/// Policy when upgrade verification fails.
+@derive(Copy, Eq, Show)
+pub enum UpgradeFailurePolicy {
+    Prompt,
+    Abort,
+    Ignore,
+}
+
+pub fn UpgradeFailurePolicy.wire(p: UpgradeFailurePolicy) -> str {
+    match p {
+        .Prompt => "prompt"
+        .Abort => "abort"
+        .Ignore => "ignore"
+    }
+}
+
+/// Migration policy for legacy/unsigned installations.
+@derive(Copy, Eq, Show)
+pub enum LegacyMigrationPolicy {
+    Auto,
+    Block,
+    Prompt,
+    Allow,
+}
+
+pub fn LegacyMigrationPolicy.wire(p: LegacyMigrationPolicy) -> str {
+    match p {
+        .Auto => "auto"
+        .Block => "block"
+        .Prompt => "prompt"
+        .Allow => "allow"
+    }
+}
+
+/// Embedded uninstaller packaging mode.
+@derive(Copy, Eq, Show)
+pub enum UninstallerPayload {
+    Compact,
+    Standalone,
+}
+
+pub fn UninstallerPayload.wire(p: UninstallerPayload) -> str {
+    match p {
+        .Compact => "compact"
+        .Standalone => "standalone"
+    }
+}
+
+/// Windows known folder identifiers for VM expressions.
+@derive(Copy, Eq, Show)
+pub enum KnownFolder {
+    WinDir,
+    SysDir,
+    SmPrograms,
+    SmStartup,
+    Desktop,
+    StartMenu,
+    QuickLaunch,
+    Documents,
+    SendTo,
+    Recent,
+    Favorites,
+    Music,
+    Pictures,
+    Videos,
+    NetHood,
+    Fonts,
+    Templates,
+    AppData,
+    LocalAppData,
+    PrintHood,
+    InternetCache,
+    Cookies,
+    History,
+    Profile,
+    AdminTools,
+    Resources,
+    ResourcesLocalized,
+    CdBurnArea,
+    UserAppData,
+    UserLocalAppData,
+    UserTemplates,
+    UserStartMenu,
+    UserSmPrograms,
+    UserDesktop,
+    CommonLocalAppData,
+    CommonProgramData,
+    CommonTemplates,
+    CommonStartMenu,
+    CommonSmPrograms,
+    CommonDesktop,
+    ProgramFiles,
+    ProgramFiles32,
+    ProgramFiles64,
+    CommonFiles,
+    CommonFiles32,
+    CommonFiles64,
+    Downloads,
+}
+
+pub fn KnownFolder.wire(f: KnownFolder) -> str {
+    match f {
+        .WinDir => "winDir"
+        .SysDir => "sysDir"
+        .SmPrograms => "smPrograms"
+        .SmStartup => "smStartup"
+        .Desktop => "desktop"
+        .StartMenu => "startMenu"
+        .QuickLaunch => "quickLaunch"
+        .Documents => "documents"
+        .SendTo => "sendTo"
+        .Recent => "recent"
+        .Favorites => "favorites"
+        .Music => "music"
+        .Pictures => "pictures"
+        .Videos => "videos"
+        .NetHood => "netHood"
+        .Fonts => "fonts"
+        .Templates => "templates"
+        .AppData => "appData"
+        .LocalAppData => "localAppData"
+        .PrintHood => "printHood"
+        .InternetCache => "internetCache"
+        .Cookies => "cookies"
+        .History => "history"
+        .Profile => "profile"
+        .AdminTools => "adminTools"
+        .Resources => "resources"
+        .ResourcesLocalized => "resourcesLocalized"
+        .CdBurnArea => "cdBurnArea"
+        .UserAppData => "userAppData"
+        .UserLocalAppData => "userLocalAppData"
+        .UserTemplates => "userTemplates"
+        .UserStartMenu => "userStartMenu"
+        .UserSmPrograms => "userSmPrograms"
+        .UserDesktop => "userDesktop"
+        .CommonLocalAppData => "commonLocalAppData"
+        .CommonProgramData => "commonProgramData"
+        .CommonTemplates => "commonTemplates"
+        .CommonStartMenu => "commonStartMenu"
+        .CommonSmPrograms => "commonSmPrograms"
+        .CommonDesktop => "commonDesktop"
+        .ProgramFiles => "programFiles"
+        .ProgramFiles32 => "programFiles32"
+        .ProgramFiles64 => "programFiles64"
+        .CommonFiles => "commonFiles"
+        .CommonFiles32 => "commonFiles32"
+        .CommonFiles64 => "commonFiles64"
+        .Downloads => "downloads"
+    }
+}
+
+/// Built-in RSIS VM variables.
+@derive(Copy, Eq, Show)
+pub enum BuiltinVar {
+    InstDir,
+    OutDir,
+    OrigOutDir,
+    ExeDir,
+    ExePath,
+    ExeFile,
+    TempDir,
+    PluginsDir,
+    Language,
+    CmdLine,
+    HwndParent,
+    ClickText,
+    AppName,
+    Silent,
+    RebootFlag,
+    ErrorFlag,
+    AbortFlag,
+    InstDirError,
+    ShellContextAllUsers,
+    RegView,
+    OverwriteMode,
+    DetailsPrint,
+    AllowSkipFiles,
+    AutoClose,
+    CurrentPage,
+}
+
+pub fn BuiltinVar.wire(v: BuiltinVar) -> str {
+    match v {
+        .InstDir => "instDir"
+        .OutDir => "outDir"
+        .OrigOutDir => "origOutDir"
+        .ExeDir => "exeDir"
+        .ExePath => "exePath"
+        .ExeFile => "exeFile"
+        .TempDir => "tempDir"
+        .PluginsDir => "pluginsDir"
+        .Language => "language"
+        .CmdLine => "cmdLine"
+        .HwndParent => "hwndParent"
+        .ClickText => "clickText"
+        .AppName => "appName"
+        .Silent => "silent"
+        .RebootFlag => "rebootFlag"
+        .ErrorFlag => "errorFlag"
+        .AbortFlag => "abortFlag"
+        .InstDirError => "instDirError"
+        .ShellContextAllUsers => "shellContextAllUsers"
+        .RegView => "regView"
+        .OverwriteMode => "overwriteMode"
+        .DetailsPrint => "detailsPrint"
+        .AllowSkipFiles => "allowSkipFiles"
+        .AutoClose => "autoClose"
+        .CurrentPage => "currentPage"
+    }
+}
+
+/// Unary VM expression operator.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+    ToInt,
+    ToStr,
+}
+
+pub fn UnaryOp.wire(op: UnaryOp) -> str {
+    match op {
+        .Neg => "neg"
+        .Not => "not"
+        .BitNot => "bitNot"
+        .ToInt => "toInt"
+        .ToStr => "toStr"
+    }
+}
+
+/// Binary VM expression operator.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Sar,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    StrEq,
+    StrNe,
+    StrEqCi,
+    StrNeCi,
+    And,
+    Or,
+    Concat,
+}
+
+pub fn BinaryOp.wire(op: BinaryOp) -> str {
+    match op {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "div"
+        .Mod => "mod"
+        .BitAnd => "bitAnd"
+        .BitOr => "bitOr"
+        .BitXor => "bitXor"
+        .Shl => "shl"
+        .Sar => "sar"
+        .Shr => "shr"
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        .StrEq => "strEq"
+        .StrNe => "strNe"
+        .StrEqCi => "strEqCi"
+        .StrNeCi => "strNeCi"
+        .And => "and"
+        .Or => "or"
+        .Concat => "concat"
+    }
+}
+
+/// String operation kind for `strOp` expressions.
+@derive(Copy, Eq, Show)
+pub enum StrOpKind {
+    Len,
+    Slice,
+    Lower,
+    Upper,
+    Trim,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Replace,
+    Split,
+    IndexOf,
+}
+
+pub fn StrOpKind.wire(op: StrOpKind) -> str {
+    match op {
+        .Len => "len"
+        .Slice => "slice"
+        .Lower => "lower"
+        .Upper => "upper"
+        .Trim => "trim"
+        .Contains => "contains"
+        .StartsWith => "startsWith"
+        .EndsWith => "endsWith"
+        .Replace => "replace"
+        .Split => "split"
+        .IndexOf => "indexOf"
+    }
+}
+
+/// List/map operation kind for `listOp` expressions.
+@derive(Copy, Eq, Show)
+pub enum ListOpKind {
+    Len,
+    Push,
+    Pop,
+    Join,
+    Contains,
+    MapKeys,
+    MapHas,
+    MapDelete,
+}
+
+pub fn ListOpKind.wire(op: ListOpKind) -> str {
+    match op {
+        .Len => "len"
+        .Push => "push"
+        .Pop => "pop"
+        .Join => "join"
+        .Contains => "contains"
+        .MapKeys => "mapKeys"
+        .MapHas => "mapHas"
+        .MapDelete => "mapDelete"
+    }
+}
+
+/// Windows version field queried by `getWinVer`.
+@derive(Copy, Eq, Show)
+pub enum WinVerField {
+    Major,
+    Minor,
+    Build,
+    ServicePack,
+    Product,
+    NtddiMajMin,
+}
+
+pub fn WinVerField.wire(f: WinVerField) -> str {
+    match f {
+        .Major => "major"
+        .Minor => "minor"
+        .Build => "build"
+        .ServicePack => "servicePack"
+        .Product => "product"
+        .NtddiMajMin => "ntddiMajMin"
+    }
+}
+
+/// Built-in `nsDialogs` VM operation.
+@derive(Copy, Eq, Show)
+pub enum NsDialogOp {
+    Create,
+    CreateControl,
+    SetRtl,
+    Show,
+    OnClick,
+    OnChange,
+    OnNotify,
+    OnBack,
+    SetUserData,
+    GetUserData,
+    CreateTimer,
+    KillTimer,
+    SelectFileDialog,
+    SelectFolderDialog,
+}
+
+pub fn NsDialogOp.wire(op: NsDialogOp) -> str {
+    match op {
+        .Create => "create"
+        .CreateControl => "createControl"
+        .SetRtl => "setRtl"
+        .Show => "show"
+        .OnClick => "onClick"
+        .OnChange => "onChange"
+        .OnNotify => "onNotify"
+        .OnBack => "onBack"
+        .SetUserData => "setUserData"
+        .GetUserData => "getUserData"
+        .CreateTimer => "createTimer"
+        .KillTimer => "killTimer"
+        .SelectFileDialog => "selectFileDialog"
+        .SelectFolderDialog => "selectFolderDialog"
+    }
+}
+
+/// Built-in `StartMenu` VM operation.
+@derive(Copy, Eq, Show)
+pub enum StartMenuOp {
+    Init,
+    Show,
+}
+
+pub fn StartMenuOp.wire(op: StartMenuOp) -> str {
+    match op {
+        .Init => "init"
+        .Show => "show"
+    }
+}
+
+/// Built-in `UserInfo` VM operation.
+@derive(Copy, Eq, Show)
+pub enum UserInfoOp {
+    GetAccountType,
+    GetOriginalAccountType,
+    GetName,
+}
+
+pub fn UserInfoOp.wire(op: UserInfoOp) -> str {
+    match op {
+        .GetAccountType => "getAccountType"
+        .GetOriginalAccountType => "getOriginalAccountType"
+        .GetName => "getName"
+    }
+}
+
+// --- Numeric UI Opcodes (PROTOCOL.md Section 7) ---
+
+pub const UI_ACTION_SET_ENABLED: u8 = 0u8
+pub const UI_ACTION_SET_VISIBLE: u8 = 1u8
+pub const UI_ACTION_GET_STATE: u8 = 2u8
+pub const UI_ACTION_SET_STATE: u8 = 3u8
+pub const UI_ACTION_SET_COLORS: u8 = 4u8
+pub const UI_ACTION_SET_FONT: u8 = 5u8
+pub const UI_ACTION_ADD_ITEM: u8 = 6u8
+pub const UI_ACTION_GET_SELECTION: u8 = 7u8
+pub const UI_ACTION_SET_IMAGE: u8 = 8u8
+pub const UI_ACTION_GET_TEXT: u8 = 9u8
+pub const UI_ACTION_SET_TEXT: u8 = 10u8
+pub const UI_ACTION_SET_BOUNDS: u8 = 11u8
+pub const UI_ACTION_SET_PLACEHOLDER: u8 = 12u8
+pub const UI_ACTION_SET_PROGRESS: u8 = 13u8
+pub const UI_ACTION_SET_MARQUEE: u8 = 14u8
+pub const UI_ACTION_SET_TOOLTIP: u8 = 15u8
+
+pub const UI_BUTTON_NEXT: u8 = 0u8
+pub const UI_BUTTON_BACK: u8 = 1u8
+pub const UI_BUTTON_CANCEL: u8 = 2u8
+
+pub const UI_BUTTON_ACTION_ENABLED: u8 = 0u8
+pub const UI_BUTTON_ACTION_VISIBLE: u8 = 1u8
+pub const UI_BUTTON_ACTION_TEXT: u8 = 2u8
+
+pub const CANVAS_OP_CLEAR: u8 = 0u8
+pub const CANVAS_OP_FILL_RECT: u8 = 1u8
+pub const CANVAS_OP_STROKE_RECT: u8 = 2u8
+pub const CANVAS_OP_FILL_GRADIENT: u8 = 3u8
+pub const CANVAS_OP_FILL_CIRCLE: u8 = 4u8
+pub const CANVAS_OP_STROKE_CIRCLE: u8 = 5u8
+pub const CANVAS_OP_DRAW_LINE: u8 = 6u8
+pub const CANVAS_OP_DRAW_TEXT: u8 = 7u8
+pub const CANVAS_OP_DRAW_IMAGE: u8 = 8u8
+pub const CANVAS_OP_FLUSH: u8 = 9u8
+
+pub const THEME_UNCHANGED: str = ""
+pub const ACCENT_UNCHANGED: i64 = -2i64
+pub const ACCENT_SYSTEM: i64 = -1i64
+
+// --- Common Win32 MessageBox Flags ---
+
+pub const MB_OK: u32 = 0x00000000u32
+pub const MB_OK_CANCEL: u32 = 0x00000001u32
+pub const MB_ABORT_RETRY_IGNORE: u32 = 0x00000002u32
+pub const MB_YES_NO_CANCEL: u32 = 0x00000003u32
+pub const MB_YES_NO: u32 = 0x00000004u32
+pub const MB_RETRY_CANCEL: u32 = 0x00000005u32
+pub const MB_ICON_ERROR: u32 = 0x00000010u32
+pub const MB_ICON_QUESTION: u32 = 0x00000020u32
+pub const MB_ICON_WARNING: u32 = 0x00000030u32
+pub const MB_ICON_INFORMATION: u32 = 0x00000040u32
+
+// --- Common Windows LANGIDs ---
+
+pub const LANG_ENGLISH_US: u16 = 1033u16
+pub const LANG_GERMAN: u16 = 1031u16
+pub const LANG_FRENCH: u16 = 1036u16
+pub const LANG_SPANISH: u16 = 3082u16
+pub const LANG_JAPANESE: u16 = 1041u16
+pub const LANG_CHINESE_SIMPLIFIED: u16 = 2052u16
+pub const LANG_CHINESE_TRADITIONAL: u16 = 1028u16
+pub const LANG_KOREAN: u16 = 1042u16
+pub const LANG_RUSSIAN: u16 = 1049u16
+pub const LANG_PORTUGUESE_BRAZIL: u16 = 1046u16
+pub const LANG_ITALIAN: u16 = 1040u16
+pub const LANG_DUTCH: u16 = 1043u16
+pub const LANG_POLISH: u16 = 1045u16
+pub const LANG_ARABIC: u16 = 1025u16
+pub const LANG_HEBREW: u16 = 1037u16

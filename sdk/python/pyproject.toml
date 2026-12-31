@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,13 +8,9 @@ version = "0.1.0"
 description = "Zero-dependency Python SDK for building RSIS Windows installers (rsis-sdk/v1)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "archivesteak" }]
 keywords = ["installer", "windows", "rsis", "packaging", "sdk"]
-
-[project.urls]
-Homepage = "https://github.com/archivesteak/rsis"
-Repository = "https://github.com/archivesteak/rsis"
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -27,6 +23,10 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/archivesteak/rsis"
+Repository = "https://github.com/archivesteak/rsis"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

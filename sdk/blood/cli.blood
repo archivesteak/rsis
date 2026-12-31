@@ -1,0 +1,535 @@
+namespace rsis
+
+/// Categorizes SDK and `rsis` subprocess errors.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    ExecutableNotFound,
+    InvalidInput,
+    Io,
+    CommandFailed,
+    InvalidResponse,
+}
+
+/// A single semantic validation diagnostic reported by `rsis sdk`.
+@derive(Eq, Show, std.Json)
+pub struct Diagnostic {
+    pub path: str = "",
+    pub message: str = "",
+}
+
+/// Error returned when `rsis` discovery, serialization, execution, or decoding fails.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub command: str = "",
+    pub exit_code: i32 = 0i32,
+    pub message: str = "",
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub stderr: str = "",
+}
+
+pub fn Error.invalid_input(message: str) -> Error {
+    Error { kind: .InvalidInput, message: message.clone() }
+}
+
+pub fn Error.not_found(message: str) -> Error {
+    Error { kind: .ExecutableNotFound, message: message.clone() }
+}
+
+pub fn Error.io(command: str, err: std.sys.IoError) -> Error {
+    Error {
+        kind: .Io,
+        command: command.clone(),
+        message: "I/O error on '${err.path}' (${err.kind})",
+    }
+}
+
+pub fn Error.format(e: Error) -> str {
+    let out = if e.command.is_empty() {
+        "rsis error (${e.kind})"
+    } else {
+        "rsis sdk ${e.command} failed (${e.kind})"
+    }
+    if e.exit_code != 0i32 {
+        out.push(" [exit ${e.exit_code}]")
+    }
+    if !e.message.is_empty() {
+        out.push(": ${e.message}")
+    }
+    if !e.diagnostics.is_empty() {
+        out.push(" [")
+        let first = true
+        for d in e.diagnostics {
+            if !first { out.push("; ") }
+            first = false
+            if !d.path.is_empty() {
+                out.push("${d.path}: ${d.message}")
+            } else {
+                out.push(d.message)
+            }
+        }
+        out.push("]")
+    }
+    if e.message.is_empty() && !e.stderr.trim().is_empty() {
+        out.push(": ${e.stderr.trim()}")
+    }
+    out
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(x.format())
+    }
+}
+
+/// Options controlling `rsis` executable discovery and `SdkRequest.options` fields.
+@derive(Eq)
+pub struct RunOptions {
+    pub rsis_path: str = "",
+    pub out: str = "",
+    pub base_dir: str = "",
+    pub stub_dir: str = "",
+    pub stub: str = "",
+    pub arch: Option<Arch> = .None,
+    pub compressor: Option<Codec> = .None,
+    pub solid: Option<bool> = .None,
+    pub level: Option<u32> = .None,
+    pub dict_size: Option<u32> = .None,
+    pub reproducible: bool = false,
+    pub warnings_as_errors: bool = false,
+}
+
+pub fn RunOptions.default() -> RunOptions { RunOptions {} }
+
+priv fn RunOptions.has_wire_options(o: RunOptions) -> bool {
+    !o.out.is_empty()
+        || !o.base_dir.is_empty()
+        || !o.stub_dir.is_empty()
+        || !o.stub.is_empty()
+        || o.arch is .Some(_)
+        || o.compressor is .Some(_)
+        || o.solid is .Some(_)
+        || o.level is .Some(_)
+        || o.dict_size is .Some(_)
+        || o.reproducible
+        || o.warnings_as_errors
+}
+
+priv fn RunOptions.to_wire_json(o: RunOptions) -> std.json.Value {
+    let obj = json_obj()
+    jo_non_empty(mut obj, "out", o.out)
+    jo_non_empty(mut obj, "baseDir", o.base_dir)
+    jo_non_empty(mut obj, "stubDir", o.stub_dir)
+    jo_non_empty(mut obj, "stub", o.stub)
+    if o.arch is .Some(a) { jo_str(mut obj, "arch", a.wire()) }
+    if o.compressor is .Some(c) { jo_str(mut obj, "compressor", c.wire()) }
+    jo_some_bool(mut obj, "solid", o.solid)
+    jo_some_u32(mut obj, "level", o.level)
+    jo_some_u32(mut obj, "dictSize", o.dict_size)
+    if o.reproducible { jo_bool(mut obj, "reproducible", true) }
+    if o.warnings_as_errors { jo_bool(mut obj, "warningsAsErrors", true) }
+    jo_finish(move obj)
+}
+
+// --- Structured JSON Reports ---
+
+/// Compiled manifest metrics for install or uninstall payloads.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BuildSectionStats {
+    pub page_count: u64 = 0u64,
+    pub section_count: u64 = 0u64,
+    pub function_count: u64 = 0u64,
+    pub instruction_count: u64 = 0u64,
+    pub lang_count: u64 = 0u64,
+    pub manifest_uncompressed_bytes: u64 = 0u64,
+}
+
+/// Structured stdout JSON returned by `rsis sdk build`.
+@derive(Eq, Show, std.Json)
+pub struct BuildReport {
+    pub ok: bool = false,
+    pub frontend: str = "",
+    pub out_path: str = "",
+    pub target: str = "",
+    pub codec: str = "",
+    pub solid: bool = false,
+    pub stub_source: str = "",
+    pub total_size: u64 = 0u64,
+    pub overlay_offset: u64 = 0u64,
+    pub overlay_size: u64 = 0u64,
+    pub payload_size: u64 = 0u64,
+    pub uncompressed_total_size: u64 = 0u64,
+    pub header_sha256: str = "",
+    pub body_sha256: str = "",
+    pub unique_assets: u64 = 0u64,
+    pub deduplicated_assets: u64 = 0u64,
+    pub install: BuildSectionStats = BuildSectionStats {},
+    pub uninstall: Option<BuildSectionStats> = .None,
+    pub warnings: Vec<str> = [],
+    pub echoes: Vec<str> = [],
+}
+
+/// Structured stdout JSON returned by `rsis sdk validate`.
+@derive(Eq, Show, std.Json)
+pub struct ValidationReport {
+    pub ok: bool = false,
+    pub protocol: str = "",
+    pub diagnostics: Vec<Diagnostic> = [],
+    pub error: str = "",
+}
+
+/// Structured stdout JSON returned by `rsis sdk doctor`.
+@derive(Eq, Show, std.Json)
+pub struct DoctorReport {
+    pub ok: bool = false,
+    pub version: str = "",
+    pub protocol: str = "",
+    pub executable: str = "",
+    @std.Json(rename: "stubsDir")
+    pub stubs_dir: str = "",
+    @std.Json(rename: "availableStubs")
+    pub available_stubs: Vec<str> = [],
+}
+
+/// Structured stdout JSON returned by `rsis sdk dump-ir`.
+@derive(Eq, std.Json)
+pub struct DumpIrReport {
+    pub frontend: str = "",
+    pub protocol: str = "",
+    pub target: str = "",
+    pub codec: str = "",
+    pub solid: bool = false,
+    pub out_file: str = "",
+    pub install_asset_count: u64 = 0u64,
+    pub uninstall_asset_count: u64 = 0u64,
+    pub install_manifest: std.json.Value = std.json.Value.Null,
+    pub uninstall_manifest: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct FailurePayload {
+    pub ok: bool = false,
+    pub error: str = "",
+    pub diagnostics: Vec<Diagnostic> = [],
+}
+
+// --- Wire Request Encoding (Pure, Zero Capabilities) ---
+
+/// Encodes an `InstallerSpec` inside the versioned `rsis-sdk/v1` JSON envelope.
+pub fn encode_request(spec: InstallerSpec, options: RunOptions) -> str {
+    let sdk = json_obj()
+    jo_str(mut sdk, "language", "blood")
+    jo_str(mut sdk, "version", SDK_VERSION)
+
+    let req = json_obj()
+    jo_str(mut req, "protocol", PROTOCOL_VERSION)
+    jo_set(mut req, "sdk", jo_finish(move sdk))
+    if options.has_wire_options() {
+        jo_set(mut req, "options", options.to_wire_json())
+    }
+    jo_set(mut req, "spec", spec.to_json_value())
+    encode_value_pretty(jo_finish(move req))
+}
+
+// --- Executable Discovery & Subprocess Invocation ---
+
+/// Resolves the `rsis` executable in exact `PROTOCOL.md` Section 1 priority order:
+/// 1. `explicit_path` (`RunOptions.rsis_path`)
+/// 2. `RSIS_BIN` environment variable
+/// 3. `RSIS_EXECUTABLE` environment variable
+/// 4. `rsis` (or `rsis.exe` on Windows) on `PATH`
+pub fn resolve_executable(explicit_path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let trimmed = explicit_path.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    if std.sys.Env.var_non_empty("RSIS_BIN") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return t }
+    }
+    if std.sys.Env.var_non_empty("RSIS_EXECUTABLE") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return t }
+    }
+    if std.sys.which("rsis", .BinaryOnly) is .Some(p) {
+        return p
+    }
+    if std.sys.which("rsis.exe", .BinaryOnly) is .Some(p) {
+        return p
+    }
+    fail Error.not_found("rsis executable not found (set RunOptions.rsis_path, RSIS_BIN, RSIS_EXECUTABLE, or add rsis to PATH)")
+}
+
+priv fn exit_code_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => -1i32
+    }
+}
+
+priv fn invoke_rsis(
+    subcommand: str,
+    args: Vec<str>,
+    stdin_text: Option<str>,
+    options: RunOptions,
+) -> (str, str, i32) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let exe = resolve_executable(options.rsis_path)?
+    let full_args: Vec<str> = ["sdk", subcommand.clone()]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args = move full_args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let stdin_mode = match stdin_text {
+        .Some(_) => std.sys.StdinMode.Pipe
+        .None => std.sys.StdinMode.Null
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, spawn_opts)? } catch {
+        err => fail Error.io(subcommand, err)
+    }
+
+    if stdin_text is .Some(payload) {
+        let bytes = std.bytes.of_str(payload)
+        match (try child.write_all(bytes.view_of())) {
+            .Ok(_) => ()
+            .Err(err) => {
+                child.abort()
+                fail Error.io(subcommand, err)
+            }
+        }
+    }
+
+    let output = try { child.close()? } catch {
+        err => fail Error.io(subcommand, err)
+    }
+    (output.stdout, output.stderr, exit_code_i32(output.status))
+}
+
+priv fn parse_failure_error(subcommand: str, exit_code: i32, stdout: str, stderr: str) -> Error {
+    let cleaned = strip_utf8_bom(stdout)
+    if !cleaned.trim().is_empty() {
+        if (try std.json.decode<FailurePayload>(cleaned)) is .Ok(payload) {
+            return Error {
+                kind: .CommandFailed,
+                command: subcommand.clone(),
+                exit_code,
+                message: payload.error,
+                diagnostics: payload.diagnostics,
+                stderr: stderr.clone(),
+            }
+        }
+    }
+    Error {
+        kind: .CommandFailed,
+        command: subcommand.clone(),
+        exit_code,
+        message: "",
+        diagnostics: [],
+        stderr: stderr.clone(),
+    }
+}
+
+/// Compiles an `InstallerSpec` via `rsis sdk build`, piping `rsis-sdk/v1` JSON over stdin.
+pub fn build(
+    spec: InstallerSpec,
+    options: RunOptions,
+) -> BuildReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let payload = encode_request(spec, options)
+    let args: Vec<str> = ["--stdin"]
+    if !options.out.is_empty() {
+        args.push("-o")
+        args.push(options.out.clone())
+    }
+    if !options.base_dir.is_empty() {
+        args.push("--base-dir")
+        args.push(options.base_dir.clone())
+    }
+    if !options.stub_dir.is_empty() {
+        args.push("--stub-dir")
+        args.push(options.stub_dir.clone())
+    }
+    if !options.stub.is_empty() {
+        args.push("--stub")
+        args.push(options.stub.clone())
+    }
+    if options.arch is .Some(a) {
+        args.push("--arch")
+        args.push(a.wire())
+    }
+    if options.reproducible {
+        args.push("--reproducible")
+    }
+    if options.warnings_as_errors {
+        args.push("--warnings-as-errors")
+    }
+
+    let (stdout, stderr, code) = invoke_rsis("build", args, .Some(move payload), options)?
+    if code != 0i32 {
+        fail parse_failure_error("build", code, stdout, stderr)
+    }
+    let cleaned = strip_utf8_bom(stdout)
+    let report = try { std.json.decode<BuildReport>(cleaned)? } catch {
+        bad => fail Error {
+            kind: .InvalidResponse,
+            command: "build",
+            message: "failed to decode build report JSON: ${bad.format()}",
+            stderr: stderr.clone(),
+        }
+    }
+    if !report.ok {
+        fail parse_failure_error("build", code, stdout, stderr)
+    }
+    report
+}
+
+/// Validates an `InstallerSpec` via `rsis sdk validate`.
+///
+/// When semantic validation fails (exit code 1 with structured JSON diagnostics), returns the
+/// populated `ValidationReport` (`ok == false`) rather than failing.
+pub fn validate(
+    spec: InstallerSpec,
+    options: RunOptions,
+) -> ValidationReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let payload = encode_request(spec, options)
+    let args: Vec<str> = ["--stdin"]
+    if !options.base_dir.is_empty() {
+        args.push("--base-dir")
+        args.push(options.base_dir.clone())
+    }
+    let (stdout, stderr, code) = invoke_rsis("validate", args, .Some(move payload), options)?
+    let cleaned = strip_utf8_bom(stdout)
+    if (code == 0i32 || code == 1i32) && !cleaned.trim().is_empty() {
+        if (try std.json.decode<ValidationReport>(cleaned)) is .Ok(report) {
+            return report
+        }
+    }
+    if code != 0i32 {
+        fail parse_failure_error("validate", code, stdout, stderr)
+    }
+    fail Error {
+        kind: .InvalidResponse,
+        command: "validate",
+        message: "rsis sdk validate returned empty or invalid JSON output",
+        stderr,
+    }
+}
+
+/// Compiles an `InstallerSpec` and returns its VM IR JSON report via `rsis sdk dump-ir`.
+pub fn dump_ir(
+    spec: InstallerSpec,
+    options: RunOptions,
+) -> DumpIrReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let payload = encode_request(spec, options)
+    let args: Vec<str> = ["--stdin"]
+    if !options.base_dir.is_empty() {
+        args.push("--base-dir")
+        args.push(options.base_dir.clone())
+    }
+    let (stdout, stderr, code) = invoke_rsis("dump-ir", args, .Some(move payload), options)?
+    if code != 0i32 {
+        fail parse_failure_error("dump-ir", code, stdout, stderr)
+    }
+    let cleaned = strip_utf8_bom(stdout)
+    try { std.json.decode<DumpIrReport>(cleaned)? } catch {
+        bad => fail Error {
+            kind: .InvalidResponse,
+            command: "dump-ir",
+            message: "failed to decode dump-ir JSON: ${bad.format()}",
+            stderr: stderr.clone(),
+        }
+    }
+}
+
+/// Returns human-readable `VmModule` disassembly via `rsis sdk dump-ir --disasm`.
+pub fn dump_ir_disasm(
+    spec: InstallerSpec,
+    options: RunOptions,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let payload = encode_request(spec, options)
+    let args: Vec<str> = ["--stdin", "--disasm"]
+    if !options.base_dir.is_empty() {
+        args.push("--base-dir")
+        args.push(options.base_dir.clone())
+    }
+    let (stdout, stderr, code) = invoke_rsis("dump-ir", args, .Some(move payload), options)?
+    if code != 0i32 {
+        fail parse_failure_error("dump-ir", code, stdout, stderr)
+    }
+    stdout
+}
+
+/// Queries the `rsis` executable and stub environment via `rsis sdk doctor`.
+pub fn doctor(options: RunOptions) -> DoctorReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let args: Vec<str> = []
+    if !options.stub_dir.is_empty() {
+        args.push("--stub-dir")
+        args.push(options.stub_dir.clone())
+    }
+    let (stdout, stderr, code) = invoke_rsis("doctor", args, .None, options)?
+    if code != 0i32 {
+        fail parse_failure_error("doctor", code, stdout, stderr)
+    }
+    let cleaned = strip_utf8_bom(stdout)
+    try { std.json.decode<DoctorReport>(cleaned)? } catch {
+        bad => fail Error {
+            kind: .InvalidResponse,
+            command: "doctor",
+            message: "failed to decode doctor JSON: ${bad.format()}",
+            stderr: stderr.clone(),
+        }
+    }
+}
+
+/// Returns the combined Draft 2020-12 JSON Schema emitted by `rsis sdk schema`.
+pub fn schema(options: RunOptions) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    let (stdout, stderr, code) = invoke_rsis("schema", [], .None, options)?
+    if code != 0i32 {
+        fail parse_failure_error("schema", code, stdout, stderr)
+    }
+    strip_utf8_bom(stdout)
+}
+
+// --- Convenience Methods on `Installer` ---
+
+pub fn Installer.to_request_json(inst: Installer, options: RunOptions) -> str {
+    encode_request(inst.spec, options)
+}
+
+pub fn Installer.build(
+    inst: Installer,
+    options: RunOptions,
+) -> BuildReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    build(inst.spec, options)?
+}
+
+pub fn Installer.validate(
+    inst: Installer,
+    options: RunOptions,
+) -> ValidationReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    validate(inst.spec, options)?
+}
+
+pub fn Installer.dump_ir(
+    inst: Installer,
+    options: RunOptions,
+) -> DumpIrReport needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    dump_ir(inst.spec, options)?
+}
+
+pub fn Installer.dump_ir_disasm(
+    inst: Installer,
+    options: RunOptions,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error } {
+    dump_ir_disasm(inst.spec, options)?
+}
