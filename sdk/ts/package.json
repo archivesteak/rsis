@@ -38,7 +38,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/archivesteak/rsis.git",
+    "url": "git+https://github.com/archivesteak/rsis.git",
     "directory": "sdk/ts"
   },
   "license": "MIT"
