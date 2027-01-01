@@ -169,7 +169,7 @@ class TestExpr(unittest.TestCase):
         )
         self.assertEqual(
             expr.to_path_expr(Path("$INSTDIR") / "a.ini").to_dict(),
-            {"type": "template", "value": "$INSTDIR\\a.ini"},
+            {"type": "template", "value": os.path.join("$INSTDIR", "a.ini")},
         )
         self.assertEqual(
             expr.to_path_expr(Path("plain.txt")).to_dict(),
@@ -701,11 +701,19 @@ class TestRegressions(unittest.TestCase):
             _run_cli(["dummy"], payload={"x": float("nan")})
 
         with tempfile.TemporaryDirectory() as td:
-            fake_cmd = Path(td) / "fake_exit2.cmd"
-            fake_cmd.write_text(
-                '@echo off\r\necho {"ok":false,"error":"boom"}\r\nexit /b 2\r\n',
-                encoding="utf-8",
-            )
+            if os.name == "nt":
+                fake_cmd = Path(td) / "fake_exit2.cmd"
+                fake_cmd.write_text(
+                    '@echo off\r\necho {"ok":false,"error":"boom"}\r\nexit /b 2\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                fake_cmd = Path(td) / "fake_exit2.sh"
+                fake_cmd.write_text(
+                    '#!/bin/sh\necho \'{"ok":false,"error":"boom"}\'\nexit 2\n',
+                    encoding="utf-8",
+                )
+                os.chmod(fake_cmd, 0o755)
             with self.assertRaises(RsisSdkError) as ctx_err:
                 Installer("Exit2").validate(rsis_path=fake_cmd)
             self.assertEqual(ctx_err.exception.exit_code, 2)
